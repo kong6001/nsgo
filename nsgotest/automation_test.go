@@ -251,6 +251,7 @@ type fakeSurface struct {
 	graph  int
 	id     int
 	follow devtools.Follower
+	locale string
 }
 
 func (s *fakeSurface) ID() int { return s.id }
@@ -261,6 +262,7 @@ func (s *fakeSurface) Graph() int {
 	return s.graph
 }
 func (s *fakeSurface) Follow(f devtools.Follower) { s.follow = f }
+func (s *fakeSurface) Locale() string             { return s.locale }
 
 // register has g follow a surface numbered id on graph 1, as core registers each one in a running app.
 func register(g *agent, id int) *fakeSurface {
@@ -604,6 +606,21 @@ func TestAgentTellsSurfacesApart(t *testing.T) {
 	result(t, g, automation.Alert, automation.AlertParams{Window: &window, ID: id, Answer: &yes}, &alerts)
 	if len(trees[1].answered) != 1 || len(trees[0].answered) != 0 || len(alerts.Alerts) != 0 {
 		t.Fatalf("answered the app's %v and the window's %v, then %+v", trees[0].answered, trees[1].answered, alerts)
+	}
+}
+
+// The agent drains its surfaces in no set order, so a live model's alerts are ordered by when the surface reported them, not when the model applied them.
+func TestLiveAlertsShowInTheOrderReported(t *testing.T) {
+	first, second := newLiveApp(t), newLiveApp(t)
+	alert := func() *driver.MountBatch {
+		return &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAlert, Alert: &driver.AlertConfig{ID: 1, Title: "Sure?"}}}}
+	}
+	first.target.observe(0, alert())
+	second.target.observe(0, alert())
+	second.target.drain()
+	first.target.drain()
+	if len(first.alertsShown) != 1 || len(second.alertsShown) != 1 || first.alertsShown[0] >= second.alertsShown[0] {
+		t.Fatalf("shown %v then %v", first.alertsShown, second.alertsShown)
 	}
 }
 
@@ -1505,7 +1522,8 @@ func TestAgentMixedWindowingAndEmbeddedEngines(t *testing.T) {
 	}
 	g3Own.surface.follow.Batch(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemFrame, ID: 1 << 30}}})
 
-	// windows() lists only the window, panel and embedded view (not own surfaces, tray icon or lost own surface).
+	// windows() lists only the window, panel and embedded view (not own surfaces, tray icon or lost own surface), each in the locale its platform reported.
+	g2Emb.surface.locale = "zh-CN"
 	var ws automation.WindowsResult
 	result(t, g, automation.Windows, nil, &ws)
 	if len(ws.Windows) != 3 {
@@ -1517,7 +1535,7 @@ func TestAgentMixedWindowingAndEmbeddedEngines(t *testing.T) {
 	if ws.Windows[1].Graph != 1 || ws.Windows[1].Kind != "panel" || ws.Windows[1].Title != "Palette" {
 		t.Fatalf("window 1 = %+v", ws.Windows[1])
 	}
-	if ws.Windows[2].Graph != 2 || ws.Windows[2].Kind != "app" || !ws.Windows[2].Default {
+	if ws.Windows[2].Graph != 2 || ws.Windows[2].Kind != "app" || !ws.Windows[2].Default || ws.Windows[2].Locale != "zh-CN" || ws.Windows[0].Locale != "" {
 		t.Fatalf("window 2 = %+v", ws.Windows[2])
 	}
 

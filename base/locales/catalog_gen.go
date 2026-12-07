@@ -40,12 +40,16 @@ func For(cx *core.Scope) Messages {
 // its method, for the TSX declarations of the messages
 // (tsx.RegisterMessages).
 var Parameters = map[string][]string{
-	"SortBy":             {"column"},
-	"DiffUnchangedLines": {"n"},
-	"CalendarMonth":      {"d"},
-	"CalendarMonthName":  {"d"},
-	"CalendarWeekday":    {"d"},
-	"FlowLabel":          {"nodes", "edges"},
+	"SortBy":              {"column"},
+	"DiffUnchangedLines":  {"n"},
+	"CalendarMonth":       {"d"},
+	"CalendarMonthName":   {"d"},
+	"CalendarWeekday":     {"d"},
+	"CalendarWeekdayName": {"d"},
+	"CalendarDay":         {"d"},
+	"FlowLabel":           {"nodes", "edges"},
+	"RatingValue":         {"value", "max_"},
+	"ListResults":         {"n"},
 }
 
 // Translation is a language's messages another package supplies:
@@ -53,13 +57,17 @@ var Parameters = map[string][]string{
 // of the others; a key or a field left out leaves the message to the
 // catalog.
 type Translation struct {
-	Texts              map[string]string
-	SortBy             func(column string) string
-	DiffUnchangedLines func(n int) string
-	CalendarMonth      func(hc string, d time.Time) string
-	CalendarMonthName  func(hc string, d time.Time) string
-	CalendarWeekday    func(hc string, d time.Time) string
-	FlowLabel          func(nodes int, edges int) string
+	Texts               map[string]string
+	SortBy              func(column string) string
+	DiffUnchangedLines  func(n int) string
+	CalendarMonth       func(hc string, d time.Time) string
+	CalendarMonthName   func(hc string, d time.Time) string
+	CalendarWeekday     func(hc string, d time.Time) string
+	CalendarWeekdayName func(hc string, d time.Time) string
+	CalendarDay         func(hc string, d time.Time) string
+	FlowLabel           func(nodes int, edges int) string
+	RatingValue         func(value string, max_ int) string
+	ListResults         func(n int) string
 }
 
 var supplied = map[string]Translation{}
@@ -471,8 +479,20 @@ func Supply(lang string, t Translation) {
 	if t.CalendarWeekday != nil {
 		s.CalendarWeekday = t.CalendarWeekday
 	}
+	if t.CalendarWeekdayName != nil {
+		s.CalendarWeekdayName = t.CalendarWeekdayName
+	}
+	if t.CalendarDay != nil {
+		s.CalendarDay = t.CalendarDay
+	}
 	if t.FlowLabel != nil {
 		s.FlowLabel = t.FlowLabel
+	}
+	if t.RatingValue != nil {
+		s.RatingValue = t.RatingValue
+	}
+	if t.ListResults != nil {
+		s.ListResults = t.ListResults
 	}
 	supplied[lang] = s
 	Catalog.Add(lang)
@@ -890,6 +910,54 @@ func (msgs Messages) CalendarWeekday(d time.Time) string {
 	}
 }
 
+// CalendarWeekdayName says "{d, date, ::EEEE}"
+// in the language the app shows under cx.
+//
+// What screen readers say of a calendar's weekday heading.
+func CalendarWeekdayName(cx *core.Scope, d time.Time) string { return For(cx).CalendarWeekdayName(d) }
+
+// CalendarWeekdayName is the package's CalendarWeekdayName in the language of msgs.
+func (msgs Messages) CalendarWeekdayName(d time.Time) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarWeekdayName(d))
+	}
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if f := supplied[lang].CalendarWeekdayName; f != nil {
+			return f(msgs.hc, d)
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "EEEE"}))
+		case "zh-Hans":
+			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "EEEE"})
+		}
+	}
+}
+
+// CalendarDay says "{d, date, ::yMMMMEEEEd}"
+// in the language the app shows under cx.
+//
+// What screen readers say of a calendar's day.
+func CalendarDay(cx *core.Scope, d time.Time) string { return For(cx).CalendarDay(d) }
+
+// CalendarDay is the package's CalendarDay in the language of msgs.
+func (msgs Messages) CalendarDay(d time.Time) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.CalendarDay(d))
+	}
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if f := supplied[lang].CalendarDay; f != nil {
+			return f(msgs.hc, d)
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(i18n.FormatDate(msgs.dated("en"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"}))
+		case "zh-Hans":
+			return i18n.FormatDate(msgs.dated("zh-Hans"), d, i18n.DateOptions{Skeleton: "yMMMMEEEEd"})
+		}
+	}
+}
+
 // BreadcrumbsMore says "More"
 // in the language the app shows under cx.
 //
@@ -1140,6 +1208,81 @@ func EmojiCategoryFlags(cx *core.Scope) string { return For(cx).EmojiCategoryFla
 
 // EmojiCategoryFlags is the package's EmojiCategoryFlags in the language of msgs.
 func (msgs Messages) EmojiCategoryFlags() string { return msgs.text(textEmojiCategoryFlags) }
+
+// RatingValue says "{value} of {max} stars"
+// in the language the app shows under cx.
+//
+// What screen readers say of a rating's score, such as "3.5 of 5 stars".
+func RatingValue(cx *core.Scope, value string, max_ int) string {
+	return For(cx).RatingValue(value, max_)
+}
+
+// RatingValue is the package's RatingValue in the language of msgs.
+func (msgs Messages) RatingValue(value string, max_ int) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.RatingValue(value, max_))
+	}
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if f := supplied[lang].RatingValue; f != nil {
+			return f(value, max_)
+		}
+		switch lang {
+		case "", "en":
+			return msgs.arg(value) + " of " + msgs.arg(i18n.FormatNumber("en", float64(max_))) + " stars"
+		case "zh-Hans":
+			return value + " 星（满分 " + i18n.FormatNumber("zh-Hans", float64(max_)) + " 星）"
+		}
+	}
+}
+
+// ListResults says "{n, plural, =0 {No results} one {# result} other {# results}}"
+// in the language the app shows under cx.
+//
+// What screen readers hear of how many items of a combobox match what was typed.
+func ListResults(cx *core.Scope, n int) string { return For(cx).ListResults(n) }
+
+// ListResults is the package's ListResults in the language of msgs.
+func (msgs Messages) ListResults(n int) string {
+	if i18n.IsPseudo(msgs.lang) {
+		return i18n.Pseudo(msgs.lang, Messages{lang: Source, mark: true}.ListResults(n))
+	}
+	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
+		if f := supplied[lang].ListResults; f != nil {
+			return f(n)
+		}
+		switch lang {
+		case "", "en":
+			var b strings.Builder
+			switch {
+			case n == 0:
+				b.WriteString("No results")
+			default:
+				switch i18n.Cardinal("en", float64(n)) {
+				case i18n.One:
+					b.WriteString(msgs.arg(i18n.FormatNumber("en", float64(n))))
+					b.WriteString(" result")
+				default:
+					b.WriteString(msgs.arg(i18n.FormatNumber("en", float64(n))))
+					b.WriteString(" results")
+				}
+			}
+			return b.String()
+		case "zh-Hans":
+			var b strings.Builder
+			switch {
+			case n == 0:
+				b.WriteString("无结果")
+			default:
+				switch i18n.Cardinal("zh-Hans", float64(n)) {
+				default:
+					b.WriteString(i18n.FormatNumber("zh-Hans", float64(n)))
+					b.WriteString(" 个结果")
+				}
+			}
+			return b.String()
+		}
+	}
+}
 
 // dated is lang with the hour cycle the user set, which times take.
 func (msgs Messages) dated(lang string) string {

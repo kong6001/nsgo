@@ -50,11 +50,16 @@ func (n *node) Child(i int) layout.Node { return n.flatChildren()[i] }
 func (n *node) LayoutState() *layout.State { return &n.lstate }
 
 func (n *node) Style() *layout.Style {
-	if !n.lstyleOK {
-		n.lstyle = n.layoutStyle()
-		n.lstyleOK = true
+	if n.lstyle == nil {
+		ls := n.layoutStyle()
+		if n.owner != nil {
+			n.lstyle = n.owner.rt.internLayoutStyle(&ls)
+		} else {
+			cp := ls
+			n.lstyle = &cp
+		}
 	}
-	return &n.lstyle
+	return n.lstyle
 }
 
 // Measure measures a leaf's content: its text, a field's line, an image's declared size or an em canvas's measured box. Views have none.
@@ -171,12 +176,12 @@ func (t *Tree) markLayout(n *node) {
 // a view in its parent's flow whose size nothing inside can change. A
 // view whose style changed is none: its own size may have.
 func (t *Tree) boundary(n *node) bool {
-	if n.kind == 0 || n.isRoot || !n.lstyleOK || n.deleted || n.hoist != nil || n.attach != nil || n.accessory != nil || n.pip != nil ||
+	if n.kind == 0 || n.isRoot || n.lstyle == nil || n.deleted || n.hoist != nil || n.attach != nil || n.accessory != nil || n.pip != nil ||
 		n.headerView || n.inputBar {
 		return false
 	}
 	p := n.nativeParent()
-	return p != nil && p.lstyleOK && !p.deleted && layout.Boundary(n, &p.lstyle)
+	return p != nil && p.lstyle != nil && !p.deleted && layout.Boundary(n, p.lstyle)
 }
 
 // relayoutBoundaries lays out again the boundaries a change inside
@@ -210,7 +215,14 @@ func (t *Tree) relayoutBoundaries() bool {
 		}
 		// Moved or restyled since, it is no longer one on its own.
 		origin, ok := t.layoutOrigin(b)
-		if !ok || !t.boundary(b) || !layout.Relayout(b) {
+		if !ok || !t.boundary(b) {
+			if p := b.nativeParent(); p != nil {
+				t.markLayout(p)
+			}
+			continue
+		}
+		syncScrollAxes(b)
+		if !layout.Relayout(b) {
 			if p := b.nativeParent(); p != nil {
 				t.markLayout(p)
 			}
@@ -246,12 +258,15 @@ func (t *Tree) layoutOrigin(n *node) (layout.Point[float32], bool) {
 // layoutStyle maps n's style onto a CSS style with React Native's
 // defaults, as NSH does.
 func (n *node) layoutStyle() layout.Style {
-	s := &n.style
+	s := n.style
 	var l layout.Style
 
 	switch s.Display {
 	case DisplayNone:
-		l.Display = layout.DisplayNone
+		// A covered screen keeps its place in the layout: only its view hides.
+		if !n.covered {
+			l.Display = layout.DisplayNone
+		}
 	case DisplayGrid:
 		l.Display = layout.DisplayGrid
 	case DisplayBlock:
@@ -289,7 +304,7 @@ func (n *node) layoutStyle() layout.Style {
 		l.FlexWrap = layout.WrapReverse
 	}
 	l.FlexGrow = s.FlexGrow
-	l.FlexShrink = layout.Some(s.FlexShrink)
+	l.FlexShrink = layout.Some(n.defaultFlexShrink())
 	l.FlexBasis = sizeLayout(s.FlexBasis)
 
 	l.Size = layout.Size[layout.Length]{Width: sizeLayout(s.Width), Height: sizeLayout(s.Height)}
@@ -607,10 +622,13 @@ func (t *Tree) layoutRoot(root *node, space Size, fill bool) {
 		want = &space
 	}
 	if (want == nil) != (root.fill == nil) || (want != nil && *want != *root.fill) {
-		root.fill = want
-		root.lstyleOK = false
+		if want != nil || root.nodeExtra != &zeroExtra {
+			root.ownExtra().fill = want
+		}
+		root.lstyle = nil
 		root.lstate.Invalidate()
 	}
+	syncScrollAxes(root)
 	layout.Compute(root, layout.Size[layout.AvailableSpace]{
 		Width:  layout.Definite(float32(space.Width)),
 		Height: layout.Definite(float32(space.Height)),
@@ -653,7 +671,7 @@ func (t *Tree) syncFrames(n *node) {
 		}
 		// As NSH's frame walk does, a hidden subtree gets empty frames and
 		// content boxes, whatever its layout kept.
-		hidden := n.hidden || c.style.Display == DisplayNone
+		hidden := n.hidden || c.style.Display == DisplayNone && !c.covered
 		shown := hidden != c.hidden
 		if shown {
 			c.hidden = hidden
@@ -705,6 +723,9 @@ func (t *Tree) syncContent(n *node) bool {
 		}
 	case n.scroll != nil:
 		c := Size{Width: Points(l.Size.Width + l.ScrollWidth()), Height: Points(l.Size.Height + l.ScrollHeight())}
+		if n.scroll.config.Zooms() && n.scroll.config.CenterContent && !n.hidden {
+			c = n.centeredZoomContent(l)
+		}
 		if end := Points(l.ScrollableOverflow.Bottom); c != n.scroll.content || end != n.scroll.contentEnd {
 			n.scroll.content, n.scroll.contentEnd = c, end
 			t.mark(n)
@@ -712,6 +733,49 @@ func (t *Tree) syncContent(n *node) bool {
 		}
 	}
 	return false
+}
+
+// centeredZoomContent is the content size of a zooming scroll view n with
+// CenterContent, laid out as l: its children's margin boxes and visible
+// overflow, without the viewport's empty space, which would join the zoomed
+// area. Platforms center content from its origin, so the trailing side gets
+// the free space layout left before the children, and content its own style
+// centers stays where layout put it; when that passes the viewport, as for
+// content placed at the end, the viewport's size keeps layout's places too.
+func (n *node) centeredZoomContent(l *layout.Layout) Size {
+	var first, end layout.Point[float32]
+	found := false
+	for _, child := range n.flatChildren() {
+		cl := &child.lstate.Rounded
+		b := cl.ScrollableBounds(child.Style())
+		if b == (layout.Rect[float32]{}) {
+			continue
+		}
+		b.Left = min(b.Left, cl.Location.X-cl.Margin.Left)
+		b.Top = min(b.Top, cl.Location.Y-cl.Margin.Top)
+		b.Right = max(b.Right, cl.Location.X+cl.Size.Width+cl.Margin.Right)
+		b.Bottom = max(b.Bottom, cl.Location.Y+cl.Size.Height+cl.Margin.Bottom)
+		if !found {
+			first, end, found = layout.Point[float32]{X: b.Left, Y: b.Top}, layout.Point[float32]{X: b.Right, Y: b.Bottom}, true
+			continue
+		}
+		first.X, first.Y = min(first.X, b.Left), min(first.Y, b.Top)
+		end.X, end.Y = max(end.X, b.Right), max(end.Y, b.Bottom)
+	}
+	if !found {
+		return Size{}
+	}
+	axis := func(first, end, lead, trail, viewport float32) Points {
+		size := end + trail
+		if centered := size + max(first-lead, 0); centered <= viewport {
+			return Points(centered)
+		}
+		return Points(max(size, viewport))
+	}
+	return Size{
+		Width:  axis(first.X, end.X, l.Border.Left+l.Padding.Left, l.Padding.Right+l.Border.Right, l.Size.Width),
+		Height: axis(first.Y, end.Y, l.Border.Top+l.Padding.Top, l.Padding.Bottom+l.Border.Bottom, l.Size.Height),
+	}
 }
 
 // setFrame sets n's frame, marking n when it moved or resized, and
@@ -751,11 +815,134 @@ func (t *Tree) setRTL(rtl bool) {
 	t.relayoutAll()
 }
 
+const (
+	scrollAxisX     uint8 = 1 << iota // subtree has an unconstrained horizontal Scroll
+	scrollAxisY                       // subtree has an unconstrained vertical Scroll
+	scrollParentRow                   // container's flex main axis was horizontal on last sync
+	scrollSynced                      // scrollAxes has been synced at least once
+)
+
+// flexMainIsRow reports whether flex container n's main axis is horizontal.
+func (n *node) flexMainIsRow() bool {
+	if n.scroll != nil && n.scroll.config.Horizontal {
+		return true
+	}
+	d := n.style.Direction
+	if d == 0 && n.style.RowByDefault {
+		return true
+	}
+	return d.row()
+}
+
+// syncScrollAxes refreshes n's cached scrollAxes bitmask across dirty nodes
+// before layout runs, dropping lstyle where a node's propagated scroll axes or
+// its container's main axis changed. It returns the unconstrained scroll axes
+// (scrollAxisX / scrollAxisY) that n exposes to its parent.
+func syncScrollAxes(n *node) uint8 {
+	if !n.layoutDirty {
+		return n.scrollAxes & (scrollAxisX | scrollAxisY)
+	}
+	row := n.flexMainIsRow()
+	wasSynced := n.scrollAxes&scrollSynced != 0
+	wasRow := n.scrollAxes&scrollParentRow != 0
+	axisFlipped := wasSynced && row != wasRow
+
+	var childAxes uint8
+	for _, c := range n.flatChildren() {
+		if axisFlipped && !c.style.FlexShrink.set && c.lstyle != nil {
+			c.lstyle = nil
+			c.lstate.Invalidate()
+		}
+		childAxes |= syncScrollAxes(c)
+	}
+
+	var own uint8
+	s := n.style
+	inFlow := (s.Display != DisplayNone || n.covered) &&
+		s.Position != Absolute && s.Position != Fixed &&
+		n.hoist == nil && n.attach == nil && n.accessory == nil && n.pip == nil
+	if inFlow {
+		own = childAxes
+		if n.scroll != nil {
+			if n.scroll.config.Horizontal {
+				own |= scrollAxisX
+			} else {
+				own |= scrollAxisY
+			}
+		}
+		if !s.Width.IsAuto() {
+			own &^= scrollAxisX
+		}
+		if !s.Height.IsAuto() {
+			own &^= scrollAxisY
+		}
+	}
+
+	next := own | scrollSynced
+	if row {
+		next |= scrollParentRow
+	}
+	if prev := n.scrollAxes & (scrollAxisX | scrollAxisY); prev != own {
+		n.lstyle = nil
+		n.lstate.Invalidate()
+	}
+	n.scrollAxes = next
+	return own
+}
+
+// defaultFlexShrink resolves n's flex-shrink factor: explicit values always
+// win; direct children of a Scroll along its scroll axis default to 0 so
+// scrollable content keeps its size; growing items, Scroll views along their
+// scroll axis, and auto-sized wrappers around them default to 1; everything
+// else defaults to 0.
+func (n *node) defaultFlexShrink() float32 {
+	s := n.style
+	if s.FlexShrink.set {
+		return s.FlexShrink.value
+	}
+	p := n.nativeParent()
+	if p != nil && p.scroll != nil {
+		if p.scroll.config.Horizontal == p.flexMainIsRow() {
+			return 0
+		}
+	}
+	if s.FlexGrow > 0 {
+		return 1
+	}
+	if p == nil {
+		return 0
+	}
+	if p.flexMainIsRow() {
+		if (n.scroll != nil && n.scroll.config.Horizontal) || n.scrollAxes&scrollAxisX != 0 {
+			return 1
+		}
+	} else {
+		if (n.scroll != nil && !n.scroll.config.Horizontal) || n.scrollAxes&scrollAxisY != 0 {
+			return 1
+		}
+	}
+	return 0
+}
+
+// dropLayoutStyles clears cached layout styles on n (or its direct native
+// children when n is a region) after reparenting, since default shrink depends
+// on the parent's main axis and whether it is a scroll view.
+func dropLayoutStyles(n *node) {
+	if n.kind != 0 {
+		n.lstyle = nil
+		n.lstate.Invalidate()
+		return
+	}
+	for _, c := range n.children {
+		dropLayoutStyles(c)
+	}
+}
+
 // relayoutAll drops every node's layout and lays the tree out again.
 func (t *Tree) relayoutAll() {
 	for _, n := range t.nodes {
 		if n != nil {
-			n.lstyleOK = false
+			n.lstyle = nil
 			n.lstate.Invalidate()
 		}
 	}

@@ -181,7 +181,7 @@ func TestURLSchemesRegisterInTheDesktopEntry(t *testing.T) {
 
 	// With file types too, %U passes their files as file URLs, which the backend takes as files.
 	p.FileTypes = []fileType{{Name: "Flow", ID: p.ID + ".flow", Extensions: []string{"flow"}}}
-	if err := p.validateFileTypes(); err != nil {
+	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeLinuxIcon(p, stage); err != nil {

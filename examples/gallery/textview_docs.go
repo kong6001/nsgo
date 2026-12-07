@@ -41,20 +41,6 @@ func Root(cx *core.Scope) core.Node {
 > [!WARNING]
 > Apps are never rebuilt once delivered, so nothing that reached ` + "`" + `main` + "`" + ` is removed.
 
-A list stays smooth at $60$ frames a second, $16.7\,\text{ms}$ each.
-
-$$
-t_{\text{frame}} = \tfrac{1000}{60}\,\text{ms}
-$$
-
-A write reaches the screen in one commit:
-
-` + "```mermaid" + `
-flowchart LR
-  W[Signal write] --> C{Commit}
-  C -->|main thread| V[Native views]
-` + "```" + `
-
 <details>
 <summary>Why Go</summary>
 
@@ -147,7 +133,11 @@ const tvHTML = `<article>
 	count := core.NewSignal(cx, 0)
 	return core.View{OnPress: func(core.PressEvent) { count.Update(inc) },
 		Children: []core.Node{core.Text{ContentFunc: func() string {
-			return fmt.Sprintf("Pressed %d times", count.Get())
+			n := count.Get()
+			if n == 1 {
+				return "Pressed 1 time"
+			}
+			return fmt.Sprintf("Pressed %d times", n)
 		}}}}
 }</code></pre>
   </section>

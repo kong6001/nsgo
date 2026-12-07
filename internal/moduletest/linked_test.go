@@ -20,27 +20,34 @@ var unlinked = map[string][]string{
 	"": {
 		// Images download through the system's HTTP client (imageload.HTTP).
 		"net/http", "crypto/tls", "crypto/x509",
-		// Shaders compile when an app makes one: no package variable, init or element case of its own reaches the compilers. The target writers (msl, hlsl, glsl) still link with each backend's GPU views, which are not gated on use.
+		// Shaders and GPU views compile when an app makes one: no package variable, init or element case of its own reaches the compilers, and each target's writer is listed below.
 		"github.com/nsgo-dev/nsgo/internal/shader", "github.com/nsgo-dev/nsgo/internal/shader/wgsl", "go/parser",
 		// Only nsgo dev -automation's builds link the agent and what tests run on.
 		"testing", "github.com/nsgo-dev/nsgo/nsgotest", "github.com/nsgo-dev/nsgo/internal/automation",
 		// Only builds tagged nsgotui (nsgo -target tui) link the terminal backend and its cell library.
 		"github.com/nsgo-dev/nsgo/internal/platform/tui", "github.com/gdamore/tcell/v3",
+		// Markdown and i18n formatting use NSGo's own compact implementations instead of goldmark and golang.org/x/text's plural/message/number tables.
+		"github.com/yuin/goldmark",
+		"golang.org/x/text/feature/plural", "golang.org/x/text/message", "golang.org/x/text/number",
 	},
-	// The page decodes and encodes images with the browser's codecs, and links its 2D canvas player only when an app draws a canvas or icon.
+	// The page decodes and encodes images with the browser's codecs, and links its 2D canvas player only when an app draws a canvas or icon. Web and mini-program builds also keep YAML, regexp, SVG/XML, updates/ed25519, mime and x/text unlinked when unused.
 	"js": {
 		"image/png", "image/jpeg", "image/gif", "golang.org/x/image/webp", "golang.org/x/image/draw",
 		"github.com/nsgo-dev/nsgo/internal/platform/canvas2d",
+		"github.com/nsgo-dev/nsgo/internal/shaderir/glsl",
+		"go.yaml.in/yaml/v3", "regexp", "crypto/ed25519",
+		"github.com/nsgo-dev/nsgo/internal/platform/updates",
+		"encoding/xml", "golang.org/x/text/language", "mime",
 	},
 	// Android's DNS resolver links only when an app uses Go networking of its own.
-	"android": {"net"},
-	// Only Android reads its resources from a zip, the APK.
-	"darwin":  {"archive/zip"},
-	"windows": {"archive/zip"},
-	"linux":   {"archive/zip"},
+	"android": {"net", "github.com/nsgo-dev/nsgo/internal/shaderir/glsl", "go.yaml.in/yaml/v3"},
+	// Only Android reads its resources from a zip, the APK. macOS and Windows verify updates through Sparkle/WinSparkle rather than Go's ed25519.
+	"darwin":  {"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/msl", "go.yaml.in/yaml/v3", "crypto/ed25519"},
+	"windows": {"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/hlsl", "go.yaml.in/yaml/v3", "crypto/ed25519"},
+	"linux":   {"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/glsl"},
 }
 
-// featureSymbols names each backend's entry points for shaders, canvases, videos, web views and native components. Minimal apps must link none of them; testdata/features must link all of them.
+// featureSymbols names each backend's entry points for shaders, canvases, videos, web views, native components and GPU views. Minimal apps must link none of them; testdata/features must link all of them.
 var featureSymbols = map[string][]string{
 	"darwin": {
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.NewShaderLayer",
@@ -48,6 +55,8 @@ var featureSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.(*Video).Configure",
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.(*Web).Configure",
 		"github.com/nsgo-dev/nsgo/internal/platform/macos.(*surface).configureNative",
+		"github.com/nsgo-dev/nsgo/internal/platform/macos.(*surface).SubmitGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.NewGPULayer",
 	},
 	"windows": {
 		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).setShader",
@@ -55,6 +64,9 @@ var featureSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*video).configure",
 		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).newWeb",
 		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).setNative",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).SubmitGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).configureGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*painter).drawGPU",
 	},
 	"linux": {
 		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).setShader",
@@ -62,6 +74,8 @@ var featureSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).configureVideo",
 		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).configureWeb",
 		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).configureNative",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).SubmitGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).setGPU",
 	},
 	"android": {
 		"github.com/nsgo-dev/nsgo/internal/platform/android.writeShader",
@@ -69,6 +83,8 @@ var featureSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/android.writeVideo",
 		"github.com/nsgo-dev/nsgo/internal/platform/android.writeWebConfig",
 		"github.com/nsgo-dev/nsgo/internal/platform/android.writeNative",
+		"github.com/nsgo-dev/nsgo/internal/platform/android.(*surface).SubmitGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/android.writeGPUViewConfig",
 	},
 	"js": {
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setShader",
@@ -76,6 +92,10 @@ var featureSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setVideo",
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setWeb",
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).configureNative",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).SubmitGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).createGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).configureGPU",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).initPendingGPUs",
 	},
 }
 
@@ -91,7 +111,7 @@ var featurePackages = map[string][]string{
 // linkTargets are the targets the link tests build for.
 var linkTargets = [][2]string{{"darwin", "arm64"}, {"windows", "amd64"}, {"linux", "amd64"}, {"android", "arm64"}, {"js", "wasm"}}
 
-// A text view without RenderMath, RenderDiagram or EmojiPicker links no formulas, diagrams or emoji data: Untie and its font come with base/formula alone, limu with base/diagram, and emoji data with EmojiPicker alone.
+// A text view without EmojiPicker links no emoji data, which comes with EmojiPicker alone, nor goldmark.
 func TestTextViewAppLinks(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("needs the go command")
@@ -101,11 +121,98 @@ func TestTextViewAppLinks(t *testing.T) {
 		t.Fatal("the text view app links no text view")
 	}
 	for pkg := range linked {
-		if strings.HasPrefix(pkg, "github.com/caelyreth/untie") || pkg == "github.com/nsgo-dev/nsgo/base/formula" ||
-			strings.HasPrefix(pkg, "github.com/firede/limu") || pkg == "github.com/nsgo-dev/nsgo/base/diagram" ||
-			pkg == "github.com/nsgo-dev/nsgo/base/internal/emoji" {
-			t.Errorf("an app showing a text view without formulas, diagrams or emoji picker links %s", pkg)
+		if pkg == "github.com/nsgo-dev/nsgo/base/internal/emoji" || pkg == "github.com/yuin/goldmark" {
+			t.Errorf("an app showing a text view without an emoji picker links %s", pkg)
 		}
+	}
+}
+
+// TestUIAppLinks verifies that an app of common ui controls (Button, Input,
+// Switch, Checkbox, Badge, Avatar) links no YAML parser, goldmark, SVG/XML
+// parser, CLDR date tables, golang.org/x/text or unused updater crypto.
+func TestUIAppLinks(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	for _, tc := range []struct {
+		name, goos, goarch, tags   string
+		unlinkedPkgs, unlinkedSyms []string
+	}{
+		{
+			name: "darwin_arm64", goos: "darwin", goarch: "arm64",
+			unlinkedPkgs: []string{
+				"go.yaml.in/yaml/v3",
+				"crypto/ed25519",
+				"github.com/yuin/goldmark",
+				"golang.org/x/text/language",
+				"golang.org/x/text/feature/plural",
+				"golang.org/x/text/message",
+				"golang.org/x/text/number",
+			},
+			unlinkedSyms: []string{
+				"github.com/nsgo-dev/nsgo/core.MustParseSVG",
+				"github.com/nsgo-dev/nsgo/internal/cldr.tables",
+			},
+		},
+		{
+			name: "miniprogram", goos: "js", goarch: "wasm", tags: "nsgominiprogram,nsgo_noshader",
+			unlinkedPkgs: []string{
+				"go.yaml.in/yaml/v3",
+				"regexp",
+				"crypto/ed25519",
+				"github.com/nsgo-dev/nsgo/internal/platform/updates",
+				"github.com/yuin/goldmark",
+				"encoding/xml",
+				"github.com/nsgo-dev/nsgo/internal/cldr",
+				"golang.org/x/text/language",
+				"golang.org/x/text/feature/plural",
+				"golang.org/x/text/message",
+				"golang.org/x/text/number",
+				"mime",
+			},
+			unlinkedSyms: []string{
+				"github.com/nsgo-dev/nsgo/internal/driver.ParseSVG",
+				"github.com/nsgo-dev/nsgo/core.MustParseSVG",
+				"github.com/nsgo-dev/nsgo/internal/cldr.tables",
+			},
+		},
+		{
+			name: "minigame", goos: "js", goarch: "wasm", tags: "nsgominiprogram,nsgominigame,nsgo_noshader",
+			unlinkedPkgs: []string{
+				"go.yaml.in/yaml/v3",
+				"regexp",
+				"crypto/ed25519",
+				"github.com/nsgo-dev/nsgo/internal/platform/updates",
+				"github.com/yuin/goldmark",
+				"encoding/xml",
+				"github.com/nsgo-dev/nsgo/internal/cldr",
+				"golang.org/x/text/language",
+				"golang.org/x/text/feature/plural",
+				"golang.org/x/text/message",
+				"golang.org/x/text/number",
+				"mime",
+			},
+			unlinkedSyms: []string{
+				"github.com/nsgo-dev/nsgo/internal/driver.ParseSVG",
+				"github.com/nsgo-dev/nsgo/core.MustParseSVG",
+				"github.com/nsgo-dev/nsgo/internal/cldr.tables",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			linked, syms := linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/uicommon", tc.goos, tc.goarch, tc.tags)
+			for _, pkg := range tc.unlinkedPkgs {
+				if linked[pkg] {
+					t.Errorf("common ui app links %s", pkg)
+				}
+			}
+			for _, sym := range tc.unlinkedSyms {
+				if syms[sym] {
+					t.Errorf("common ui app links %s", sym)
+				}
+			}
+		})
 	}
 }
 
@@ -175,7 +282,7 @@ func TestAutomationAppLinks(t *testing.T) {
 	}
 }
 
-// TestFeatureAppLinks verifies that an app constructing a shader, canvas, video, web view and native component links each backend's implementation for all of them.
+// TestFeatureAppLinks verifies that an app constructing a shader, canvas, video, web view, native component and GPU view links each backend's implementation for all of them.
 func TestFeatureAppLinks(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("needs the go command")
@@ -209,6 +316,30 @@ func TestAndroidDNSLinks(t *testing.T) {
 	}
 }
 
+// TestCoreImportsNoNet verifies that core reaches no networking on any target, so an offline app that imports it brings in net only through a backend or its own code; golang.org/x/sys/windows, for one, imports net.
+func TestCoreImportsNoNet(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	for _, target := range linkTargets {
+		t.Run(target[0]+"_"+target[1], func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", modulePath+"/core")
+			cmd.Dir = moduleRoot
+			cmd.Env = append(os.Environ(), "GOOS="+target[0], "GOARCH="+target[1], "CGO_ENABLED=0", "GOFLAGS=")
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("go list: %v\n%s", err, stderr.Bytes())
+			}
+			if slices.Contains(strings.Fields(string(out)), "net") {
+				t.Errorf("core imports net on %s/%s", target[0], target[1])
+			}
+		})
+	}
+}
+
 // TestDevBuildsLink builds the minimal app as nsgo dev does, with the dev client (nsgodev), for each target, which TestReleaseBuildsLinkNoDevClient does for this machine's alone, and checks that the client, which reaches the dev server over HTTP, links.
 func TestDevBuildsLink(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
@@ -225,9 +356,43 @@ func TestDevBuildsLink(t *testing.T) {
 	t.Run("miniprogram_release", func(t *testing.T) {
 		t.Parallel()
 		linked := linkedPackages(t, "js", "wasm", "nsgominiprogram,nsgo_noshader")
-		for _, pkg := range []string{"net/http", "github.com/nsgo-dev/nsgo/internal/dev/locales"} {
+		for _, pkg := range []string{
+			"net/http",
+			"github.com/nsgo-dev/nsgo/internal/dev/locales",
+			"go.yaml.in/yaml/v3",
+			"regexp",
+			"crypto/ed25519",
+			"github.com/nsgo-dev/nsgo/internal/platform/updates",
+			"github.com/yuin/goldmark",
+			"encoding/xml",
+			"github.com/nsgo-dev/nsgo/internal/cldr",
+			"golang.org/x/text/language",
+			"mime",
+		} {
 			if linked[pkg] {
 				t.Errorf("a release mini program links %s", pkg)
+			}
+		}
+	})
+	t.Run("minigame_release", func(t *testing.T) {
+		t.Parallel()
+		linked := linkedPackages(t, "js", "wasm", "nsgominiprogram,nsgominigame,nsgo_noshader")
+		// A game with no canvas leaves the canvas player out (EnableCanvas).
+		for _, pkg := range []string{"net/http", "github.com/nsgo-dev/nsgo/internal/dev/locales", "go.yaml.in/yaml/v3", "regexp", "github.com/nsgo-dev/nsgo/internal/platform/canvas2d"} {
+			if linked[pkg] {
+				t.Errorf("a release mini game links %s", pkg)
+			}
+		}
+	})
+	t.Run("minigame_dev", func(t *testing.T) {
+		t.Parallel()
+		linked := linkedPackages(t, "js", "wasm", "nsgominiprogram,nsgominigame,nsgo_noshader,nsgodev")
+		if !linked["github.com/nsgo-dev/nsgo/internal/dev/locales"] {
+			t.Error("a dev mini game does not link the dev client")
+		}
+		for _, pkg := range []string{"net/http", "runtime/pprof", "runtime/trace"} {
+			if linked[pkg] {
+				t.Errorf("a dev mini game links %s, which its dev client reaches the dev server without", pkg)
 			}
 		}
 	})
@@ -436,6 +601,25 @@ func TestMiniProgramAutomationIsGated(t *testing.T) {
 	autoFiles := listFiles("./internal/platform/miniprogram", "nsgominiprogram,nsgo_noshader,nsgodev,nsgoautomation")
 	if !slices.Contains(autoFiles, "automation.go") || !slices.Contains(autoFiles, "testsurface.go") || slices.Contains(autoFiles, "automation_off.go") {
 		t.Errorf("miniprogram automation files = %v", autoFiles)
+	}
+	// A mini game builds the same package with nsgominigame: its screen surface instead of the mini program's.
+	game := listFiles("./internal/platform/miniprogram", "nsgominiprogram,nsgominigame,nsgo_noshader")
+	program := listFiles("./internal/platform/miniprogram", "nsgominiprogram,nsgo_noshader")
+	if !slices.Contains(game, "minigame.go") || slices.Contains(game, "run.go") || !slices.Contains(game, "automation_off.go") {
+		t.Errorf("minigame files = %v", game)
+	}
+	// A mini game's dev build with the automation screenshots through the screen painter; without it, the automation stays out.
+	for _, tags := range []string{"nsgominiprogram,nsgominigame,nsgo_noshader", "nsgominiprogram,nsgominigame,nsgo_noshader,nsgodev"} {
+		if files := listFiles("./internal/platform/miniprogram", tags); slices.Contains(files, "automation.go") || slices.Contains(files, "testsurface.go") {
+			t.Errorf("minigame tags=%q compiled the automation: %v", tags, files)
+		}
+	}
+	gameAuto := listFiles("./internal/platform/miniprogram", "nsgominiprogram,nsgominigame,nsgo_noshader,nsgodev,nsgoautomation")
+	if !slices.Contains(gameAuto, "automation.go") || slices.Contains(gameAuto, "automation_off.go") || !slices.Contains(gameAuto, "minigame.go") {
+		t.Errorf("minigame automation files = %v", gameAuto)
+	}
+	if slices.Contains(program, "minigame.go") || !slices.Contains(program, "run.go") {
+		t.Errorf("miniprogram files = %v", program)
 	}
 	linked := linkedPackages(t, "js", "wasm", "nsgominiprogram,nsgo_noshader")
 	for _, pkg := range []string{"testing", "github.com/nsgo-dev/nsgo/nsgotest", "github.com/nsgo-dev/nsgo/internal/automation", "net/http", "image/png"} {

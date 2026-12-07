@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -290,6 +291,7 @@ const (
 	GPUDim2D GPUTextureDimension = iota
 	GPUDimCube
 	GPUDim2DArray
+	GPUDim3D
 )
 
 // Canonical cubemap face layer indices (ArrayLayer 0..5), matching WebGPU, Metal, Direct3D, and OpenGL.
@@ -327,6 +329,27 @@ func GPUMipSize(width, height, mipLevel uint32) (uint32, uint32) {
 		h = 1
 	}
 	return w, h
+}
+
+// GPUMipLevels3D returns the number of mipmap levels in a full chain from width x height x depth down to 1x1x1.
+func GPUMipLevels3D(width, height, depth uint32) uint32 {
+	m := max(width, max(height, depth))
+	if m == 0 {
+		return 0
+	}
+	var levels uint32 = 1
+	for m > 1 {
+		m >>= 1
+		levels++
+	}
+	return levels
+}
+
+// GPUMipSize3D returns the dimensions of mipLevel for a 3D base texture of width x height x depth (clamped to a minimum of 1x1x1).
+func GPUMipSize3D(width, height, depth, mipLevel uint32) (uint32, uint32, uint32) {
+	w, h := GPUMipSize(width, height, mipLevel)
+	d := max(depth>>mipLevel, 1)
+	return w, h, d
 }
 
 // GPUTextureUsage is a bitmask of permitted uses for a GPU texture.
@@ -650,6 +673,7 @@ type GPUViewConfig struct {
 // GPULimits reports device capability limits.
 type GPULimits struct {
 	MaxTextureDimension2D         uint32
+	MaxTextureDimension3D         uint32
 	MaxBufferSize                 uint64
 	MaxUniformBufferSize          uint64
 	MaxStorageBufferBindingSize   uint64
@@ -671,6 +695,7 @@ type GPULimits struct {
 func DefaultGPULimits() GPULimits {
 	return GPULimits{
 		MaxTextureDimension2D:         4096,
+		MaxTextureDimension3D:         2048,
 		MaxBufferSize:                 256 << 20,
 		MaxUniformBufferSize:          64 << 10,
 		MaxStorageBufferBindingSize:   128 << 20,
@@ -708,9 +733,12 @@ type GPUFeatures struct {
 	StencilTest bool
 	// MipmapGeneration reports support for GPUOpGenerateMipmaps (box-filtered mip chains generated on the device).
 	MipmapGeneration bool
-	// ImportD3D11Shared and ImportDMABuf report support for GPUOpImportTexture of each GPUExternalTextureKind.
+	// ImportD3D11Shared, ImportDMABuf and ImportIOSurface report support for GPUOpImportTexture of each GPUExternalTextureKind.
 	ImportD3D11Shared bool
 	ImportDMABuf      bool
+	ImportIOSurface   bool
+	// Texture3D reports support for GPUDim3D (volume) textures.
+	Texture3D bool
 }
 
 // SupportsImport reports whether f supports GPUOpImportTexture of kind.
@@ -720,6 +748,8 @@ func (f GPUFeatures) SupportsImport(kind GPUExternalTextureKind) bool {
 		return f.ImportD3D11Shared
 	case GPUExternalDMABuf:
 		return f.ImportDMABuf
+	case GPUExternalIOSurface:
+		return f.ImportIOSurface
 	default:
 		return false
 	}
@@ -740,6 +770,7 @@ func DefaultSoftwareGPUFeatures() GPUFeatures {
 		ExtendedFormats:        true,
 		StencilTest:            true,
 		MipmapGeneration:       true,
+		Texture3D:              true,
 	}
 }
 
@@ -793,12 +824,7 @@ func (f GPUFeatures) SupportsCompressedFormat(fm GPUTextureFormat) bool {
 		return false
 	}
 	if len(f.CompressedFormats) > 0 {
-		for _, candidate := range f.CompressedFormats {
-			if candidate == fm {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(f.CompressedFormats, fm)
 	}
 	switch fm {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
@@ -829,6 +855,7 @@ type GPUTextureDesc struct {
 	Dimension   GPUTextureDimension
 	Width       uint32
 	Height      uint32
+	Depth       uint32
 	Layers      uint32
 	MipLevels   uint32
 	SampleCount int
@@ -844,6 +871,8 @@ const (
 	GPUExternalD3D11Shared GPUExternalTextureKind = iota + 1
 	// GPUExternalDMABuf is a Linux DMA-BUF imported through EGL_EXT_image_dma_buf_import.
 	GPUExternalDMABuf
+	// GPUExternalIOSurface is an Apple IOSurface, or a CVPixelBuffer backed by one, imported through newTextureWithDescriptor:iosurface:plane:.
+	GPUExternalIOSurface
 )
 
 // GPUDMABufPlane is one plane of a DMA-BUF: its file descriptor, byte offset and row pitch.
@@ -864,7 +893,7 @@ type GPUExternalTextureDesc struct {
 	Height uint32
 	Format GPUTextureFormat
 
-	// D3D11: the shared NT handle, the plane of a planar texture (0 luma, 1 chroma for NV12 and P010), and the keyed mutex to hold while reading it.
+	// D3D11: the shared NT handle, the plane of a planar texture (0 luma, 1 chroma for NV12 and P010), and the keyed mutex to hold while reading it. IOSurface: the IOSurfaceRef or CVPixelBufferRef and the plane.
 	Handle     uintptr
 	Plane      uint32
 	KeyedMutex bool
@@ -1063,6 +1092,7 @@ type GPUTextureCopy struct {
 	ArrayLayer uint32
 	OriginX    uint32
 	OriginY    uint32
+	OriginZ    uint32
 }
 
 // GPUDataLayout describes linear pixel data layout in a Go byte slice or buffer.
@@ -1076,7 +1106,7 @@ type GPUDataLayout struct {
 type GPUTextureRegion struct {
 	MipLevel   uint32
 	ArrayLayer uint32
-	X, Y       uint32
+	X, Y, Z    uint32
 	Width      uint32
 	Height     uint32
 }

@@ -2,6 +2,7 @@ package miniprogram
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -113,6 +114,23 @@ func (m *mounter) touch(id driver.NodeID, seq int, phase driver.GesturePhase, ch
 		return
 	}
 	t.event = seq
+	if phase == driver.GestureBegan && len(changed) > 0 && m.selecting != nil && !m.selHandleActive && !m.selDragging {
+		if !m.selectionContains(changed[0].page) {
+			m.clearSelection()
+			m.flush()
+		}
+	}
+	if m.selDragging {
+		switch phase {
+		case driver.GestureChanged:
+			if len(changed) > 0 {
+				m.selectDrag(changed[0].page)
+			}
+			return
+		case driver.GestureEnded, driver.GestureCancelled:
+			m.selDragging = false
+		}
+	}
 	v := m.view(id)
 	for _, f := range changed {
 		switch phase {
@@ -328,8 +346,7 @@ func (m *mounter) hitView(v *view, p driver.Point) *view {
 			childPoint.X += v.offset.X
 			childPoint.Y += v.offset.Y
 		}
-		for i := len(v.children) - 1; i >= 0; i-- {
-			c := v.children[i]
+		for _, c := range slices.Backward(v.children) {
 			if c.kind == driver.KindModal {
 				continue
 			}
@@ -345,8 +362,8 @@ func (m *mounter) hitView(v *view, p driver.Point) *view {
 }
 
 func (m *mounter) hitAt(p driver.Point) *view {
-	for i := len(m.modals) - 1; i >= 0; i-- {
-		if h := m.hitView(m.modals[i], p); h != nil {
+	for _, v := range slices.Backward(m.modals) {
+		if h := m.hitView(v, p); h != nil {
 			return h
 		}
 	}

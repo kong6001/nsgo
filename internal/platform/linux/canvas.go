@@ -8,7 +8,7 @@ import (
 	"log"
 	"math"
 	"slices"
-	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -70,6 +70,28 @@ var (
 	pangoCairoLayoutPath         func(cr, layout uintptr)
 )
 
+// What TextRenderingGeometricPrecision sets on a text's Pango context.
+var (
+	pangoContextGetFontMap             func(context uintptr) uintptr
+	pangoContextGetBaseDir             func(context uintptr) int32
+	pangoContextSetRoundGlyphPositions func(context uintptr, round bool)
+	pangoCairoContextSetFontOptions    func(context, options uintptr)
+	cairoFontOptionsCreate             func() uintptr
+	cairoFontOptionsSetHintMetrics     func(options uintptr, metrics int32)
+	cairoFontOptionsSetHintStyle       func(options uintptr, style int32)
+)
+
+// geometricFontOptions are Cairo's font options for glyphs placed exactly:
+// no hinting of their outlines or metrics. They live as long as the
+// process.
+var geometricFontOptions = sync.OnceValue(func() uintptr {
+	const hintStyleNone, hintMetricsOff = 1, 2
+	o := cairoFontOptionsCreate()
+	cairoFontOptionsSetHintStyle(o, hintStyleNone)
+	cairoFontOptionsSetHintMetrics(o, hintMetricsOff)
+	return o
+})
+
 func bindCanvas(cairoLib, pangocairoLib uintptr) {
 	reg := purego.RegisterLibFunc
 	reg(&cairoSetDash, cairoLib, "cairo_set_dash")
@@ -101,7 +123,14 @@ func bindCanvas(cairoLib, pangocairoLib uintptr) {
 	reg(&cairoPopGroup, cairoLib, "cairo_pop_group")
 	reg(&cairoImageSurfaceCreateFor, cairoLib, "cairo_image_surface_create_for_data")
 	reg(&pangoCairoLayoutPath, pangocairoLib, "pango_cairo_layout_path")
-	bindRaster(cairoLib)
+	bindSyscall(&pangoContextGetFontMap, pangoLib, "pango_context_get_font_map")
+	bindSyscall(&pangoContextGetBaseDir, pangoLib, "pango_context_get_base_dir")
+	bindSyscall(&pangoContextSetRoundGlyphPositions, pangoLib, "pango_context_set_round_glyph_positions")
+	bindSyscall(&pangoCairoContextSetFontOptions, pangocairoLib, "pango_cairo_context_set_font_options")
+	bindSyscall(&cairoFontOptionsCreate, cairoLib, "cairo_font_options_create")
+	bindSyscall(&cairoFontOptionsSetHintMetrics, cairoLib, "cairo_font_options_set_hint_metrics")
+	bindSyscall(&cairoFontOptionsSetHintStyle, cairoLib, "cairo_font_options_set_hint_style")
+	bindRasterCairo(cairoLib)
 }
 
 // Cairo's operators of each CompositeOp.
@@ -133,14 +162,19 @@ type canvasState struct {
 // canvasPlayer replays a drawing into a Cairo context, as the web's 2D
 // context does.
 type canvasPlayer struct {
-	w      *window
-	v      *view
-	cr     uintptr
-	base   cairoMatrix // the canvas's own coordinates
-	size   rect
-	st     canvasState
-	stack  []canvasState
-	waited bool
+	w                *window
+	v                *view
+	drawing          *driver.Drawing
+	cr               uintptr
+	base             cairoMatrix // the canvas's own coordinates
+	size             rect
+	scale            float64
+	textContext      uintptr
+	resolveImage     func(driver.ImageSource) *imageSlot
+	resolveOffscreen func(*driver.OffscreenCanvas) *offscreenEntry
+	st               canvasState
+	stack            []canvasState
+	waited           bool
 }
 
 // changedNatives hands components the animated props that changed.
@@ -162,16 +196,16 @@ func (w *window) playCanvas(v *view, cr uintptr, r rect) {
 // (raster.go) and calling before, when set, with each op's index first.
 func (w *window) playCanvasFrom(v *view, cr uintptr, r rect, ops []driver.DrawOp, split driver.CanvasSplit,
 	before func(at int)) {
-	w.playCanvasOps(v, cr, r, ops, split, before)
+	w.playCanvasOps(v, v.drawing, cr, r, ops, split, before)
 }
 
-func (w *window) playCanvasOps(v *view, cr uintptr, r rect, ops []driver.DrawOp, split driver.CanvasSplit,
+func (w *window) playCanvasOps(v *view, d *driver.Drawing, cr uintptr, r rect, ops []driver.DrawOp, split driver.CanvasSplit,
 	before func(at int)) bool {
 	cairoSave(cr)
 	cairoRectangle(cr, r.x, r.y, r.w, r.h)
 	cairoClip(cr)
 	cairoTranslate(cr, r.x, r.y)
-	p := &canvasPlayer{w: w, v: v, cr: cr, size: r,
+	p := &canvasPlayer{w: w, v: v, drawing: d, cr: cr, size: r,
 		st: canvasState{fill: driver.RGB(0x000000), stroke: driver.RGB(0x000000), width: 1, miter: 10, alpha: 1}}
 	cairoGetMatrix(cr, &p.base)
 	cairoNewPath(cr)
@@ -479,9 +513,15 @@ func (p *canvasPlayer) shadowed(draw func(cr uintptr)) {
 		draw(p.cr)
 		return
 	}
-	scale := math.Max(float64(p.w.env.PixelRatio), 1)
-	if p.v != nil && p.v.canvas.raster != nil && p.v.canvas.raster.scale > 0 {
-		scale = p.v.canvas.raster.scale
+	scale := p.scale
+	if scale <= 0 {
+		scale = 1
+		if p.w != nil {
+			scale = math.Max(float64(p.w.env.PixelRatio), 1)
+		}
+		if p.v != nil && p.v.canvas.raster != nil && p.v.canvas.raster.scale > 0 {
+			scale = p.v.canvas.raster.scale
+		}
 	}
 	blur := float64(sh.R) / 2 * scale // the Gaussian's deviation
 	pad := math.Ceil(3 * blur)
@@ -563,7 +603,8 @@ func (p *canvasPlayer) text(op *driver.DrawOp) {
 		return
 	}
 	cr := p.cr
-	l := canvasLayout(cr, op.Text, op.Font)
+	precise := op.TextRendering == driver.TextRenderingGeometricPrecision
+	l := p.textLayout(op.Text, op.Font, precise)
 	defer gObjectUnref(l)
 	baseline := float64(pangoLayoutGetBaseline(l)) / pangoScale
 	x, y := float64(op.X+op.X1), float64(op.Y+op.Y1)-baseline
@@ -575,7 +616,9 @@ func (p *canvasPlayer) text(op *driver.DrawOp) {
 	}()
 	cairoNewPath(cr)
 	stroke := op.Kind == driver.DrawStrokeText
-	if !stroke && p.st.fillGrad == nil && p.st.shadow.Color&0xff == 0 {
+	// Cairo shows glyphs at whole pixels down, where their outlines
+	// fill exactly.
+	if !stroke && !precise && p.st.fillGrad == nil && p.st.shadow.Color&0xff == 0 {
 		cairoMoveTo(cr, x, y)
 		setColorAlpha(cr, p.st.fill, p.st.alpha)
 		pangoCairoShowLayout(cr, l)
@@ -595,17 +638,38 @@ func (p *canvasPlayer) text(op *driver.DrawOp) {
 	})
 }
 
-// canvasLayout returns text in font as a Pango layout for cr.
-func canvasLayout(cr uintptr, text string, font driver.Font) uintptr {
+// textLayout returns text in font as a Pango layout for p.cr, using p.textContext
+// when set so windowless or off-main-thread renders never touch the default font map.
+// A precise layout neither hints nor rounds its glyphs' positions, in a
+// context of its own.
+func (p *canvasPlayer) textLayout(text string, font driver.Font, precise bool) uintptr {
 	if font.Size == 0 {
 		font.Size = driver.DefaultFontSize
 	}
-	l := pangoCairoCreateLayout(cr)
+	var l uintptr
+	switch {
+	case p.textContext != 0 && precise:
+		ctx := pangoFontMapCreateContext(pangoContextGetFontMap(p.textContext))
+		pangoContextSetBaseDir(ctx, pangoContextGetBaseDir(p.textContext))
+		geometricContext(ctx)
+		pangoCairoUpdateContext(p.cr, ctx)
+		l = pangoLayoutNew(ctx)
+		gObjectUnref(ctx) // the layout keeps it
+	case p.textContext != 0:
+		pangoCairoUpdateContext(p.cr, p.textContext)
+		l = pangoLayoutNew(p.textContext)
+	default:
+		l = pangoCairoCreateLayout(p.cr) // in a context of its own
+		if precise {
+			geometricContext(pangoLayoutGetContext(l))
+			pangoLayoutContextChanged(l)
+		}
+	}
 	desc := fontDescription(font, uiFontFamily())
 	defer pangoFontDescriptionFree(desc)
 	pangoLayoutSetFontDescription(l, desc)
 	// A description has no OpenType features; an attribute carries them.
-	if f := fontFeatures(font.Variant); f != "" {
+	if f := driver.FontPangoFeatures(font); f != "" {
 		attrs := pangoAttrListNew()
 		pangoAttrListInsert(attrs, pangoAttrFontFeaturesNew(cstr(f)))
 		pangoLayoutSetAttributes(l, attrs)
@@ -613,6 +677,12 @@ func canvasLayout(cr uintptr, text string, font driver.Font) uintptr {
 	}
 	pangoLayoutSetText(l, cstr(text), int32(len(text)))
 	return l
+}
+
+// geometricContext makes ctx place glyphs exactly.
+func geometricContext(ctx uintptr) {
+	pangoCairoContextSetFontOptions(ctx, geometricFontOptions())
+	pangoContextSetRoundGlyphPositions(ctx, false)
 }
 
 // fontDescription returns a new PangoFontDescription of font, whose size is set and whose system families are the UI font ui. The caller frees it.
@@ -626,20 +696,10 @@ func fontDescription(font driver.Font, ui string) uintptr {
 	if font.Italic {
 		pangoFontDescriptionSetStyle(desc, pangoStyleItalic)
 	}
-	return desc
-}
-
-// fontFeatures is v's OpenType features as Pango's font-features
-// attribute takes them, "smcp 1, tnum 1"; empty when it has none.
-func fontFeatures(v driver.FontVariant) string {
-	var b strings.Builder
-	for i, tag := range v.Tags() {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(tag + " 1")
+	if vars := driver.FontPangoVariations(font); vars != "" {
+		pangoFontDescriptionSetVariations(desc, cstr(vars))
 	}
-	return b.String()
+	return desc
 }
 
 // canvasImages are the images a window's canvases draw, by
@@ -649,23 +709,24 @@ type canvasImages map[string]*imageSlot
 // image draws op's image once it is loaded, and the canvas again when it
 // loads.
 func (p *canvasPlayer) image(op *driver.DrawOp) {
-	if op.Image == nil {
+	imgSrc := p.drawing.Image(op)
+	if imgSrc == nil {
 		return
 	}
 	var surf uintptr
 	var picWidth int
 	var nat driver.Size
-	if op.Image.Offscreen != nil {
-		e := p.w.offscreenSurface(p.v, op.Image.Offscreen)
+	if imgSrc.Offscreen != nil {
+		e := p.offscreenSurface(imgSrc.Offscreen)
 		if e == nil || e.surface == 0 {
 			return
 		}
-		surf, picWidth, nat = e.tinted(op), e.width, offscreenPoints(*op.Image, e)
+		surf, picWidth, nat = e.tinted(op), e.width, offscreenPoints(*imgSrc, e)
 		if surf == 0 {
 			return
 		}
 	} else {
-		s := p.w.canvasImage(*op.Image, p.v)
+		s := p.canvasImage(*imgSrc)
 		if s == nil || s.pic == nil {
 			p.waited = p.waited || (s != nil && s.load != nil)
 			return
@@ -711,6 +772,9 @@ func (p *canvasPlayer) drawImage(op *driver.DrawOp, surf uintptr, picWidth int, 
 		k := float64(nat.Width) / float64(picWidth)
 		cairoScale(cr, k, k)
 		setPictureSource(cr, surf, op.Sampling)
+		// Pad edge texels so bilinear scaling does not blend with transparent
+		// pixels outside the source surface; the clip above bounds the draw.
+		cairoPatternSetExtend(cairoGetSource(cr), 3) // CAIRO_EXTEND_PAD
 		cairoPaintWithAlpha(cr, p.st.alpha)
 		cairoRestore(cr)
 	})
@@ -967,10 +1031,8 @@ func (w *window) canvasFrame(src driver.ImageSource) *imageSlot {
 }
 
 func appendView(vs []*view, v *view) []*view {
-	for _, o := range vs {
-		if o == v {
-			return vs
-		}
+	if slices.Contains(vs, v) {
+		return vs
 	}
 	return append(vs, v)
 }

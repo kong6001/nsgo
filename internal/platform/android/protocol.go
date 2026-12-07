@@ -1,11 +1,13 @@
 package android
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image"
+	"io"
 	"math"
 	"net/url"
 	"strconv"
@@ -29,6 +31,27 @@ func checkMessage(kind byte, n int) error {
 		return fmt.Errorf("a message (kind %d) of %d bytes is over the %d MiB the Android runtime reads", kind, n, maxMessage>>20)
 	}
 	return nil
+}
+
+// readFramePayload reads a size-byte message payload from r, reusing *scratch when
+// scratch is non-nil, reuse is true, and size <= 4096.
+func readFramePayload(r *bufio.Reader, size uint32, scratch *[]byte, reuse bool) ([]byte, error) {
+	if size == 0 {
+		return nil, nil
+	}
+	var payload []byte
+	if scratch != nil && reuse && size <= 4096 {
+		if cap(*scratch) < int(size) {
+			*scratch = make([]byte, size)
+		}
+		payload = (*scratch)[:size]
+	} else {
+		payload = make([]byte, size)
+	}
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 // maxShaderPixels is the most bytes of shader pixels a batch carries, leaving room in its message for the rest of the batch (maxMessage). An image over it never goes.
@@ -331,7 +354,7 @@ func spoken(lang string) []string {
 		m.RoleSpinButton(), m.RoleHeadingLevel("{level}"), m.StateLevel("{level}"),
 		m.RoleListBox(), m.RoleOption(), m.RoleComboBox(), m.RoleGroup(), m.RoleRegion(), m.RoleNavigation(),
 		m.RoleTree(), m.RoleTreeItem(), m.RoleToolbar(),
-		m.StatePressed(), m.StateBusy(),
+		m.StatePressed(), m.StateBusy(), m.RoleTreeGrid(), m.RoleRowHeader(),
 	}
 }
 
@@ -345,10 +368,19 @@ func writeStyle(w *writer, t *driver.TextStyle, prepareSurface bool) {
 	w.points(t.LineHeight)
 	w.points(t.LetterSpacing)
 	w.byte(byte(t.Align))
+	variations := driver.FontAndroidVariationSettings(t.Font)
+	hasAxes := variations != ""
+	hasFeatures := len(t.Font.Features) > 0
 	w.flags(t.Font.Italic,
 		t.Decoration&driver.TextDecorationUnderline != 0,
-		t.Decoration&driver.TextDecorationLineThrough != 0, t.RTL, prepareSurface)
+		t.Decoration&driver.TextDecorationLineThrough != 0, t.RTL, prepareSurface, hasAxes, hasFeatures)
 	w.byte(byte(t.Font.Variant))
+	if hasAxes {
+		w.str(variations)
+	}
+	if hasFeatures {
+		w.str(driver.FontAndroidFeatureSettings(t.Font))
+	}
 }
 
 // writeViewProps writes a view's props as NsgoView.props reads it.
@@ -527,10 +559,7 @@ func (r *reader) bytes() []byte {
 }
 
 func (r *reader) str() string {
-	n := int(r.u32())
-	if n > len(r.buf) {
-		n = len(r.buf)
-	}
+	n := min(int(r.u32()), len(r.buf))
 	s := string(r.buf[:n])
 	r.buf = r.buf[n:]
 	return s
@@ -593,6 +622,18 @@ const capCapture = 8
 
 // capFolderHandles is the fourth capability byte's bit for a runtime that keeps opened document descriptors across folder reads (Protocol.CAP_FOLDER_HANDLES): an older runtime treats every folder op other than folderList as a stateless folderRead, so Go opens handles only when this bit is set.
 const capFolderHandles = 16
+
+// capFolderPersist is the fourth capability byte's bit for a runtime that supports persistent directory grants: pickDirPersist on ItemPickDirectories and folderReopen / folderRelease on msgFolder (Protocol.CAP_FOLDER_PERSIST).
+const capFolderPersist = 32
+
+// pickDirPersist is bit 31 of ItemPickDirectories's limit word requesting a persistable SAF read grant (Protocol.PICK_DIR_PERSIST); older runtimes ignore the limit word.
+const pickDirPersist = 1 << 31
+
+// capFetchNoRedirect is the fourth capability byte's bit for a runtime that honors fetchNoRedirect in Downloads.java without following HTTP redirects (Protocol.CAP_FETCH_NO_REDIRECT): without it, Go refuses checked image fetches rather than letting HttpURLConnection follow redirects unchecked.
+const capFetchNoRedirect = 64
+
+// capDataSync is the fourth capability byte's bit for a runtime that reads extDataSync and runs DataSyncService (Protocol.CAP_DATA_SYNC): Go sends extDataSync only when this bit is set.
+const capDataSync = 128
 
 // readEnvironmentCapabilities reads the environment as readEnvironment does, with the third and fourth capability bytes, which say what the runtime itself can do (cap* bits) rather than the device, so they stay out of driver.Environment.
 func readEnvironmentCapabilities(r *reader) (driver.Environment, byte, byte) {
@@ -797,6 +838,10 @@ func readEvent(r *reader) (uint32, driver.Event, string) {
 		// A web view's platform failure carries its domain in data and its code in index.
 		ev.Data, ev.Index, data = &driver.WebFailure{Domain: data, Code: ev.Index}, 0, ""
 	}
+	if ev.Kind == driver.EventAccessibilityAction && data != "" {
+		// A canvas node action carries its node ID in data and optional progress flag in finished.
+		ev.CanvasNode, ev.HasValue, ev.Finished, data = data, ev.Finished, false, ""
+	}
 	return from, ev, data
 }
 
@@ -920,7 +965,7 @@ func writeScrollConfig(w *writer, c *driver.ScrollConfig) {
 // readPaste reads the paste an EventPaste carries in its data: lines of "html\t" and UTF-8 HTML in base64, "uri\t" and a file: URL, or "file\t", a MIME type, a tab and the bytes in base64.
 func readPaste(text, data string) *driver.PasteEvent {
 	p := &driver.PasteEvent{Text: text}
-	for _, line := range strings.Split(data, "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		kind, rest, _ := strings.Cut(line, "\t")
 		switch kind {
 		case "html":

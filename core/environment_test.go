@@ -19,6 +19,8 @@ func TestWindowEnvironmentReportsStayIncremental(t *testing.T) {
 		{TitleBar: Edges{Top: 24}},
 		{ThermalState: ThermalFair},
 		{LowPowerMode: LowPowerOn},
+		{Battery: Battery{Level: 0.5, State: BatteryCharging}},
+		{NativeWindow: NativeHandle{Kind: NativeHandleX11, Handle: 9}},
 	} {
 		h.tree.SetEnvironment(env)
 		if h.tree.full {
@@ -102,7 +104,8 @@ func TestSecondaryTargetEnvCapabilities(t *testing.T) {
 		},
 		{
 			name:          "watchOS",
-			in:            Environment{OS: OSIOS, Idiom: IdiomWatch},
+			in:            Environment{OS: OSIOS, Idiom: IdiomWatch, Speak: true},
+			wantSpeak:     true,
 			wantAppleKeys: true,
 		},
 		{

@@ -1,5 +1,5 @@
 // Package tsx runs TSX apps: bundles of what tsx/bundler emits, on the
-// goja JavaScript engine, or the page's own on the web (internal/js),
+// moejs JavaScript engine, or the page's own on the web (internal/js),
 // rendered by core as Go apps are. It is a port
 // of NSH's nsh-js: reactive.go of reactive.rs, dom.go of dom.rs,
 // protocol.go of protocol.rs and modules.go of modules.rs, so a change
@@ -127,9 +127,6 @@ type runtime struct {
 	sliceEnd      time.Time
 	sliceDeadline *deadline
 	continuations continuations
-	// regexTimeout is the shortest sandbox budget, applied to regexp2
-	// patterns because its matcher does not observe goja's interrupt flag.
-	regexTimeout time.Duration
 	// sandbox is a sandboxed runtime's state (Sandbox), nil for the
 	// app's own code.
 	sandbox *sandboxed
@@ -149,10 +146,10 @@ type runtime struct {
 	exportView bool
 	// retainPromiseJobs keeps a native plugin's unstarted work across a budget cut.
 	retainPromiseJobs bool
+	// isolated holds the opaque-origin iframe bridge when a sandboxed package
+	// runs isolated on the web (GOOS=js).
+	isolated *isolatedBridge
 }
-
-// maxCallStack is the native runtime's default and maximum call depth.
-const maxCallStack = 10000
 
 // continuations restores the owner of a promise reaction and runs it untracked, even if a different call settled the promise.
 type continuations struct {
@@ -188,16 +185,17 @@ func (c *continuations) Exited() {
 }
 
 func newRuntime(cx *core.Scope) *runtime {
+	if targetUnsupported {
+		panic(ErrUnsupported)
+	}
 	started.Store(true)
 	r := &runtime{vm: js.New(), cx: cx, modules: map[string]*js.Object{}, warned: map[string]bool{}, origin: cx.Now()}
 	r.root = &node{r: r, kind: kindRegion, elem: core.NewElement(cx, nil)}
 	r.vm.SetFieldNameMapper(js.UncapFieldNameMapper())
-	// Bound recursion in the VM to protect the goroutine's stack.
-	r.vm.SetMaxCallStackSize(maxCallStack)
 	// Date reads the app's clock, a test's manual one included.
 	r.vm.SetTimeSource(cx.WallTime)
 	if !js.Properties().ReactionsAfterCommit {
-		// Goja runs reactions as the outermost JS call returns. Pause
+		// moejs runs reactions as the outermost JS call returns. Pause
 		// tracking so their reads do not subscribe the outer effect.
 		r.continuations.r = r
 		r.vm.SetAsyncContextTracker(&r.continuations)
@@ -294,6 +292,11 @@ func (r *runtime) warn(format string, args ...any) {
 // called the Go code calling it, else to core, which reports it or
 // shows the nearest boundary.
 func (r *runtime) call(fn js.Value, args ...js.Value) js.Value {
+	if r.isolated != nil {
+		if fnID, ok := r.isolated.guestFnID(fn); ok {
+			return r.isolated.callGuest(fnID, args)
+		}
+	}
 	f, ok := js.AssertFunction(fn)
 	if !ok {
 		panic(r.vm.NewTypeError("nsgo: %s is not a function", fn))

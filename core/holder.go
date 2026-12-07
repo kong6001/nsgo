@@ -45,10 +45,10 @@ func (p holderPlace) Render(*Scope) Node { return p }
 // mount implements regionMounter: the region is a place.
 func (p holderPlace) mount(t *Tree, region *node, _ *Scope) {
 	h := p.h
-	if h.scope.disposed || h.t != t {
+	if h.scope.Disposed() || h.t != t {
 		return
 	}
-	region.place = h
+	region.ownExtra().place = h
 	h.places = append(h.places, region)
 	h.show()
 }
@@ -69,11 +69,11 @@ func (h *Holder) show() {
 		at = h.places[k-1]
 	}
 	if h.root == nil {
-		if at == nil || h.scope.disposed {
+		if at == nil || h.scope.Disposed() {
 			return
 		}
 		h.root = t.newRegion(at, h.scope)
-		h.root.held = h
+		h.root.ownExtra().held = h
 		t.within(h.scope, func() { t.mount(h.scope, h.root, h.content(h.scope)) })
 		return
 	}
@@ -93,6 +93,7 @@ func (h *Holder) show() {
 	}
 	h.root.parent = at
 	at.children = append(at.children, h.root)
+	dropLayoutStyles(h.root)
 	t.childrenChanged(at)
 	h.t.keysChanged, h.t.changed = true, true
 	// It inherits from its new place, and brings its marks.
@@ -130,7 +131,7 @@ func (t *Tree) rehost(n *node) {
 		if hn := c.hoist; hn != nil && hn.host != nil && c.parent != nil {
 			if host := t.hostOf(c); host != hn.host && !t.detached(c) {
 				old := hn.host
-				old.hosted = slices.DeleteFunc(old.hosted, func(x *node) bool { return x == c })
+				old.ownExtra().hosted = slices.DeleteFunc(old.hosted, func(x *node) bool { return x == c })
 				t.reorder(old)
 				t.markLayout(old)
 				hn.host = host

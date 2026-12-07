@@ -2,12 +2,83 @@ package ui
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 )
+
+// TestIconButtonActivation presses every variant with and without OnPress, by pointer and by keyboard, and keeps a face's press from opening its menu.
+func TestIconButtonActivation(t *testing.T) {
+	var presses [4]atomic.Int32
+	variants := []struct {
+		name    string
+		variant IconButtonVariant
+	}{
+		{"ghost", IconButtonGhost},
+		{"primary", IconButtonPrimary},
+		{"raised", IconButtonRaised},
+		{"filled", IconButtonFilled},
+	}
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		children := []core.Node{
+			Menu{TestID: "menu", Label: "Actions",
+				Face:     IconButton{Icon: lucide.Ellipsis, TestID: "face"},
+				Children: []core.Node{MenuItem{Text: "Rename"}}},
+		}
+		for i, v := range variants {
+			button := IconButton{Icon: lucide.Plus, Variant: v.variant, TestID: v.name}
+			action := button
+			action.TestID += "-action"
+			action.OnPress = func() { presses[i].Add(1) }
+			children = append(children, button, action)
+		}
+		return core.View{Children: children}
+	})
+
+	for i, v := range variants {
+		for _, active := range []bool{false, true} {
+			id := "id:" + v.name
+			var want int32
+			if active {
+				id += "-action"
+				want++
+			}
+			app.Press(id)
+			if got := presses[i].Load(); got != want {
+				t.Fatalf("%s after pointer press: got %d callbacks, want %d", id, got, want)
+			}
+			app.Focus(id)
+			for _, key := range []string{"space", "enter"} {
+				app.Key(key)
+				if !app.Find(id).Focused {
+					t.Fatalf("%s lost keyboard focus after %s", id, key)
+				}
+				if active {
+					want++
+				}
+				if got := presses[i].Load(); got != want {
+					t.Fatalf("%s after %s: got %d callbacks, want %d", id, key, got, want)
+				}
+			}
+		}
+	}
+
+	app.PressAt("id:face", core.Point{X: 14, Y: 14})
+	if app.Exists("text:Rename") {
+		t.Fatal("pointer press on the icon button opened the enclosing menu")
+	}
+	app.Focus("id:face")
+	app.Key("space")
+	if !app.Find("id:face").Focused || app.Exists("text:Rename") {
+		t.Fatal("keyboard activation escaped the icon button face")
+	}
+	app.Focus("id:menu")
+	app.Key("space")
+	app.Find("text:Rename")
+}
 
 // TestIconButtonShowsItsLabelAsATooltip shows the label of a ghost button and of a circle once the pointer has rested on each, and not before.
 func TestIconButtonShowsItsLabelAsATooltip(t *testing.T) {
@@ -110,4 +181,50 @@ func drawn(dump string) string {
 		}
 	}
 	return b.String()
+}
+
+// TestIconButtonGhostFillsWhileSelected fills a selected ghost button at rest, follows Selected, and keeps hover and press apart from that fill.
+func TestIconButtonGhostFillsWhileSelected(t *testing.T) {
+	var set func(bool)
+	app, p := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		selected := core.NewSignal(cx, false)
+		set = selected.Set
+		return core.View{Style: core.Style{AlignItems: core.AlignStart}, Children: []core.Node{
+			IconButton{Icon: lucide.Bold, Label: "Bold", Selected: selected.Get, OnPress: func() {}, TestID: "bold"},
+			IconButton{Icon: lucide.Plus, Label: "Add", Variant: IconButtonRaised, Selected: selected.Get, TestID: "add"},
+		}}
+	})
+	background := func() core.Color { app.Settle(); return app.Find("id:bold").Style.Background }
+	raised := app.Find("id:add").Children[0].Style.Background
+	if got := background(); got != 0 {
+		t.Fatalf("an unselected ghost button at rest = %x, want no fill", got)
+	}
+	app.Hover("id:bold")
+	if got := background(); got != Alpha(p.Text, 0.08) {
+		t.Fatalf("an unselected ghost button under the pointer = %x, want %x", got, Alpha(p.Text, 0.08))
+	}
+	app.HoverOut()
+
+	set(true)
+	if got := background(); got != Alpha(p.Text, 0.1) {
+		t.Fatalf("a selected ghost button at rest = %x, want %x", got, Alpha(p.Text, 0.1))
+	}
+	app.Hover("id:bold")
+	if got := background(); got != Alpha(p.Text, 0.14) {
+		t.Fatalf("a selected ghost button under the pointer = %x, want %x", got, Alpha(p.Text, 0.14))
+	}
+	app.PressDown("id:bold")
+	if got := background(); got != Alpha(p.Text, 0.18) {
+		t.Fatalf("a selected ghost button held down = %x, want %x", got, Alpha(p.Text, 0.18))
+	}
+	app.PressUp("id:bold")
+	app.HoverOut()
+	if got := app.Find("id:add").Children[0].Style.Background; got != raised {
+		t.Fatalf("a selected raised circle = %x, want its rest face %x", got, raised)
+	}
+
+	set(false)
+	if got := background(); got != 0 {
+		t.Fatalf("a ghost button no longer selected = %x, want no fill", got)
+	}
 }

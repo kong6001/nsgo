@@ -25,26 +25,11 @@ import (
 // (commitPending): a press, a mouse move, a scroll gesture's start, a
 // selection.
 //
-// A scroll view moves along its main axis only. Trackpads follow the
-// system: a gesture rubber-bands past the edges unless NoBounces and
-// springs back when the fingers lift, and the momentum after it is the
-// system's, shown in step with the display (scrollbar.Resampler), which
-// bounces at the edge it reaches; snapping views snap from the release
-// instead. Mouse wheels move 10
-// points a line, stop at the edges, and snapping views settle once the
-// notches stop. A scroll stays on the view it began in: a gesture and its
-// momentum until they end, wheel notches while they come within 200 ms.
-// Mouse drags never scroll; the mouse drags the indicator as a scroll
-// bar. Pulling a refreshable view past its top refreshes it, and a
-// spinner, or the app's own indicator, keeps room above the content while
-// it refreshes. A view that zooms moves along both axes instead
-// (zoom.go). DecelerationRate shapes only snaps; the keyboard props do
-// nothing on the Mac, as in NSH.
+// A scroll view moves along its main axis only. Trackpads follow the system: a gesture rubber-bands past the edges unless NoBounces and springs back when the fingers lift, and the momentum after it is the system's, shown in step with the display (scrollbar.Resampler), which bounces at the edge it reaches; snapping views snap from the release instead. Mouse wheels move 40 points a line, as Safari and Chrome do, stop at the edges, and snapping views settle once the notches stop. A scroll stays on the view it began in: a gesture and its momentum until they end, wheel notches while they come within 200 ms. Mouse drags never scroll; the mouse drags the indicator as a scroll bar. Pulling a refreshable view past its top refreshes it, and a spinner, or the app's own indicator, keeps room above the content while it refreshes. A view that zooms moves along both axes instead (zoom.go). DecelerationRate shapes only snaps; the keyboard props do nothing on the Mac, as in NSH.
 
 const (
-	// wheelLine is how far a mouse wheel's line scrolls, and wheelLatch
-	// how long its notches stay on the view they began on.
-	wheelLine  = 10
+	// wheelLine is how far a mouse wheel's line scrolls, as in Safari and Chrome on the Mac, and wheelLatch how long its notches stay on the view they began on.
+	wheelLine  = 40
 	wheelLatch = 200 * time.Millisecond
 	// momentumWait is how soon after a gesture the system's momentum
 	// begins, if it does.
@@ -55,10 +40,7 @@ const (
 	// nothing draws, while an endless animation holds it back briefly.
 	commitDelay = 140 * time.Millisecond
 	restWait    = time.Second
-	// A press within thumbGrab of the edge and thumbSlop of the
-	// indicator's ends grabs it, as it is thinner than a pointer is
-	// precise. Its thickness, inset and margins are scrollbar's.
-	thumbGrab driver.Points = 12
+	// A press on the edge's strip (scrollbar.Bar.OnEdge) within thumbSlop of the shown indicator's ends grabs it, as it is thinner than a pointer is precise. Its thickness, inset and margins are scrollbar's.
 	thumbSlop driver.Points = 4
 )
 
@@ -313,6 +295,7 @@ func (v *view) placeZoom(at driver.Point, z float64, showIndicator bool) {
 	s.report = true
 	apple.WithoutAnimation(func() {
 		v.applyOffset()
+		v.drawInputsInSight()
 		v.pinSticky()
 		v.updateOverlay()
 	})
@@ -353,6 +336,49 @@ func (v *view) applyOffset() {
 	if shift != (driver.Point{}) {
 		v.armCommit()
 	}
+}
+
+// drawInputsInSight commits the offset while the translation shows a
+// text input where AppKit's geometry does not: AppKit draws a field's or
+// a text view's text only within the visible rect its bounds give, so
+// one the translation brings into sight would show without its text
+// until the commit.
+func (v *view) drawInputsInSight() {
+	if v.sc.shift == (driver.Point{}) {
+		return
+	}
+	for in := range v.surface.inputs {
+		if !in.inside(v) {
+			continue
+		}
+		part, ok := in.shownPart()
+		if !ok {
+			continue
+		}
+		drawn := objc.Send[apple.CGRect](in.native, selVisibleRect)
+		if !holds(drawn, part) {
+			v.commit()
+			return
+		}
+	}
+}
+
+// inside reports whether v is in scroll view sc's content.
+func (v *view) inside(sc *view) bool {
+	for n := v.up; n != nil; n = n.up {
+		if n == sc {
+			return true
+		}
+	}
+	return false
+}
+
+// holds reports whether r holds b, give or take half a point.
+func holds(r apple.CGRect, b driver.Bounds) bool {
+	const slop = 0.5
+	return float64(b.Origin.X) >= r.Origin.X-slop && float64(b.Origin.Y) >= r.Origin.Y-slop &&
+		float64(b.Origin.X+b.Size.Width) <= r.Origin.X+r.Size.Width+slop &&
+		float64(b.Origin.Y+b.Size.Height) <= r.Origin.Y+r.Size.Height+slop
 }
 
 // armCommit commits the offset to the container's bounds commitDelay
@@ -1190,24 +1216,12 @@ func (v *view) bar() scrollbar.Bar {
 		Content: driver.Size{Width: s.content.Width * z, Height: s.content.Height * z}, Offset: s.at, Inset: s.config.Behavior.ContentInset}
 }
 
-func (v *view) onThumbTrack(p driver.Point) bool {
-	w, h := v.frame.Size.Width, v.frame.Size.Height
-	if p.X < 0 || p.X > w || p.Y < 0 || p.Y > h {
-		return false
-	}
-	if v.sc.config.Horizontal {
-		return p.Y >= h-thumbGrab
-	}
-	if v.surface != nil && v.surface.rtl {
-		return p.X <= thumbGrab
-	}
-	return p.X >= w-thumbGrab
-}
+// onThumbTrack reports whether p, in the view, is on the indicator's track along the edge, which narrows on a view short across it (scrollbar.Bar.GrabWidth).
+func (v *view) onThumbTrack(p driver.Point) bool { return v.bar().OnEdge(p) }
 
-// grabsThumb reports whether a mouse press at p, in the view, grabs the
-// indicator, faded out or not: on the desktop it is a scroll bar.
+// grabsThumb reports whether a mouse press at p, in the view, grabs the indicator, which on the desktop is a scroll bar. Only a shown one takes the press, whether the view's move or the pointer on its track (hovered) showed it, as AppKit's overlay scrollers do: a faded indicator leaves the press to the content beneath (#3089).
 func (v *view) grabsThumb(p driver.Point) bool {
-	if !v.indicates() || v.sc.config.Behavior.NoScroll || !v.onThumbTrack(p) {
+	if !v.indicates() || v.sc.config.Behavior.NoScroll || v.sc.alpha <= 0 || !v.onThumbTrack(p) {
 		return false
 	}
 	r, _, ok := v.thumbRect()

@@ -175,10 +175,10 @@ func (l *limitsFlag) Set(v string) error {
 	case "false":
 		v = ""
 	}
-	for _, kv := range strings.Split(v, ",") {
+	for kv := range strings.SplitSeq(v, ",") {
 		if k, _, _ := strings.Cut(kv, "="); v != "" && v != "default" &&
-			!slices.Contains([]string{"load", "call", "call-total", "stack", "nodes", "timers", "requests", "sounds", "body", "storage", "memory"}, k) {
-			return fmt.Errorf("no limit %q: load, call, call-total, stack, nodes, timers, requests, sounds, body, storage or memory", k)
+			!slices.Contains([]string{"load", "call", "call-total", "nodes", "timers", "requests", "sounds", "body", "storage", "memory"}, k) {
+			return fmt.Errorf("no limit %q: load, call, call-total, nodes, timers, requests, sounds, body, storage or memory", k)
 		}
 	}
 	*l = limitsFlag(v)
@@ -187,7 +187,7 @@ func (l *limitsFlag) Set(v string) error {
 
 func bindDevFlags(fs *flag.FlagSet) *devFlags {
 	f := &devFlags{overrides: bindOverrides(fs)}
-	f.target = stringFlag(fs, "target", "`target` to use: native, tui, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android (a device or emulator), miniprogram_wechat, miniprogram_qq, miniprogram_alipay or miniprogram_douyin (default: nsgo.yaml's dev.target)")
+	f.target = stringFlag(fs, "target", "`target` to use: native, tui, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android (a device or emulator), miniprogram_wechat, miniprogram_qq, miniprogram_alipay, miniprogram_douyin, minigame_wechat or minigame_douyin (default: nsgo.yaml's dev.target)")
 	f.hotReload = boolFlag(fs, "hot-reload", "rebuild and restart on changes (default: nsgo.yaml's dev.hot_reload, else true)")
 	fs.BoolVar(&f.fps, "fps", false, "start the app with --nsgo-fps, showing the performance monitor")
 	fs.IntVar(&f.port, "port", 8080, "the dev server's `port`, which serves the web target; the next free one when taken")
@@ -208,7 +208,7 @@ func bindDevFlags(fs *flag.FlagSet) *devFlags {
 	fs.StringVar(&f.lang, "lang", "", "start the app with --nsgo-lang, in this `locale`, as de or zh-Hant, or a pseudo locale: en-XA accents and lengthens its messages, ar-XB mirrors them")
 	fs.StringVar(&f.team, "team", "", "the Apple developer `team` the iOS target signs with (default: the team Xcode last used)")
 	fs.StringVar(&f.clip, "clip", "", "with -target ios or ios_simulator, run nsgo.yaml's App Clip alone, opened from this `url`, in place of the app")
-	fs.Var(&f.limits, "limits", "run a TSX app sandboxed, as tsx.View runs a package: within the default limits, or those given (`load=10s,call=2s,call-total=0,stack=1000,nodes=200000,timers=10000,requests=32,sounds=256,body=67108864,storage=1048576`), and nsgo.yaml's capabilities")
+	fs.Var(&f.limits, "limits", "run a TSX app sandboxed, as tsx.View runs a package: within the default limits, or those given (`load=10s,call=2s,call-total=0,nodes=200000,timers=10000,requests=32,sounds=256,body=67108864,storage=1048576`), and nsgo.yaml's capabilities")
 	return f
 }
 
@@ -221,7 +221,7 @@ func (f *devFlags) options() devOptions {
 
 func (f *devFlags) apply(p *project) {
 	f.overrides.apply(p)
-	p.Dev.Limits = string(f.limits)
+	p.devLimits = string(f.limits)
 	f.target.replace(&p.Dev.Target)
 	if f.hotReload.set {
 		p.Dev.HotReload = &f.hotReload.value
@@ -243,6 +243,7 @@ type buildFlags struct {
 	notes   string
 	run     bool
 	embed   bool
+	release bool
 	dynamic bool
 	device  string
 	team    string
@@ -251,7 +252,7 @@ type buildFlags struct {
 
 func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	f := &buildFlags{overrides: bindOverrides(fs)}
-	f.targets = stringFlag(fs, "target", "comma-separated `targets`: all for every platform Go and Xcode build, miniprogram for every mini program, or their names; a bare OS such as windows builds both its architectures (default: nsgo.yaml's build.targets)")
+	f.targets = stringFlag(fs, "target", "comma-separated `targets`: all for every platform Go and Xcode build, miniprogram for every mini program, minigame for every mini game, or their names; a bare OS such as windows builds both its architectures (default: nsgo.yaml's build.targets)")
 	f.output = stringFlag(fs, "output", "the `output` directory (default: nsgo.yaml's build.output)")
 	f.ldflags = stringListFlag(fs, "ldflags", "add app linker `flags` to nsgo.yaml's build.ldflags, as go build's -ldflags takes them; repeat for more")
 	f.open = boolFlag(fs, "open", "open the output directory (default: nsgo.yaml's build.open)")
@@ -269,7 +270,8 @@ func bindBuildFlags(fs *flag.FlagSet) *buildFlags {
 	fs.BoolVar(&f.run, "run", false, "start the package built for this machine: the app, the iPhone's, simulator's or Android device's, or the site served")
 	fs.StringVar(&f.device, "device", "", "the `device` -run starts the package on: an iPhone's name, UDID, serial or ECID, a simulator's name or UDID, or an adb serial or emulator's AVD name (default: the only one connected, or the booted simulator)")
 	fs.StringVar(&f.team, "team", "", "the Apple developer `team` -run signs the iPhone's package with (default: the team Xcode last used)")
-	fs.BoolVar(&f.embed, "embed", false, "package the app for iOS and Android apps of their own to embed: an XCFramework and an AAR")
+	fs.BoolVar(&f.embed, "embed", false, "package the app for iOS, tvOS and Android apps of their own to embed: an XCFramework and an AAR")
+	fs.BoolVar(&f.release, "release", false, "add nsgo.yaml's build.release_tags (also added for store and steam builds)")
 	fs.BoolVar(&f.dynamic, "dynamic", false, "with -embed, make the XCFramework of dynamic frameworks, which the host embeds, in place of static libraries")
 	f.sign.bind(fs)
 	return f
@@ -279,7 +281,7 @@ func (f *buildFlags) apply(p *project) {
 	f.overrides.apply(p)
 	if f.targets.set {
 		p.Build.Targets = strings.Split(f.targets.value, ",")
-		p.Build.all = slices.Contains(p.Build.Targets, "all")
+		p.buildAll = slices.Contains(p.Build.Targets, "all")
 	}
 	if f.output.set {
 		p.Build.Output = p.resolve(f.output.value)
@@ -294,10 +296,11 @@ func (f *buildFlags) apply(p *project) {
 	f.jobs.replace(&p.Build.Jobs)
 	f.channel.replace(&p.Updates.Channel)
 	if f.notes != "" {
-		p.Updates.notes, _ = filepath.Abs(f.notes)
+		p.updatesNotes, _ = filepath.Abs(f.notes)
 	}
 	p.Build.LDFlags = append(p.Build.LDFlags, (*f.ldflags)...)
-	p.Build.run, p.Build.embed, p.Build.dynamic = f.run, f.embed, f.dynamic
-	p.Build.device, p.Build.team = f.device, f.team
+	p.buildRun, p.buildEmbed, p.buildDynamic = f.run, f.embed, f.dynamic
+	p.buildReleaseTags = f.release
+	p.buildDevice, p.buildTeam = f.device, f.team
 	f.sign.apply(p)
 }

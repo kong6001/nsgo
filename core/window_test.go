@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -86,6 +88,182 @@ func (w *windows) dispatch(id uint32, ev driver.Event) {
 	}
 	t.Dispatch(ev)
 	w.commit()
+}
+
+func newPlatformMain(t *testing.T, app func(cx *Scope) Node) *windows {
+	w := &windows{t: t, items: map[uint32][]driver.MountItem{}}
+	w.root = testRoot(RootOptions{Post: func(func()) {}, Clock: NewManualClock(time.Unix(0, 0)),
+		Windows: &WindowOptions{Width: 400, Height: 300}, PlatformMain: true})
+	w.app = NewTree(w.root, ApproxTextEngine{})
+	w.app.SetEnvironment(Environment{OS: OSWindows})
+	w.app.Mount(app)
+	w.commit()
+	return w
+}
+
+func TestPlatformMainControlsTheFirstSurface(t *testing.T) {
+	var main *Window
+	var cx *Scope
+	w := newPlatformMain(t, func(root *Scope) Node {
+		cx = root
+		main = root.MainWindow()
+		if main == nil || root.CurrentWindow() != main || !main.Visible() {
+			t.Fatal("the root view did not start in its visible main window")
+		}
+		root.SetTitle("Window title")
+		return Text{Content: "root"}
+	})
+	if got := w.take(0, driver.ItemOpenSurface); len(got) != 0 {
+		t.Fatalf("the main window opened a duplicate surface: %+v", got)
+	}
+	if got := w.texts(0); !slices.Equal(got, []string{"root"}) {
+		t.Fatalf("the first surface renders %q, want the root view", got)
+	}
+	if got := w.take(0, driver.ItemTitle); len(got) != 1 || got[0].Value != "Window title" {
+		t.Fatalf("title commands on the first surface: %+v", got)
+	}
+	w.take(0, driver.ItemWindow)
+	main.Hide()
+	if main.Visible() {
+		t.Fatal("the main window still reports visible after Hide")
+	}
+	main.Show()
+	if !main.Visible() {
+		t.Fatal("the main window still reports hidden after Show")
+	}
+	main.Hide()
+	main.Focus()
+	if !main.Visible() || cx.CurrentWindow() != main {
+		t.Fatal("Focus did not show the same window")
+	}
+	w.commit()
+	var actions []driver.WindowAction
+	for _, it := range w.take(0, driver.ItemWindow) {
+		actions = append(actions, it.Window.Action)
+	}
+	want := []driver.WindowAction{driver.WindowHide, driver.WindowShow, driver.WindowHide, driver.WindowOrderFront}
+	if !slices.Equal(actions, want) {
+		t.Fatalf("window commands on the first surface = %v, want %v", actions, want)
+	}
+}
+
+func TestPlatformMainClosesWithoutEndingSecondaryWindows(t *testing.T) {
+	var main, second, child *Window
+	var rootScope, contentScope *Scope
+	w := newPlatformMain(t, func(cx *Scope) Node {
+		rootScope = cx
+		main = cx.MainWindow()
+		second = cx.OpenWindow(WindowOptions{Title: "Independent"}, nil)
+		child = cx.OpenWindow(WindowOptions{Parent: main}, nil)
+		return Func(func(cx *Scope) Node {
+			contentScope = cx
+			return Text{Content: "root"}
+		})
+	})
+	opened := w.take(0, driver.ItemOpenSurface)
+	if len(opened) != 2 || opened[0].Surface.ParentMain || !opened[1].Surface.ParentMain ||
+		opened[0].Surface.ID == 0 || opened[1].Surface.ID == 0 {
+		t.Fatalf("secondary windows use the wrong surfaces or native parent: %+v", opened)
+	}
+	if second.Closed() || child.Closed() || contentScope.CurrentWindow() != main {
+		t.Fatal("the root content or secondaries did not start in their windows")
+	}
+	w.take(0, driver.ItemWindow)
+	w.dispatch(0, driver.Event{Kind: driver.EventWindowClose})
+	if !main.Closed() || main.Visible() || rootScope.MainWindow() != nil || rootScope.CurrentWindow() != nil {
+		t.Fatal("the closed main window remains available")
+	}
+	if !contentScope.Disposed() || !child.Closed() || second.Closed() || rootScope.Disposed() {
+		t.Fatal("closing the main window did not remove exactly its content and child window")
+	}
+	if got := w.take(0, driver.ItemWindow); len(got) != 1 || got[0].Window.Action != driver.WindowRetireMain {
+		t.Fatalf("closing the first surface sent %+v, want WindowRetireMain", got)
+	}
+	if got := w.take(opened[1].Surface.ID, driver.ItemWindow); len(got) != 1 || got[0].Window.Action != driver.WindowDestroy {
+		t.Fatalf("closing the owned window sent %+v, want WindowDestroy", got)
+	}
+	if got := w.take(0, driver.ItemQuit); len(got) != 0 {
+		t.Fatal("closing the main window quit with an independent secondary still open")
+	}
+	second.Close()
+	w.commit()
+	if got := w.take(0, driver.ItemQuit); len(got) != 1 {
+		t.Fatal("closing the last window did not quit through the first surface")
+	}
+}
+
+func TestPlatformMainHonorsUserCloseAndQuitRequests(t *testing.T) {
+	var main *Window
+	cancelClose, cancelQuit := true, true
+	var closing, quitting, quit int
+	w := newPlatformMain(t, func(cx *Scope) Node {
+		main = cx.MainWindow()
+		cx.OpenWindow(WindowOptions{Parent: main}, nil)
+		main.OnClosing(cx, func(c *WindowClosing) {
+			closing++
+			if cancelClose {
+				c.Cancel()
+			}
+		})
+		cx.OnQuitRequest(func(q *QuitRequest) {
+			quitting++
+			if cancelQuit {
+				q.Cancel()
+			}
+		})
+		cx.OnQuit(func(context.Context) { quit++ })
+		return Text{Content: "root"}
+	})
+	w.take(0, driver.ItemWindow)
+	w.dispatch(0, driver.Event{Kind: driver.EventWindowClose})
+	if main.Closed() || closing != 1 || quitting != 0 {
+		t.Fatal("a canceled close reached quit or closed the main window")
+	}
+	cancelClose = false
+	w.dispatch(0, driver.Event{Kind: driver.EventWindowClose})
+	if main.Closed() || closing != 2 || quitting != 1 || len(w.take(0, driver.ItemWindow)) != 0 {
+		t.Fatal("a canceled quit request did not leave the main window open")
+	}
+	cancelQuit = false
+	w.dispatch(0, driver.Event{Kind: driver.EventWindowClose})
+	if !main.Closed() || closing != 3 || quitting != 2 || len(w.take(0, driver.ItemQuit)) != 1 {
+		t.Fatal("an approved close did not quit the app")
+	}
+	w.root.Quitting()
+	w.root.Dispose()
+	if quit != 1 {
+		t.Fatal("the root view's quit handler was removed before shutdown")
+	}
+}
+
+func TestPlatformMainProgrammaticCloseAndDispose(t *testing.T) {
+	for _, close := range []bool{false, true} {
+		var main *Window
+		w := newPlatformMain(t, func(cx *Scope) Node {
+			main = cx.CurrentWindow()
+			cx.SetShutdownMode(ShutdownOnExplicit)
+			main.OnClosing(cx, func(*WindowClosing) { t.Error("programmatic close called OnClosing") })
+			return Text{Content: "root"}
+		})
+		w.take(0, driver.ItemWindow)
+		if close {
+			main.Close()
+			w.commit()
+			if !main.Closed() || w.root.Disposed() {
+				t.Fatal("Window.Close did not retire only the window")
+			}
+			if got := w.take(0, driver.ItemWindow); len(got) != 1 || got[0].Window.Action != driver.WindowRetireMain {
+				t.Fatalf("Window.Close sent %+v, want WindowRetireMain", got)
+			}
+			if got := w.take(0, driver.ItemQuit); len(got) != 0 {
+				t.Fatal("ShutdownOnExplicit did not keep the app running")
+			}
+		}
+		w.root.Dispose()
+		if !main.Closed() || main.Visible() {
+			t.Fatal("the main window outlived routine engine disposal")
+		}
+	}
 }
 
 func TestWindowsShareSignals(t *testing.T) {
@@ -605,6 +783,132 @@ func TestTransparentWindowReportsIt(t *testing.T) {
 	main.commit()
 	if !slices.Equal(mainShown, []bool{true}) {
 		t.Fatalf("the main window opened transparent saw %v", mainShown)
+	}
+}
+
+// A window opened Maximized asks its platform to open it so and reads Maximized from its first frame, before the platform's first report, as the main window opened so does; one whose constraints forbid maximizing opens at its size, reading false (#2816).
+func TestMaximizedWindowReadsItFromTheStart(t *testing.T) {
+	var big, fixed, plain *Window
+	var shown []bool
+	w := newWindows(t, func(cx *Scope) {
+		cx.SetShutdownMode(ShutdownOnExplicit)
+		big = cx.OpenWindow(WindowOptions{Maximized: true}, func(cx *Scope) Node {
+			cx.Effect(func() { shown = append(shown, cx.Env().Maximized()) })
+			return View{}
+		})
+		fixed = cx.OpenWindow(WindowOptions{Maximized: true, Constraints: WindowConstraints{NoResize: true}}, func(cx *Scope) Node { return View{} })
+		plain = cx.OpenWindow(WindowOptions{}, func(cx *Scope) Node { return View{} })
+	})
+	opened := map[uint32]bool{}
+	for _, it := range w.take(0, driver.ItemOpenSurface) {
+		opened[it.Surface.ID] = it.Surface.Maximized
+	}
+	if want := map[uint32]bool{big.t.id: true, fixed.t.id: false, plain.t.id: false}; !maps.Equal(opened, want) {
+		t.Fatalf("opened maximized %v, want %v", opened, want)
+	}
+	if fixed.t.root.Env().Maximized() || plain.t.root.Env().Maximized() {
+		t.Error("a window not opened maximized reads Maximized")
+	}
+	// The platform's reports then hold: the user restoring the window, then maximizing it again.
+	big.t.SetEnvironment(Environment{})
+	w.commit()
+	big.t.SetEnvironment(Environment{Maximized: true})
+	w.commit()
+	if !slices.Equal(shown, []bool{true, false, true}) {
+		t.Fatalf("the window saw Maximized %v", shown)
+	}
+
+	var mainShown []bool
+	main := newWindowsWith(t, WindowOptions{Width: 400, Height: 300, Maximized: true}, func(app *Scope) {
+		app.SetMainView(func(cx *Scope) Node {
+			cx.Effect(func() { mainShown = append(mainShown, cx.Env().Maximized()) })
+			return View{}
+		})
+	})
+	if got := main.take(0, driver.ItemOpenSurface); len(got) != 1 || !got[0].Surface.Maximized || !got[0].Surface.Main {
+		t.Fatalf("the main window opened with %+v", got)
+	}
+	main.commit()
+	if !slices.Equal(mainShown, []bool{true}) {
+		t.Fatalf("the main window opened maximized saw %v", mainShown)
+	}
+}
+
+// A window opened with a hidden title bar asks its platform to open it so, its height kept to what SetTitleBar takes, and its content reads the bar's height from its first frame, before the platform's first report adds the controls' widths, as the main window opened so does; a transparent window and one with the system's title bar read none (#2851).
+func TestHiddenTitleBarWindowReadsItFromTheStart(t *testing.T) {
+	var bare, tall, clear, plain *Window
+	var shown []Edges
+	w := newWindows(t, func(cx *Scope) {
+		cx.SetShutdownMode(ShutdownOnExplicit)
+		bare = cx.OpenWindow(WindowOptions{TitleBar: TitleBarHidden, TitleBarHeight: 40}, func(cx *Scope) Node {
+			cx.Effect(func() { shown = append(shown, cx.Env().TitleBar()) })
+			return View{}
+		})
+		tall = cx.OpenWindow(WindowOptions{TitleBar: TitleBarHidden, TitleBarHeight: 500}, func(cx *Scope) Node { return View{} })
+		clear = cx.OpenWindow(WindowOptions{TitleBar: TitleBarHidden, TitleBarHeight: 40, Transparent: true}, func(cx *Scope) Node { return View{} })
+		plain = cx.OpenWindow(WindowOptions{TitleBarHeight: 40}, func(cx *Scope) Node { return View{} })
+	})
+	type bar struct {
+		style  TitleBarStyle
+		height Points
+	}
+	opened := map[uint32]bar{}
+	for _, it := range w.take(0, driver.ItemOpenSurface) {
+		opened[it.Surface.ID] = bar{it.Surface.TitleBar, it.Surface.TitleBarHeight}
+	}
+	want := map[uint32]bar{bare.t.id: {TitleBarHidden, 40}, tall.t.id: {TitleBarHidden, 200}, clear.t.id: {TitleBarHidden, 40}, plain.t.id: {TitleBarDefault, 40}}
+	if !maps.Equal(opened, want) {
+		t.Fatalf("opened with title bars %v, want %v", opened, want)
+	}
+	if got := tall.t.root.Env().TitleBar(); got != (Edges{Top: 200}) {
+		t.Errorf("a window opened with a 500-point bar reads %+v", got)
+	}
+	if clear.t.root.Env().TitleBar() != (Edges{}) || plain.t.root.Env().TitleBar() != (Edges{}) {
+		t.Error("a transparent window or one with the system's title bar reads a title bar")
+	}
+	// The platform's reports then hold: its controls' area, then none in full screen.
+	big := Edges{Top: 40, Left: 78}
+	bare.t.SetEnvironment(Environment{TitleBar: big})
+	w.commit()
+	bare.t.SetEnvironment(Environment{FullScreen: true})
+	w.commit()
+	if !slices.Equal(shown, []Edges{{Top: 40}, big, {}}) {
+		t.Fatalf("the window saw TitleBar %v", shown)
+	}
+
+	var mainShown []Edges
+	main := newWindowsWith(t, WindowOptions{Width: 400, Height: 300, TitleBar: TitleBarHidden, TitleBarHeight: 52}, func(app *Scope) {
+		app.SetMainView(func(cx *Scope) Node {
+			cx.Effect(func() { mainShown = append(mainShown, cx.Env().TitleBar()) })
+			return View{}
+		})
+	})
+	if got := main.take(0, driver.ItemOpenSurface); len(got) != 1 || got[0].Surface.TitleBar != TitleBarHidden || got[0].Surface.TitleBarHeight != 52 || !got[0].Surface.Main {
+		t.Fatalf("the main window opened with %+v", got)
+	}
+	main.commit()
+	if !slices.Equal(mainShown, []Edges{{Top: 52}}) {
+		t.Fatalf("the main window opened with a hidden title bar saw %v", mainShown)
+	}
+}
+
+// SetMaximized asks for a state, where ToggleMaximize flips it, so content can set it as it mounts without reading Maximized first (#2816).
+func TestSetMaximizedAsksForAState(t *testing.T) {
+	var win *Window
+	w := newWindows(t, func(cx *Scope) {
+		cx.SetShutdownMode(ShutdownOnExplicit)
+		win = cx.OpenWindow(WindowOptions{}, func(cx *Scope) Node {
+			cx.SetMaximized(true)
+			cx.SetMaximized(false)
+			return View{}
+		})
+	})
+	var got []driver.WindowCommand
+	for _, it := range w.take(win.t.id, driver.ItemWindow) {
+		got = append(got, *it.Window)
+	}
+	if want := []driver.WindowCommand{{Action: driver.WindowSetMaximized, On: true}, {Action: driver.WindowSetMaximized}}; !slices.Equal(got, want) {
+		t.Fatalf("window commands %+v, want %+v", got, want)
 	}
 }
 
@@ -1145,5 +1449,177 @@ func TestExplicitScopeOwnsOpenedWindowPanelAndTray(t *testing.T) {
 	w.commit()
 	if !settings.Closed() || !panel.Closed() || !tray.removed {
 		t.Fatalf("app-owned resources survived app dispose: settings=%v panel=%v tray=%v", settings.Closed(), panel.Closed(), tray.removed)
+	}
+}
+
+// A window's native handle is what its platform reports with its environment, tracked: none before the report, never the app's or another window's, and none again once the window closes or where it is nil (#2827).
+func TestWindowNativeHandleFollowsItsPlatform(t *testing.T) {
+	var win, panel *Window
+	var seen []NativeHandle
+	w := newWindows(t, func(cx *Scope) {
+		cx.SetShutdownMode(ShutdownOnExplicit)
+		win = cx.OpenWindow(WindowOptions{}, func(cx *Scope) Node { return View{} })
+		panel = cx.OpenPanel(PanelOptions{}, func(cx *Scope) Node { return View{} })
+		cx.Effect(func() {
+			h, _ := win.NativeHandle()
+			seen = append(seen, h)
+		})
+	})
+	if _, ok := win.NativeHandle(); ok {
+		t.Fatal("a window reports a native handle before its platform did")
+	}
+	handle := NativeHandle{Kind: NativeHandleAppKit, Handle: 42, Object: 0x1000}
+	win.t.SetEnvironment(Environment{NativeWindow: handle})
+	w.commit()
+	if got, ok := win.NativeHandle(); !ok || got != handle {
+		t.Fatalf("the window reports %+v, %v; want %+v", got, ok, handle)
+	}
+	if _, ok := panel.NativeHandle(); ok {
+		t.Error("a panel reports its sibling's native handle")
+	}
+	if !slices.Equal(seen, []NativeHandle{{}, handle}) {
+		t.Fatalf("an effect reading the handle saw %+v", seen)
+	}
+
+	// A window opened later starts with none, though the app's own surface reported one.
+	w.app.SetEnvironment(Environment{NativeWindow: NativeHandle{Kind: NativeHandleWin32, Handle: 7}})
+	late := w.root.OpenWindow(WindowOptions{}, func(cx *Scope) Node { return View{} })
+	w.commit()
+	if got, ok := late.NativeHandle(); ok {
+		t.Errorf("a window opened later inherits %+v", got)
+	}
+
+	win.Close()
+	w.commit()
+	if _, ok := win.NativeHandle(); ok {
+		t.Error("a closed window still reports a native handle")
+	}
+	if _, ok := (*Window)(nil).NativeHandle(); ok {
+		t.Error("a nil window reports a native handle")
+	}
+}
+
+// A platform-owned main window reads its native handle from the same environment as its view. A second window must not inherit it (#2827, #2841).
+func TestPlatformMainWindowNativeHandle(t *testing.T) {
+	var main *Window
+	var rootView, second *Scope
+	var seen []NativeHandle
+	w := newPlatformMain(t, func(cx *Scope) Node {
+		rootView = cx
+		main = cx.MainWindow()
+		cx.OpenWindow(WindowOptions{Width: 200, Height: 100}, func(cx *Scope) Node {
+			second = cx
+			return View{}
+		})
+		cx.Effect(func() {
+			h, _ := main.NativeHandle()
+			seen = append(seen, h)
+		})
+		return View{}
+	})
+	if _, ok := main.NativeHandle(); ok {
+		t.Fatal("the main window reports a native handle before its platform did")
+	}
+	handle := NativeHandle{Kind: NativeHandleWin32, Handle: 0x10}
+	w.app.SetEnvironment(Environment{OS: OSWindows, NativeWindow: handle})
+	w.commit()
+	want, envOK := rootView.Env().NativeWindow()
+	if got, ok := main.NativeHandle(); !envOK || !ok || got != want || got != handle {
+		t.Fatalf("the main window reports %+v, %v; want %+v", got, ok, handle)
+	}
+	if !slices.Equal(seen, []NativeHandle{{}, handle}) {
+		t.Fatalf("an effect reading the handle saw %+v", seen)
+	}
+	if got, ok := second.Env().NativeWindow(); ok {
+		t.Errorf("a window opened beside the platform main reports its handle %+v", got)
+	}
+	main.Close()
+	w.commit()
+	if _, ok := main.NativeHandle(); ok {
+		t.Fatal("the main window still exposes its native identity after close")
+	}
+}
+
+// A window and a panel open out of captures as their options ask, SetWindowExcludedFromCapture changes it later, and Env reports whether it takes effect as the environment says (#2826).
+func TestWindowExcludedFromCapture(t *testing.T) {
+	var cx *Scope
+	w := newWindows(t, func(app *Scope) {
+		app.OpenWindow(WindowOptions{ExcludeFromCapture: true}, func(c *Scope) Node {
+			cx = c
+			return View{}
+		})
+		app.OpenPanel(PanelOptions{ExcludeFromCapture: true}, func(*Scope) Node { return View{} })
+		app.OpenWindow(WindowOptions{}, func(*Scope) Node { return View{} })
+	})
+	opened := w.take(0, driver.ItemOpenSurface)
+	if len(opened) != 3 {
+		t.Fatalf("opened %d surfaces", len(opened))
+	}
+	if s := opened[0].Surface; !s.ExcludeFromCapture {
+		t.Fatalf("an excluded window opened %+v", s)
+	}
+	if s := opened[1].Surface; s.Kind != driver.SurfacePanel || !s.ExcludeFromCapture {
+		t.Fatalf("an excluded panel opened %+v", s)
+	}
+	if s := opened[2].Surface; s.ExcludeFromCapture {
+		t.Fatalf("a plain window opened %+v", s)
+	}
+	cx.SetWindowExcludedFromCapture(false)
+	cx.SetWindowExcludedFromCapture(true)
+	w.commit()
+	var sent []driver.WindowCommand
+	for _, it := range w.take(opened[0].Surface.ID, driver.ItemWindow) {
+		sent = append(sent, *it.Window)
+	}
+	want := []driver.WindowCommand{{Action: driver.WindowSetExcludedFromCapture}, {Action: driver.WindowSetExcludedFromCapture, On: true}}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("the window was sent %+v; want %+v", sent, want)
+	}
+
+	var can []bool
+	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node {
+		cx.Effect(func() { can = append(can, cx.Env().CanExcludeWindowsFromCapture()) })
+		return View{}
+	})
+	h.commit()
+	h.tree.SetEnvironment(Environment{CanExcludeFromCapture: true})
+	h.commit()
+	if !slices.Equal(can, []bool{false, true}) {
+		t.Fatalf("CanExcludeWindowsFromCapture = %v", can)
+	}
+}
+
+// The main window SetMainView opens takes the frame the app function read from its storage at creation, its size alone when the frame has no position, and Run's without one; other windows keep Run's size (#2981).
+func TestMainWindowOpensAtTheFrameTheAppFunctionSets(t *testing.T) {
+	saved := WindowFrame{X: 120, Y: 80, Move: true, Width: 900, Height: 700}
+	for _, tc := range []struct {
+		name  string
+		frame WindowFrame
+		size  Size
+		want  WindowFrame
+	}{
+		{"saved", saved, Size{Width: 900, Height: 700}, saved},
+		{"size only", WindowFrame{Width: 900, Height: 700}, Size{Width: 900, Height: 700}, WindowFrame{}},
+		{"none", WindowFrame{X: 120, Y: 80, Move: true}, Size{Width: 400, Height: 300}, WindowFrame{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var other *Window
+			w := newWindows(t, func(app *Scope) {
+				app.SetMainWindowFrame(tc.frame)
+				app.SetMainView(func(cx *Scope) Node { return View{} })
+				other = app.OpenWindow(WindowOptions{}, nil)
+			})
+			opened := w.take(0, driver.ItemOpenSurface)
+			if len(opened) != 2 {
+				t.Fatalf("opened %d surfaces, want the main window and another", len(opened))
+			}
+			main := opened[0].Surface
+			if !main.Main || main.Frame != tc.want || (Size{Width: main.Width, Height: main.Height}) != tc.size {
+				t.Fatalf("the main window opened with frame %+v and size %vx%v, want %+v and %+v", main.Frame, main.Width, main.Height, tc.want, tc.size)
+			}
+			if o := opened[1].Surface; o.ID != other.t.id || o.Width != 400 || o.Height != 300 || o.Frame != (WindowFrame{}) {
+				t.Fatalf("another window opened with %+v, want Run's size", o)
+			}
+		})
 	}
 }

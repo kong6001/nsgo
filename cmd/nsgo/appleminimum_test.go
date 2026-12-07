@@ -62,25 +62,25 @@ func TestApplePackageMinimums(t *testing.T) {
 
 func TestAppleMinimumRejectsMalformedValues(t *testing.T) {
 	for _, value := range []any{16, false, "", "15.", "15..1", "+16", "16.0beta", "16.0.0.0", "１６.0", "4294967296"} {
-		p := &project{}
+		p := &project{Name: "App"}
 		p.Apple.Info = map[string]any{"MinimumOSVersion": value}
-		if err := p.validateAppleMinimums(); err == nil {
+		if err := p.Validate(); err == nil {
 			t.Errorf("accepted malformed minimum %#v", value)
 		}
 	}
 	for _, value := range []string{"15", "15.0.0", "15.10", "16.2.1"} {
-		p := &project{}
+		p := &project{Name: "App"}
 		p.Apple.Info = map[string]any{"MinimumOSVersion": value}
-		if err := p.validateAppleMinimums(); err != nil {
+		if err := p.Validate(); err != nil {
 			t.Errorf("refused %s: %v", value, err)
 		}
 	}
 }
 
 func TestAppleMinimumChecksTheSelectedRuntime(t *testing.T) {
-	p := &project{}
+	p := &project{Name: "App"}
 	p.Apple.Info = map[string]any{"MinimumOSVersion": "16.0"}
-	if err := p.validateAppleMinimums(); err != nil {
+	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.appleMinimum(iOS); err != nil {
@@ -97,7 +97,7 @@ func TestAppleMinimumChecksTheSelectedRuntime(t *testing.T) {
 func TestAppClipKeepsItsOwnMinimum(t *testing.T) {
 	p := &project{Name: "Main", ID: "dev.nsgo.minimum", AppClip: &appClip{Minimum: "17.1"}}
 	p.Apple.Info = map[string]any{"MinimumOSVersion": "18.0"}
-	if err := p.validateAppClip(); err != nil {
+	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	if p.IOSMinimum() != "18.0" || p.clipProject().IOSMinimum() != "17.1" {
@@ -176,7 +176,7 @@ func TestMacOSPackageMinimumMatchesItsBinary(t *testing.T) {
 			if minimum != "" {
 				config += "apple:\n  info:\n    LSMinimumSystemVersion: '" + minimum + "'\n"
 			}
-			writeFiles(t, dir, map[string]string{"go.mod": "module example.com/minimum\n\ngo 1.27.3\n", "main.go": "package main\nfunc main(){}\n", "nsgo.yaml": config})
+			writeFiles(t, dir, map[string]string{"go.mod": "module example.com/minimum\n\ngo 1.27.4\n", "main.go": "package main\nfunc main(){}\n", "nsgo.yaml": config})
 			p, err := load(dir)
 			if err != nil {
 				t.Fatal(err)

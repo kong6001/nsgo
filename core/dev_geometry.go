@@ -2,17 +2,19 @@ package core
 
 import (
 	"maps"
+	"slices"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
 type devGeometryState struct {
-	requested  bool
-	pending    bool
-	cleanup    bool
-	generation uint64
-	birth      map[NodeID]uint64
-	snapshot   driver.GeometrySnapshot
+	requested      bool
+	pending        bool
+	cleanup        bool
+	generation     uint64
+	birth          map[NodeID]uint64
+	snapshot       driver.GeometrySnapshot
+	onSourceChange func(*Tree)
 }
 
 // SetDevGeometrySource connects internal/devtools to the platform's displayed geometry. The engine installs it; observation starts only when bounds are read and ends when the tree goes. Callbacks may arrive on the native thread.
@@ -24,15 +26,15 @@ func (t *Tree) SetDevGeometrySource(watch func(func(driver.GeometrySnapshot))) {
 	t.devSource = watch
 	if watch != nil {
 		t.devDrawn = nil
+		t.syncDevDrawnFn = nil
 	}
 	if state == nil {
 		return
 	}
 	state.generation++
 	state.snapshot = driver.GeometrySnapshot{}
-	if state.requested {
-		t.requestDevGeometry()
-		t.observeDevGeometry()
+	if state.requested && state.onSourceChange != nil {
+		state.onSourceChange(t)
 	}
 }
 
@@ -164,6 +166,10 @@ func (t *Tree) devGeometryFrame() driver.GeometrySnapshot {
 				state.birth[n.id] = 1
 			}
 		}
+		state.onSourceChange = func(t *Tree) {
+			t.requestDevGeometry()
+			t.observeDevGeometry()
+		}
 		t.requestDevGeometry()
 		t.observeDevGeometry()
 	}
@@ -260,7 +266,7 @@ func (t *Tree) hitDevWith(n *node, p Point, ok func(*node) bool) (NodeID, Point)
 			return 0, Point{}
 		}
 		size := frame.Sizes[n.id]
-		self, inside := driver.ReachView(size, &n.props, n.sent.overflow, true, local)
+		self, inside := driver.ReachView(size, n.props, n.sent.overflow, true, local)
 		x, y := n.clips()
 		if x && (local.X < 0 || local.X >= size.Width) || y && (local.Y < 0 || local.Y >= size.Height) {
 			inside = false
@@ -270,8 +276,8 @@ func (t *Tree) hitDevWith(n *node, p Point, ok func(*node) bool) (NodeID, Point)
 		}
 		if inside {
 			kids := n.nativeChildren()
-			for i := len(kids) - 1; i >= 0; i-- {
-				if id, at := hit(kids[i]); id != 0 {
+			for _, kid := range slices.Backward(kids) {
+				if id, at := hit(kid); id != 0 {
 					return id, at
 				}
 			}

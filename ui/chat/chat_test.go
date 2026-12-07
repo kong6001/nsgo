@@ -1,19 +1,19 @@
 package chat
 
 import (
+	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/base/textview"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
-	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 	"github.com/nsgo-dev/nsgo/ui"
 )
@@ -165,6 +165,47 @@ func TestConversationSearch(t *testing.T) {
 	}
 }
 
+// TestConversationOpenSearch opens and closes the find bar from the app, as a Find button or menu item does, with the focus given back as Mod+F and Escape give it, and keeps no focus to give back from a search closed through Search().Close.
+func TestConversationOpenSearch(t *testing.T) {
+	var state *ConversationState
+	app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		state = NewConversationState(cx)
+		draft := core.NewSignal(cx, "")
+		return core.View{Style: core.Style{Height: core.Pt(700)}, Children: []core.Node{
+			core.Input{TestID: "other", Label: "Other"},
+			FloatingConversation{State: state, JumpLabel: "Latest", Children: []core.Node{textview.TextView{Markdown: "a needle"}},
+				Composer: []core.Node{Composer{Draft: draft.Get, OnDraftChange: draft.Set, Label: "Message", SendLabel: "Send", StopLabel: "Stop", Glass: true, State: state}}},
+		}}
+	})
+	app.Focus("id:composer")
+	state.OpenSearch()
+	app.Settle()
+	if !app.Find("id:chat-find-input").Focused {
+		t.Fatal("OpenSearch did not focus the find field")
+	}
+	app.Key("escape")
+	if app.Exists("id:chat-find-input") || !app.Find("id:composer").Focused {
+		t.Fatal("Escape after OpenSearch did not give the focus back to the composer")
+	}
+	app.Key("mod+f")
+	state.CloseSearch()
+	app.Settle()
+	if app.Exists("id:chat-find-input") || !app.Find("id:composer").Focused {
+		t.Fatal("CloseSearch did not give the focus back to the composer")
+	}
+	// Mod+F notes the composer; a search closed and opened again through Search() has nothing to give back.
+	app.Key("mod+f")
+	state.Search().Close()
+	app.Focus("id:other")
+	state.Search().Open()
+	app.Settle()
+	app.Focus("id:chat-find-input")
+	app.Key("escape")
+	if app.Exists("id:chat-find-input") || app.Find("id:composer").Focused {
+		t.Fatal("Escape gave the focus to where an earlier Mod+F found it")
+	}
+}
+
 // TestTurnFolds checks a live group, then the fold a completed turn
 // takes with its final response, and that a choice outlives updates.
 func TestTurnFolds(t *testing.T) {
@@ -187,6 +228,34 @@ func TestTurnFolds(t *testing.T) {
 		app.Press("role:button Ran it")
 		app.Press("role:button Read main.go")
 		app.Find("text:Output")
+	})
+}
+
+// TestTurnAuthors checks that a turn signs the prompt and the answer below
+// them with its user and agent, whose
+// avatars assistive technology skips for the names beside them.
+func TestTurnAuthors(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		app := start(t, e, func(cx *core.Scope) core.Node {
+			return Turn{Status: func() Status { return Completed }, HasFinal: func() bool { return true },
+				Prompt: func(*core.Scope) core.Node { return core.Text{Content: "Question"} },
+				Final:  func(*core.Scope) core.Node { return core.Text{Content: "Answer"} },
+				User:   Author{Name: "Robin Lee"}, Agent: Author{Name: "Helper", Icon: lucide.Sparkles}}
+		})
+		user, agent := app.Find("text:Robin Lee").Bounds().Origin, app.Find("text:Helper").Bounds().Origin
+		question, answer := app.Find("text:Question").Bounds().Origin, app.Find("text:Answer").Bounds().Origin
+		if user.Y <= question.Y || agent.Y <= answer.Y {
+			t.Fatalf("authors at %v and %v, prompt at %v, answer at %v", user, agent, question, answer)
+		}
+		for _, name := range []string{"role:image Robin Lee", "text:RL"} {
+			hidden := false
+			for v := app.Find(name); v != nil && !hidden; v = v.Parent {
+				hidden = v.Props.ElementsHidden
+			}
+			if !hidden {
+				t.Fatalf("assistive technology reads %s beside the name", name)
+			}
+		}
 	})
 }
 
@@ -294,6 +363,112 @@ func TestComposerAutoFocus(t *testing.T) {
 	}
 }
 
+// TestComposerEditorHooks gives each of two composers' editors an id of its own, puts Ref on it and reports its focus and selection.
+func TestComposerEditorHooks(t *testing.T) {
+	refs := map[string]*core.Ref{"a": new(core.Ref), "b": new(core.Ref)}
+	drafts := map[string]*core.Signal[string]{}
+	var heard []string
+	app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		var composers []core.Node
+		for _, id := range []string{"a", "b"} {
+			drafts[id] = core.NewSignal(cx, "")
+			composers = append(composers, Composer{Draft: drafts[id].Get, OnDraftChange: drafts[id].Set, Label: "Message " + id, SendLabel: "Send", StopLabel: "Stop", TestID: id, Ref: refs[id],
+				OnFocus: func() { heard = append(heard, id+" focus") },
+				OnBlur:  func() { heard = append(heard, id+" blur") },
+				OnSelectionChange: func(r core.TextRange) {
+					heard = append(heard, id+" select "+strconv.Itoa(r.Start)+"-"+strconv.Itoa(r.End))
+				}})
+		}
+		return core.View{Children: composers}
+	})
+	app.Type("id:a-input", "hi")
+	app.Type("id:b-input", "yo")
+	if a, b := drafts["a"].GetUntracked(), drafts["b"].GetUntracked(); a != "hi" || b != "yo" {
+		t.Fatalf("drafts %q and %q", a, b)
+	}
+	if refs["a"].HoldsFocus() || !refs["b"].HoldsFocus() {
+		t.Fatalf("a holds the focus %v, b %v", refs["a"].HoldsFocus(), refs["b"].HoldsFocus())
+	}
+	refs["a"].Focus()
+	app.Settle()
+	if !app.Find("id:a-input").Focused || !refs["a"].HoldsFocus() {
+		t.Fatal("Ref.Focus left the editor unfocused")
+	}
+	heard = nil
+	app.Select("id:a-input", 0, 1)
+	if !slices.Contains(heard, "a select 0-1") {
+		t.Fatalf("heard %q", heard)
+	}
+	app.Focus("id:b-input")
+	if !slices.Contains(heard, "a blur") || !slices.Contains(heard, "b focus") {
+		t.Fatalf("heard %q", heard)
+	}
+}
+
+// TestComposerRecallsHistory recalls the last message sent with Up, through a binding shown while the editor has the focus, when the caret starts the draft.
+func TestComposerRecallsHistory(t *testing.T) {
+	var draft *core.Signal[string]
+	history := []string{"first", "second"}
+	app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		draft = core.NewSignal(cx, "")
+		focused, caret := core.NewSignal(cx, false), core.NewSignal(cx, 0)
+		recall := func() {
+			if caret.GetUntracked() == 0 {
+				draft.Set(history[len(history)-1])
+			}
+		}
+		composer := Composer{Draft: draft.Get, OnDraftChange: draft.Set, Label: "Message", SendLabel: "Send", StopLabel: "Stop", TestID: "main",
+			OnFocus: func() { focused.Set(true) }, OnBlur: func() { focused.Set(false) },
+			OnSelectionChange: func(r core.TextRange) { caret.Set(r.Start) }}
+		return core.View{Children: []core.Node{composer, core.Input{TestID: "other", Label: "Other"}, core.Show{When: focused.Get, Then: func(cx *core.Scope) core.Node {
+			cx.OnKeyWith("up", core.KeyOptions{When: core.KeyAlways}, recall)
+			return nil
+		}}}}
+	})
+	app.Type("id:main-input", "hi")
+	app.Key("up")
+	if got := draft.GetUntracked(); got != "hi" {
+		t.Fatalf("Up past the start recalled %q", got)
+	}
+	app.Select("id:main-input", 0, 0)
+	app.Key("up")
+	if got := draft.GetUntracked(); got != "second" {
+		t.Fatalf("draft %q, want second", got)
+	}
+	draft.Set("")
+	app.Focus("id:other")
+	app.Key("up")
+	if got := draft.GetUntracked(); got != "" {
+		t.Fatalf("Up in another field recalled %q", got)
+	}
+}
+
+// TestComposerPasteBehavior inserts a paste into the draft by default and, with PasteReport, only reports it to OnPaste.
+func TestComposerPasteBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		behavior core.PasteBehavior
+		want     string
+	}{{core.PasteInsert, "hello log"}, {core.PasteReport, "hello "}} {
+		var draft *core.Signal[string]
+		var pasted []string
+		app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+			draft = core.NewSignal(cx, "hello ")
+			return Composer{Draft: draft.Get, OnDraftChange: draft.Set, Label: "Message", SendLabel: "Send", StopLabel: "Stop", PasteBehavior: tc.behavior,
+				OnPaste: func(p core.PasteEvent) { pasted = append(pasted, p.Text) }}
+		})
+		app.Paste("id:composer", core.PasteEvent{Text: "log"})
+		if len(pasted) != 1 || pasted[0] != "log" {
+			t.Errorf("PasteBehavior %v: OnPaste heard %q, want [log]", tc.behavior, pasted)
+		}
+		if got := draft.GetUntracked(); got != tc.want {
+			t.Errorf("PasteBehavior %v: draft %q, want %q", tc.behavior, got, tc.want)
+		}
+		if got := app.Find("id:composer").Text; got != tc.want {
+			t.Errorf("PasteBehavior %v: editor shows %q, want %q", tc.behavior, got, tc.want)
+		}
+	}
+}
+
 // suggestStage is a composer whose Suggest offers the files a query starts, README.md and release.md unless given others, and whose OnSend clears the draft, beside another field.
 type suggestStage struct {
 	draft                     *core.Signal[string]
@@ -338,7 +513,7 @@ func startSuggest(t *testing.T, e core.Environment, files ...Suggestion) (*nsgot
 
 // file is a row of a file inserted by its name.
 func file(id, name string) Suggestion {
-	return Suggestion{SuggestItem: base.SuggestItem{ID: id, Label: name, Insert: name}}
+	return Suggestion{ID: id, Label: name, Insert: name}
 }
 
 // TestComposerSuggestionsSkipDisabledRows highlights and accepts the enabled rows only, and shows a row's detail.
@@ -516,6 +691,123 @@ func TestComposerSuggestionsFollowTheDraft(t *testing.T) {
 	}
 }
 
+// triggerStage is a composer with Suggest's files after "@" and Triggers for commands after "/" at the draft's start, skills after "$" and issues after "#", whose rows attach the issue instead of inserting it.
+type triggerStage struct {
+	// attached is the issues attached, joined by commas.
+	draft, attached *core.Signal[string]
+	accepted        []string
+	changes         int
+	sent            []string
+}
+
+func startTriggers(t *testing.T) (*nsgotest.App, *triggerStage) {
+	t.Helper()
+	s := &triggerStage{}
+	matching := func(rows ...Suggestion) func(string) []Suggestion {
+		return func(query string) []Suggestion {
+			var out []Suggestion
+			for _, row := range rows {
+				if strings.HasPrefix(row.Label, query) {
+					out = append(out, row)
+				}
+			}
+			return out
+		}
+	}
+	app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		s.draft, s.attached = core.NewSignal(cx, ""), core.NewSignal(cx, "")
+		return Composer{Draft: s.draft.Get, OnDraftChange: func(v string) { s.changes++; s.draft.Set(v) }, Label: "Message", SendLabel: "Send", SuggestLabel: "Files",
+			OnSend:         func() { s.sent = append(s.sent, s.draft.GetUntracked()); s.draft.Set("") },
+			Suggest:        matching(file("readme", "README.md")),
+			Attachments:    func(*core.Scope) core.Node { return core.Text{ContentFunc: s.attached.Get} },
+			HasAttachments: func() bool { return s.attached.Get() != "" },
+			Triggers: []Trigger{
+				{Text: "/", AtStart: true, Label: "Commands", Suggest: matching(Suggestion{ID: "review", Label: "review", Insert: "/review "})},
+				{Text: "$", Label: "Skills", Suggest: matching(Suggestion{ID: "deploy", Label: "deploy"})},
+				{Text: "#", Label: "Issues", Suggest: matching(Suggestion{ID: "issue-12", Label: "12 Crash"}, Suggestion{ID: "issue-13", Label: "13 Leak"}),
+					OnAccept: func(row Suggestion, index int) string {
+						s.accepted = append(s.accepted, row.ID+"@"+strconv.Itoa(index))
+						s.attached.Update(func(ids string) string { return strings.TrimPrefix(ids+","+row.ID, ",") })
+						return ""
+					}},
+			}}
+	})
+	return app, s
+}
+
+// TestComposerTriggers opens each trigger's own list under its label, a command's only at the draft's start, and inserts the chosen row.
+func TestComposerTriggers(t *testing.T) {
+	app, s := startTriggers(t)
+	for _, tc := range []struct{ typed, list, row string }{{"/re", "Commands", "review"}, {"@RE", "Files", "README.md"}, {"$de", "Skills", "deploy"}, {"#1", "Issues", "12 Crash"}} {
+		app.Clear("id:composer")
+		app.Type("id:composer", tc.typed)
+		app.Find("role:listbox " + tc.list)
+		app.Find("role:option " + tc.row)
+		if !app.Find("role:combobox Message").Props.Expanded {
+			t.Fatalf("%s: the editor is not expanded", tc.typed)
+		}
+	}
+	app.Clear("id:composer")
+	app.Type("id:composer", "see /re")
+	if app.Exists("id:composer-suggestions") {
+		t.Fatal("a command's list opened after the draft's start")
+	}
+	app.Clear("id:composer")
+	app.Type("id:composer", "/re")
+	app.Key("enter")
+	if draft := s.draft.GetUntracked(); draft != "/review " || len(s.sent) != 0 || app.Exists("id:composer-suggestions") {
+		t.Fatalf("draft %q, sent %q, list shown %v", draft, s.sent, app.Exists("id:composer-suggestions"))
+	}
+	app.Type("id:composer", "$de")
+	app.Key("tab")
+	if draft := s.draft.GetUntracked(); draft != "/review deploy" {
+		t.Fatalf("draft %q", draft)
+	}
+}
+
+// TestComposerTriggerSendsACommand sends a command with Return when no rows show for it, as with a query no row matches or an argument after it.
+func TestComposerTriggerSendsACommand(t *testing.T) {
+	app, s := startTriggers(t)
+	app.Type("id:composer", "/clear")
+	if app.Exists("id:composer-suggestions") {
+		t.Fatal("an empty list shows")
+	}
+	app.Key("enter")
+	app.Type("id:composer", "/review main")
+	app.Key("enter")
+	if want := []string{"/clear", "/review main"}; !slices.Equal(s.sent, want) {
+		t.Fatalf("sent %q, want %q", s.sent, want)
+	}
+}
+
+// TestComposerTriggerOnAccept attaches the chosen issue instead of inserting it: OnAccept hears the row once, and its "" leaves the draft without the trigger and the query, the editor collapsed and nothing sent.
+func TestComposerTriggerOnAccept(t *testing.T) {
+	app, s := startTriggers(t)
+	app.Type("id:composer", "fix #1 now")
+	app.Select("id:composer", 6, 6)
+	changes := s.changes
+	app.Key("down")
+	app.Key("enter")
+	if draft := s.draft.GetUntracked(); draft != "fix  now" || s.changes != changes+1 || len(s.sent) != 0 || app.Exists("id:composer-suggestions") {
+		t.Fatalf("draft %q, %d changes, sent %q, list shown %v", draft, s.changes-changes, s.sent, app.Exists("id:composer-suggestions"))
+	}
+	if r := app.Find("id:composer").Selection; r.Start != 4 || r.End != 4 {
+		t.Fatalf("selection %v", r)
+	}
+	if app.Find("role:combobox Message").Props.Expanded {
+		t.Fatal("the editor stayed expanded")
+	}
+	if want := []string{"issue-13@1"}; !slices.Equal(s.accepted, want) || s.attached.GetUntracked() != "issue-13" {
+		t.Fatalf("accepted %q, attached %q", s.accepted, s.attached.GetUntracked())
+	}
+	app.Find("text:issue-13")
+	app.Type("id:composer", " #")
+	app.Press("role:option 12 Crash")
+	if want := []string{"issue-13@1", "issue-12@0"}; !slices.Equal(s.accepted, want) || s.draft.GetUntracked() != "fix  now " {
+		t.Fatalf("accepted %q, draft %q", s.accepted, s.draft.GetUntracked())
+	}
+}
+
 // TestComposerFooterHidesWithKeyboard leaves the footer out while the
 // software keyboard shows.
 func TestComposerFooterHidesWithKeyboard(t *testing.T) {
@@ -659,10 +951,10 @@ func TestQuotaPace(t *testing.T) {
 			}}
 		})
 		for _, id := range []string{"panel", "summary"} {
-			var marks []driver.DrawOp
+			var marks []core.DrawOp
 			for _, v := range quotaViews(app.Find(id)) {
 				for _, op := range v.Ops {
-					if op.Kind == driver.DrawRoundRect {
+					if op.Kind == core.DrawRoundRect {
 						marks = append(marks, op)
 						if bar := v.Frame.Size.Width; op.X+op.W/2 != float32(bar)/4 || op.H != float32(v.Frame.Size.Height) {
 							t.Errorf("%s mark at %v of %v, want a quarter across", id, op.X+op.W/2, bar)
@@ -705,5 +997,116 @@ func TestChatGlassEdge(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s, idiom %v, simulated %v: edge %v", tc.env.OS, tc.env.Idiom, tc.env.Simulated, got)
 		}
+	}
+}
+
+// historyStage is a Conversation of 160-point turns keyed by number, the last of which grows as a reply streams.
+type historyStage struct {
+	app   *nsgotest.App
+	state *ConversationState
+	turns *core.Signal[[]int]
+	reply *core.Signal[core.Points]
+	refs  map[int]*core.Ref
+	loads int
+}
+
+func startHistory(t *testing.T) *historyStage {
+	t.Helper()
+	h := &historyStage{refs: map[int]*core.Ref{}}
+	h.app = start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		h.state = NewConversationState(cx)
+		recent := make([]int, 20)
+		for i := range recent {
+			recent[i] = 100 + i
+		}
+		h.turns, h.reply = core.NewSignalFunc(cx, recent, nil), core.NewSignal(cx, core.Points(40))
+		turns := core.Each(h.turns.Get, func(n int) int { return n }, func(cx *core.Scope, n func() int, _ func() int) core.Node {
+			ref := &core.Ref{}
+			h.refs[n()] = ref
+			return core.View{Ref: ref, TestID: "turn-" + strconv.Itoa(n()), Style: core.Style{Height: core.Pt(160)}, Children: []core.Node{core.Text{Content: "Turn " + strconv.Itoa(n())}}}
+		})
+		reply := core.View{TestID: "reply", StyleFunc: func() core.Style { return core.Style{Height: core.Pt(h.reply.Get())} }}
+		return core.View{Style: core.Style{Height: core.Pt(600)}, Children: []core.Node{Conversation{State: h.state, JumpLabel: "Latest", TestID: "transcript",
+			OnLoadMoreAtStart: func() { h.loads++ }, Children: []core.Node{turns, reply}}}}
+	})
+	return h
+}
+
+// scroll is the transcript's scroll view.
+func (h *historyStage) scroll() *nsgotest.View {
+	v := h.app.Find("id:turn-119")
+	for v.Kind != nsgotest.KindScroll {
+		v = v.Parent
+	}
+	return v
+}
+
+// The start callback runs once as the user scrolls near the start, and again only after the user left that zone and came back; not as the transcript opens at its end.
+func TestConversationLoadsMoreAtStartOncePerApproach(t *testing.T) {
+	h := startHistory(t)
+	if !h.state.AtLatest() || h.loads != 0 {
+		t.Fatalf("opened following %v with %d loads, want following and none", h.state.AtLatest(), h.loads)
+	}
+	end := h.scroll().Offset.Y
+	h.app.Scroll("id:transcript", -(end - 400))
+	if h.loads != 1 {
+		t.Fatalf("%d loads within a viewport of the start, want 1", h.loads)
+	}
+	h.app.Scroll("id:transcript", -300)
+	if h.loads != 1 {
+		t.Fatalf("%d loads scrolling on within the zone, want 1", h.loads)
+	}
+	h.app.Scroll("id:transcript", 1200)
+	h.app.Scroll("id:transcript", -1150)
+	if h.loads != 2 {
+		t.Fatalf("%d loads after leaving the zone and coming back, want 2", h.loads)
+	}
+}
+
+// Turns prepended while the user reads in the middle leave the turn read in place.
+func TestConversationKeepsTheTurnReadAsOlderTurnsArrive(t *testing.T) {
+	h := startHistory(t)
+	h.app.Scroll("id:transcript", -1000)
+	read := ""
+	viewport := h.scroll().WindowFrame()
+	for n := 100; n < 120; n++ {
+		if b := h.app.Find("id:turn-" + strconv.Itoa(n)).WindowFrame(); b.Origin.Y >= viewport.Origin.Y {
+			read = "id:turn-" + strconv.Itoa(n)
+			break
+		}
+	}
+	before := h.app.Find(read).WindowFrame()
+	h.app.Post(func() {
+		h.turns.Update(func(turns []int) []int { return append([]int{90, 91, 92, 93, 94}, turns...) })
+	})
+	h.app.Settle()
+	if got := h.app.Find(read).WindowFrame(); math.Abs(float64(got.Origin.Y-before.Origin.Y)) > 1 {
+		t.Fatalf("%s moved from %v to %v as older turns arrived", read, before.Origin.Y, got.Origin.Y)
+	}
+}
+
+// After StopFollowing, a turn revealed while a reply streams stays in view as the reply grows, and the jump button shows.
+func TestConversationStopFollowingKeepsARevealedTurn(t *testing.T) {
+	h := startHistory(t)
+	h.app.Post(func() { h.reply.Set(400) })
+	h.app.Settle()
+	if !h.state.AtLatest() {
+		t.Fatal("the transcript stopped following as the reply grew")
+	}
+	h.app.Post(func() {
+		h.state.StopFollowing()
+		h.refs[105].Reveal(core.RevealOptions{Vertical: core.ScrollAlignStart})
+	})
+	h.app.Settle()
+	for _, height := range []core.Points{800, 1600} {
+		h.app.Post(func() { h.reply.Set(height) })
+		h.app.Settle()
+	}
+	viewport, turn := h.scroll().WindowFrame(), h.app.Find("id:turn-105").WindowFrame()
+	if turn.Origin.Y < viewport.Origin.Y-1 || turn.Origin.Y+turn.Size.Height > viewport.Origin.Y+viewport.Size.Height+1 {
+		t.Fatalf("turn 105 at %v left the viewport %v as the reply grew", turn, viewport)
+	}
+	if !h.app.Exists("label:Latest") {
+		t.Fatal("the jump button does not show")
 	}
 }

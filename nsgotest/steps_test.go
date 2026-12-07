@@ -259,8 +259,8 @@ func fails(t *testing.T, body func(tb testing.TB)) string {
 	go func() {
 		defer close(done)
 		defer func() {
-			for i := len(f.cleanups) - 1; i >= 0; i-- {
-				f.cleanups[i]()
+			for _, v := range slices.Backward(f.cleanups) {
+				v()
 			}
 		}()
 		body(f)
@@ -303,6 +303,33 @@ func TestSelectorsMatchBareTextsAndRegularExpressions(t *testing.T) {
 		Start(tb, func(cx *core.Scope) core.Node { return core.View{} }).Find("text:/a/x")
 	}); !strings.Contains(msg, "flag") {
 		t.Errorf("a bad flag fails with %q", msg)
+	}
+}
+
+func TestBareSelectorsCanSpellSelectorKinds(t *testing.T) {
+	ids := []string{"live", "state", "hint", "value", "view", "id", "label", "role", "text", "custom:label"}
+	app := Start(t, func(*core.Scope) core.Node {
+		children := make([]core.Node, 0, len(ids)+1)
+		for _, id := range ids {
+			children = append(children, core.View{TestID: id, Style: core.Style{Height: core.Pt(20)}})
+		}
+		children = append(children, core.View{TestID: "fallback", Children: []core.Node{
+			core.View{Label: "state", Style: core.Style{Height: core.Pt(20)}},
+			core.Text{Content: "view"},
+		}})
+		return core.View{Children: children}
+	})
+	for _, id := range ids {
+		want := app.Find("id:" + id)
+		if got := app.Query(id); !slices.Equal(got, []*View{want}) {
+			t.Errorf("bare selector %q matched %d views, want exactly the view with that test ID", id, len(got))
+		}
+	}
+	if got := app.Find("id:fallback >> state"); got.Props.Label != "state" {
+		t.Error("bare state did not fall back to the accessibility label")
+	}
+	if got := app.Find("id:fallback >> view"); got.Text != "view" {
+		t.Error("bare view did not fall back to the whole text")
 	}
 }
 
@@ -357,6 +384,27 @@ func TestStepsFailOnManyDisabledOrMissingViews(t *testing.T) {
 		t.Errorf("typing in a read-only field failed with %q", msg)
 	}
 	Start(t, root).Press("text:Go >> nth=1")
+}
+
+// WaitFor waits for exactly one view, and a timeout says whether none or several matched and how to narrow several.
+func TestWaitForSaysWhyItTimedOut(t *testing.T) {
+	root := func(*core.Scope) core.Node {
+		return core.View{Children: []core.Node{core.Text{Content: "3.0 MB"}, core.Text{Content: "3.0 MB"}}}
+	}
+	for selector, wants := range map[string][]string{
+		"text:3.0 MB": {`"text:3.0 MB" still matches 2 views after 20ms`, `"text:3.0 MB >> nth=0"`, `"id:list >> text:3.0 MB"`},
+		"text:4.0 MB": {`no view matches "text:4.0 MB" after 20ms`},
+	} {
+		msg := fails(t, func(tb testing.TB) { Start(tb, root).WaitFor(selector, 20*time.Millisecond) })
+		for _, want := range wants {
+			if !strings.Contains(msg, want) {
+				t.Errorf("waiting for %q failed with %q, want %q", selector, msg, want)
+			}
+		}
+	}
+	if v := Start(t, root).WaitFor("text:3.0 MB >> nth=1", time.Second); v.Text != "3.0 MB" {
+		t.Errorf("WaitFor with nth=1 found %q", v.Text)
+	}
 }
 
 func TestPressesAndLongPressesSendWhatPlatformsSend(t *testing.T) {
@@ -446,6 +494,48 @@ func TestPressOnTouchChildStillPressesItsButton(t *testing.T) {
 	app.PressAt("child", core.Point{X: 10, Y: 10})
 	if presses != 2 || touches != 2 {
 		t.Fatalf("presses = %d, touches = %d, want 2 each", presses, touches)
+	}
+}
+
+func TestPressAtDoesNotPassThroughAnOverlay(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		pointer     core.PointerEvents
+		parent      bool
+		wantPresses string
+	}{
+		{name: "blocked"},
+		{name: "pointer transparent", pointer: core.PointerEventsNone, wantPresses: "under"},
+		{name: "bubbles to parent", parent: true, wantPresses: "parent"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var presses string
+			press := func(tb testing.TB) {
+				app := Start(tb, func(*core.Scope) core.Node {
+					fill := core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0),
+						Right: core.Pt(0), Bottom: core.Pt(0)}
+					root := core.View{Style: core.Style{Width: core.Pt(200), Height: core.Pt(200)}, Children: []core.Node{
+						core.View{TestID: "under", Style: fill, OnPress: func(core.PressEvent) { presses += "under" }},
+						core.View{TestID: "over", Style: fill, PointerEvents: c.pointer},
+					}}
+					if c.parent {
+						root.OnPress = func(core.PressEvent) { presses += "parent" }
+					}
+					return root
+				}, Size(200, 200))
+				app.PressAt("id:over", core.Point{X: 100, Y: 100})
+			}
+			if c.wantPresses == "" {
+				if msg := fails(t, press); !strings.Contains(msg, "nothing pressable at") {
+					t.Errorf("PressAt failure = %q, want nothing pressable", msg)
+				}
+			} else {
+				press(t)
+			}
+			if presses != c.wantPresses {
+				t.Errorf("presses = %q, want %q", presses, c.wantPresses)
+			}
+		})
 	}
 }
 
@@ -1250,8 +1340,68 @@ func TestPicksRecordTheirHints(t *testing.T) {
 	if f := app.FilePicks[0]; f.Title != "选择视频" || f.Button != "打开" || f.TypesName != "视频" || f.Start != "/videos" || !slices.Equal(f.Types, []string{".mp4"}) {
 		t.Errorf("file pick %+v lost its hints", f)
 	}
-	if d := app.DirectoryPicks[0]; d.Title != "导入资料库" || d.Button != "导入" || d.Start != "/library" || d.Limit != 1 {
+	if d := app.DirectoryPicks[0]; d.Title != "导入资料库" || d.Button != "导入" || d.Start != "/library" || d.Limit != 1 || d.Persist {
 		t.Errorf("folder pick %+v lost its hints", d)
+	}
+}
+
+func TestPersistentDirectoryLifecycle(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	musicDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(musicDir, "song.flac"), []byte("fLaC"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var token, mediaURI string
+	var openErr, relErr error
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Height: core.Pt(60)},
+			Children: []core.Node{
+				core.View{TestID: "pick", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
+					cx.PickDirectories(core.PickDirectoriesOptions{Persist: true}, func(dirs []core.Directory, err error) {
+						if err == nil && len(dirs) == 1 {
+							token = dirs[0].Token
+						}
+					})
+				}},
+				core.View{TestID: "open", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
+					cx.OpenDirectory(token, func(dir core.Directory, err error) {
+						openErr = err
+						if err == nil {
+							mediaURI, openErr = dir.MediaURI("song.flac")
+						}
+					})
+				}},
+				core.View{TestID: "release", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
+					cx.ReleaseDirectory(token, func(err error) { relErr = err })
+				}},
+			},
+		}
+	})
+	app.PickDirectories = func(r DirectoryPick) []core.Directory {
+		if !r.Persist {
+			t.Errorf("DirectoryPick.Persist = false, want true")
+		}
+		return []core.Directory{{Name: "Music", Path: musicDir}}
+	}
+	app.Press("id:pick")
+	if len(app.DirectoryPicks) != 1 || !app.DirectoryPicks[0].Persist || token == "" {
+		t.Fatalf("after pick: picks=%+v token=%q", app.DirectoryPicks, token)
+	}
+	app.Press("id:open")
+	if openErr != nil || !strings.HasPrefix(mediaURI, "file://") || !strings.HasSuffix(mediaURI, "song.flac") {
+		t.Fatalf("after open: uri=%q err=%v", mediaURI, openErr)
+	}
+	app.Press("id:release")
+	if relErr != nil || !slices.Equal(app.ReleasedDirectories, []string{token}) {
+		t.Fatalf("after release: err=%v released=%v", relErr, app.ReleasedDirectories)
+	}
+	// Reopening after release fails because the grant was removed.
+	app.Press("id:open")
+	if openErr == nil {
+		t.Fatal("OpenDirectory succeeded after ReleaseDirectory")
 	}
 }
 
@@ -1605,5 +1755,196 @@ func TestBlurWindowReleasesKeysHeldByCode(t *testing.T) {
 	}
 	if want := []core.KeyEvent{{Key: "w", Code: "KeyW"}}; !slices.Equal(ups, want) {
 		t.Fatalf("ups %+v, want %+v", ups, want)
+	}
+}
+
+func TestMultiStrokeShortcutsEndToEnd(t *testing.T) {
+	var log []string
+	var removeComment func()
+	var panelShown *core.Signal[bool]
+	var panelMounted *core.Signal[bool]
+	var modalOpen *core.Signal[bool]
+	var singleOverride *core.Signal[bool]
+	var text *core.Signal[string]
+
+	app := Start(t, func(cx *core.Scope) core.Node {
+		panelShown = core.NewSignal(cx, true)
+		panelMounted = core.NewSignal(cx, true)
+		modalOpen = core.NewSignal(cx, false)
+		singleOverride = core.NewSignal(cx, false)
+		text = core.NewSignal(cx, "")
+
+		// Older single-stroke ctrl+k shadowed by newer multi-stroke shortcuts.
+		cx.OnKey("ctrl+k", func() { log = append(log, "single-k") })
+		removeComment = cx.OnKeySequence([]string{"ctrl+k", "ctrl+c"}, func() { log = append(log, "comment") })
+		cx.OnKey("ctrl+k ctrl+u", func() { log = append(log, "uncomment") })
+		cx.OnKey("ctrl+k ctrl+x ctrl+s", func() { log = append(log, "three-stroke") })
+
+		return core.View{Children: []core.Node{
+			core.Input{
+				TestID: "editor", Value: text.Get, OnChange: text.Set,
+				Style: core.Style{Width: core.Pt(160), Height: core.Pt(30)},
+			},
+			core.View{
+				TestID: "btn", OnPress: func(core.PressEvent) { log = append(log, "btn") },
+				Style: core.Style{Width: core.Pt(80), Height: core.Pt(30)},
+			},
+			core.View{
+				StyleFunc: func() core.Style {
+					if !panelShown.Get() {
+						return core.Style{Display: core.DisplayNone}
+					}
+					return core.Style{}
+				},
+				Children: []core.Node{core.Func(func(cx *core.Scope) core.Node {
+					cx.OnKey("g d", func() { log = append(log, "goto-def") })
+					return core.Text{Content: "panel"}
+				})},
+			},
+			core.Show{When: panelMounted.Get, Then: func(cx *core.Scope) core.Node {
+				cx.OnKey("alt+a alt+b", func() { log = append(log, "ephemeral") })
+				return core.Text{Content: "ephemeral"}
+			}},
+			core.Show{When: singleOverride.Get, Then: func(cx *core.Scope) core.Node {
+				cx.OnKey("ctrl+k", func() { log = append(log, "override-k") })
+				return core.Text{Content: "override"}
+			}},
+			core.Show{When: modalOpen.Get, Then: func(cx *core.Scope) core.Node {
+				return core.Modal{
+					OnRequestClose: func(string) { modalOpen.Set(false) },
+					Children:       []core.Node{core.Text{Content: "modal"}},
+				}
+			}},
+		}}
+	}, Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+
+	// 1. Two-stroke sequence fires once even while text input has focus.
+	app.Focus("id:editor")
+	app.Key("ctrl+k")
+	app.Key("ctrl+c")
+	if !slices.Equal(log, []string{"comment"}) {
+		t.Fatalf("after ctrl+k ctrl+c: log = %v, want [comment]", log)
+	}
+	if text.Get() != "" {
+		t.Fatalf("editor received text during chord: %q", text.Get())
+	}
+
+	// 2. Holding modifiers individually with KeyDown/KeyUp works across strokes.
+	app.KeyDown("ctrl")
+	app.Key("k")
+	app.KeyUp("ctrl")
+	app.KeyDown("ctrl")
+	app.Key("u")
+	app.KeyUp("ctrl")
+	if !slices.Equal(log, []string{"comment", "uncomment"}) {
+		t.Fatalf("after KeyDown/KeyUp chord: log = %v", log)
+	}
+
+	// 3. Three-stroke sequence fires once.
+	app.Key("ctrl+k")
+	app.Key("ctrl+x")
+	app.Key("ctrl+s")
+	if !slices.Equal(log, []string{"comment", "uncomment", "three-stroke"}) {
+		t.Fatalf("after 3-stroke: log = %v", log)
+	}
+
+	// 4. Timeout expires pending prefix; subsequent key is handled normally (typed into editor).
+	log = nil
+	app.Key("ctrl+k")
+	app.Advance(core.KeySequenceTimeout)
+	app.Key("u")
+	if len(log) != 0 {
+		t.Fatalf("timed-out sequence fired: %v", log)
+	}
+	if text.Get() != "u" {
+		t.Fatalf("after timeout, editor text = %q, want %q", text.Get(), "u")
+	}
+
+	// 5. Cancellation by Escape or unmatched key consumes it and does not dispatch or type.
+	app.Key("ctrl+k")
+	app.Key("escape")
+	app.Key("ctrl+u")
+	if len(log) != 0 {
+		t.Fatalf("cancelled sequence fired after Escape: %v", log)
+	}
+	app.Key("ctrl+k")
+	app.Key("z")
+	if len(log) != 0 || text.Get() != "u" {
+		t.Fatalf("unmatched key leaked: log=%v text=%q", log, text.Get())
+	}
+
+	// 6. Newer single-stroke overrides older multi-stroke immediately; disposing restores multi-stroke.
+	singleOverride.Set(true)
+	app.Settle()
+	app.Key("ctrl+k")
+	if !slices.Equal(log, []string{"override-k"}) {
+		t.Fatalf("newer single-stroke override = %v, want [override-k]", log)
+	}
+	singleOverride.Set(false)
+	app.Settle()
+	log = nil
+	app.Key("ctrl+k")
+	app.Key("ctrl+u")
+	if !slices.Equal(log, []string{"uncomment"}) {
+		t.Fatalf("restored multi-stroke = %v, want [uncomment]", log)
+	}
+
+	// 7. Explicit removal removes ctrl+k ctrl+c.
+	log = nil
+	removeComment()
+	app.Settle()
+	app.Key("ctrl+k")
+	app.Key("ctrl+c")
+	if len(log) != 0 {
+		t.Fatalf("removed binding fired: %v", log)
+	}
+
+	// 8. BlurWindow clears pending prefix.
+	app.Key("ctrl+k")
+	app.BlurWindow()
+	app.Key("ctrl+u")
+	if len(log) != 0 {
+		t.Fatalf("sequence survived BlurWindow: %v", log)
+	}
+
+	// 9. Pointer press clears pending prefix.
+	app.Key("ctrl+k")
+	app.Press("id:btn")
+	app.Key("ctrl+u")
+	if !slices.Equal(log, []string{"btn"}) {
+		t.Fatalf("sequence survived Press: %v", log)
+	}
+
+	// 10. Hiding owner view clears pending state (even if shown again before timeout).
+	log = nil
+	app.Focus("id:btn")
+	app.Key("g")
+	panelShown.Set(false)
+	app.Settle()
+	panelShown.Set(true)
+	app.Settle()
+	app.Key("d")
+	if len(log) != 0 {
+		t.Fatalf("sequence survived owner hide/show: %v", log)
+	}
+
+	// 11. Disposing owner clears pending state.
+	app.Key("alt+a")
+	panelMounted.Set(false)
+	app.Settle()
+	app.Key("alt+b")
+	if len(log) != 0 {
+		t.Fatalf("sequence survived owner dispose: %v", log)
+	}
+
+	// 12. Opening a modal clears pending state of covered page bindings.
+	app.Key("ctrl+k")
+	modalOpen.Set(true)
+	app.Settle()
+	modalOpen.Set(false)
+	app.Settle()
+	app.Key("ctrl+u")
+	if len(log) != 0 {
+		t.Fatalf("sequence survived modal open/close: %v", log)
 	}
 }

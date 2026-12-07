@@ -7,7 +7,7 @@ order: 10
 
 ## 系統需求
 
-- [Go](https://go.dev/dl/) 1.27.3 或更新版本。
+- [Go](https://go.dev/dl/) 1.27.4 或更新版本。
 - 若要建置 iOS、tvOS 與 watchOS 版本，需要一台安裝 Xcode 的 Mac。其他所有目標平台皆可直接在 macOS 上單獨使用 Go 建置；x86_64 Android 模擬器另外還需要 Android NDK。
 - 若要在 iPhone 上執行，需在 Xcode 的 Accounts 中登入 Apple ID、信任該 iPhone，並開啟開發者模式。
 - 若要在 Android 上執行，需要 Android SDK platform-tools 中的 `adb`。
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | 應用程式本體，一個計數器：包含 `Root` 元件與呼叫 `nsgo.Run(Root)` 的 `main` |
 | `app_test.go` | 按下按鈕的測試 |
 | `nsgo.yaml` | 應用程式的名稱、ID、版本與目標平台 |
+| `.gitignore` | 忽略 `nsgo` 寫入的 `.nsgo/` 和 `dist/`；目錄中已有的 `.gitignore` 保持不變 |
 
 改用 `go tool nsgo init -template tsx` 則會產生 TSX 應用程式，而 `-template mixed` 會產生一個以 TSX 為進入點並使用自有 Go 元件的 Go 應用程式。
+
+給兩個參數時，分別是範本和目錄：`nsgo init tsx hello` 等同於 `nsgo init -template tsx hello`。既不是內建範本也不是模組路徑的範本名稱（例如 `platformer2d`）指 [NSGo Game](https://github.com/nsgo-dev/game) 中同名的範本，即模組 `github.com/nsgo-dev/game/template/<name>`，可以加上 `@version`：`nsgo init platformer2d mygame`。
 
 新增函式庫時，請用 `nsgo add <模組>` 取代 `go get`：它會在寫入前先列出 `go.mod` 與 `go.sum` 將有的變化，而且絕不會把專案的 NSGo 移到正式版本之外（[新增函式庫](building.md#新增函式庫)）。
 

@@ -30,7 +30,7 @@ var unsupportedItems = map[string]string{
 	"overlays and navigation": `ItemBackPreview ItemHistory`,
 	"platform limits": `ItemPickScreenColor
 		ItemSpeech ItemCanInstallPackages ItemInstallSettings
-		ItemInputSource ItemNative
+		ItemInputSource
 		ItemNativeCommand ItemBlockNative ItemShader ItemShaderInput
 		ItemShaderTransition ItemGPU`,
 	"accessibility":            `ItemAccessibilityFocus`,
@@ -38,9 +38,9 @@ var unsupportedItems = map[string]string{
 	"desktop only": `ItemDock ItemMenu ItemPopupMenu ItemLaunchAtLogin
 		ItemSetLaunchAtLogin ItemOpenSurface ItemQuit ItemTray ItemTrayMenu
 		ItemWindow ItemHotKeys ItemQuitResponse ItemDockMenu ItemRecentFile
-		ItemQuickLook ItemCursorPoint ItemPointerLock`,
+		ItemQuickLook ItemCursorPoint ItemIdleTime ItemPointerLock`,
 	"Apple only":         `ItemAppleCredentialState ItemSignInWithApple ItemAppClipOverlay`,
-	"Android wire only":  `ItemSaveFilePreflight`,
+	"Android wire only":  `ItemSaveFilePreflight ItemSavePhoto`,
 	"mini programs only": `ItemMiniProgramSignIn`,
 	"web only":           `ItemPageHead`,
 	// Services main added after this target, which no HarmonyOS kit answers here yet.
@@ -53,8 +53,8 @@ var unsupportedItems = map[string]string{
 	// The core answers these before the platform sees them: it resolves a
 	// path with os.Stat, which js/wasm does not implement, answers the
 	// install family itself off Android, and sends no audio or clipboard
-	// representation writes where the environment says none.
-	"answered by the core": `ItemAudio ItemRevealFile ItemTrashFile ItemSetClipboardItems ItemNowPlaying`,
+	// representation or file writes where the environment says none.
+	"answered by the core": `ItemAudio ItemRevealFile ItemTrashFile ItemSetClipboardItems ItemSetClipboardFiles ItemNowPlaying`,
 }
 
 // unsupportedEvents are the events no HarmonyOS code reads or dispatches.
@@ -64,18 +64,18 @@ var unsupportedEvents = map[string]string{
 		EventContextMenu EventFileDragEnter EventFileDragLeave EventFileDrop
 		EventPointerDelta EventPointerUnlocked`,
 	"keyboard, text and selection": `EventKeyPress EventCompositionChange
-		EventCaretMove EventPaste EventAccessibilityAction`,
-	"loading, media and animation": `EventLoadEnd EventDownload EventNative
-		EventNativeSize EventAnimation EventBuffer`,
+		EventCaretMove EventAccessibilityAction`,
+	"loading, media and animation": `EventLoadEnd
+		EventAnimation EventBuffer`,
 	"overlays, navigation and windows": `EventRequestClose EventModalSize
 		EventScreenHeader
-		EventNavigationStateChange EventMenu EventMenuClosed EventMessage
+		EventMenu EventMenuClosed
 		EventBackStarted EventBackCancelled EventWindowClose
 		EventWindowHidden EventReopen EventOpenFiles`,
 	"notifications and input modality": `EventNotificationPress EventInputModality
 		EventWindowEnded`,
-	"system and desktop": `EventTray EventHotKey EventLaunchAtLogin EventSpeech
-		EventQuitRequest EventDockMenu EventHotKeyState EventWindowPlacementFailed EventCursorPoint`,
+	"system and desktop": `EventTray EventTrayVisible EventHotKey EventLaunchAtLogin EventSpeech
+		EventQuitRequest EventDockMenu EventHotKeyState EventWindowPlacementFailed EventCursorPoint EventIdleTime`,
 	"Apple only":         `EventSignInWithApple EventOpenScene`,
 	"mini programs only": `EventMiniProgramSignIn`,
 	// Services main added after this target, which no HarmonyOS kit answers here yet.
@@ -93,7 +93,7 @@ var unsupportedEvents = map[string]string{
 // KindView is the default branch of NodeView, so it needs no constant of
 // its own but still has no dedicated renderer.
 var unsupportedKinds = map[string]string{
-	"no view drawn yet": `KindNative KindShader KindGPU`,
+	"no view drawn yet": `KindShader KindGPU`,
 	"default branch":    `KindView`,
 }
 
@@ -160,7 +160,7 @@ func checkCoverage(t *testing.T, label string, all, handled map[string]bool, gro
 	}
 	registered := map[string]string{}
 	for group, list := range groups {
-		for _, n := range strings.Fields(list) {
+		for n := range strings.FieldsSeq(list) {
 			if !all[n] {
 				t.Errorf("%s: %s in group %q is not a driver name", label, n, group)
 			}

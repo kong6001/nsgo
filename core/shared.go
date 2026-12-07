@@ -8,6 +8,10 @@ import "github.com/nsgo-dev/nsgo/internal/driver"
 type (
 	// DisplayInfo describes a display reported by Env.Display and Env.Displays.
 	DisplayInfo = driver.DisplayInfo
+	// CameraDevice is a camera Env.Cameras lists and CameraPreview.Device names by its ID.
+	CameraDevice = driver.CameraDevice
+	// CameraPreviewError is what CameraPreview's component emits as "error", which a test reports with nsgotest's App.Emit and the preview turns into the error OnError receives.
+	CameraPreviewError = driver.CameraPreviewError
 	// FrontmostAppInfo is the application in front on the desktop, which Scope.FrontmostApp returns: the core's part of desktop.FrontmostAppInfo.
 	FrontmostAppInfo = driver.FrontmostAppInfo
 	// AndroidEventMapper is implemented by an Android component that
@@ -25,6 +29,9 @@ type (
 	// AccessibilityValue is a range's or a textual element's value
 	// (accessibilityValue).
 	AccessibilityValue = driver.AccessibilityValue
+	// AccessibilityPosition is where a view is among the rows or items
+	// around it, rendered or not (View.AccessibilityPosition).
+	AccessibilityPosition = driver.AccessibilityPosition
 	// Accessible says whether a view is one element for assistive technology.
 	Accessible = driver.Accessible
 	// AlertAction is one button of an alert.
@@ -128,6 +135,12 @@ type (
 	// CanvasNode is a named part of a drawing, which assistive technology
 	// and tests see as a child of the canvas.
 	CanvasNode = driver.CanvasNode
+	// CanvasAction is a bitmask of assistive-technology actions a CanvasNode offers.
+	CanvasAction = driver.CanvasAction
+	// CheckedState is the tri-state checked state of a checkable CanvasNode.
+	CheckedState = driver.CheckedState
+	// ExpandedState is whether an expandable CanvasNode is collapsed or expanded.
+	ExpandedState = driver.ExpandedState
 	// CompositeOp is how drawing mixes with what a canvas holds, as the
 	// web's globalCompositeOperation.
 	CompositeOp = driver.CompositeOp
@@ -145,6 +158,10 @@ type (
 	LineDash = driver.LineDash
 	// Path is a path to fill, stroke or clip with, as the web's Path2D.
 	Path = driver.Path
+	// PathSegment is a piece of a path, as Path.Segments reads it.
+	PathSegment = driver.PathSegment
+	// PathSegmentKind is what a PathSegment draws.
+	PathSegmentKind = driver.PathSegmentKind
 	// Paint is what Fill and Stroke paint with: a color, nothing or the
 	// text color. The zero Paint is unset, so the property inherits.
 	Paint = driver.Paint
@@ -164,6 +181,8 @@ type (
 	// TextBaseline is the line of a canvas text that the point it is drawn
 	// at sits on.
 	TextBaseline = driver.TextBaseline
+	// TextRendering is how a canvas text places its glyphs.
+	TextRendering = driver.TextRendering
 	// TextMetrics are a text's measurements in a font.
 	TextMetrics = driver.TextMetrics
 	// GradientSpread is how a CanvasGradient paints beyond offsets 0 and 1.
@@ -180,6 +199,10 @@ type (
 	ThermalState = driver.ThermalState
 	// LowPowerMode is the system's energy-saving setting.
 	LowPowerMode = driver.LowPowerMode
+	// Battery is the device's charge and charging state: Env.Battery.
+	Battery = driver.Battery
+	// BatteryState says whether the device draws power from its battery.
+	BatteryState = driver.BatteryState
 	// Geometry is how a fold or hinge divides a surface: Env.Geometry.
 	Geometry = driver.Geometry
 	// Region is a part of a surface an app can lay out in.
@@ -389,6 +412,10 @@ type (
 	WindowFrame = driver.WindowFrame
 	// WindowLevel is where a window stacks among the others.
 	WindowLevel = driver.WindowLevel
+	// NativeHandle is a desktop window's identity on its platform: the core's part of desktop.NativeHandle, which apps use.
+	NativeHandle = driver.NativeHandle
+	// NativeHandleKind names the platform handle a NativeHandle holds: the core's part of desktop.NativeHandleKind, which apps use.
+	NativeHandleKind = driver.NativeHandleKind
 	// WindowWorkspaces are the workspaces a window shows on.
 	WindowWorkspaces = driver.WindowWorkspaces
 	// WindowPointerEvents is where a desktop window takes the pointer: the core's part of desktop.WindowPointerEvents, which apps use.
@@ -441,6 +468,14 @@ type (
 	WindowMaterial = driver.WindowMaterial
 )
 
+// The kinds of NativeHandle: the core's part of desktop.NativeHandleAppKit and the others, which apps use.
+const (
+	NativeHandleNone   = driver.NativeHandleNone
+	NativeHandleAppKit = driver.NativeHandleAppKit
+	NativeHandleWin32  = driver.NativeHandleWin32
+	NativeHandleX11    = driver.NativeHandleX11
+)
+
 const (
 	OSMacOS   = driver.OSMacOS
 	OSIOS     = driver.OSIOS
@@ -486,6 +521,11 @@ const (
 	LowPowerUnknown = driver.LowPowerUnknown
 	LowPowerOff     = driver.LowPowerOff
 	LowPowerOn      = driver.LowPowerOn
+
+	BatteryUnknown   = driver.BatteryUnknown
+	BatteryUnplugged = driver.BatteryUnplugged
+	BatteryCharging  = driver.BatteryCharging
+	BatteryFull      = driver.BatteryFull
 )
 
 const (
@@ -695,8 +735,21 @@ const (
 )
 
 const (
+	TextRenderingAuto               = driver.TextRenderingAuto
+	TextRenderingGeometricPrecision = driver.TextRenderingGeometricPrecision
+)
+
+const (
 	NonZero = driver.NonZero
 	EvenOdd = driver.EvenOdd
+)
+
+const (
+	PathMoveTo  = driver.PathMoveTo
+	PathLineTo  = driver.PathLineTo
+	PathQuadTo  = driver.PathQuadTo
+	PathCubicTo = driver.PathCubicTo
+	PathClose   = driver.PathClose
 )
 
 const (
@@ -778,13 +831,16 @@ const (
 	// RoleCombobox picks a value from a list it opens.
 	RoleCombobox    = driver.RoleCombobox
 	RoleProgressBar = driver.RoleProgressBar
-	// RoleTable and RoleGrid are a table and an interactive one, around
-	// RoleRowGroup, RoleRow, RoleColumnHeader and RoleCell.
+	// RoleTable and RoleGrid are a table and an interactive one, and
+	// RoleTreeGrid a grid whose rows nest, around RoleRowGroup, RoleRow,
+	// RoleColumnHeader, RoleRowHeader, which names its row, and RoleCell.
 	RoleTable        = driver.RoleTable
 	RoleGrid         = driver.RoleGrid
+	RoleTreeGrid     = driver.RoleTreeGrid
 	RoleRowGroup     = driver.RoleRowGroup
 	RoleRow          = driver.RoleRow
 	RoleColumnHeader = driver.RoleColumnHeader
+	RoleRowHeader    = driver.RoleRowHeader
 	RoleCell         = driver.RoleCell
 )
 
@@ -800,7 +856,30 @@ const (
 	ActionDecrement  = driver.ActionDecrement
 	ActionEscape     = driver.ActionEscape
 	ActionMagicTap   = driver.ActionMagicTap
+	ActionScroll     = driver.ActionScroll
+	ActionDismiss    = driver.ActionDismiss
 	FontMonospace    = driver.FontMonospace
+)
+
+const (
+	CheckedUnset = driver.CheckedUnset
+	CheckedFalse = driver.CheckedFalse
+	CheckedTrue  = driver.CheckedTrue
+	CheckedMixed = driver.CheckedMixed
+)
+
+const (
+	ExpandedUnset = driver.ExpandedUnset
+	ExpandedFalse = driver.ExpandedFalse
+	ExpandedTrue  = driver.ExpandedTrue
+)
+
+const (
+	CanvasActionActivate  = driver.CanvasActionActivate
+	CanvasActionIncrement = driver.CanvasActionIncrement
+	CanvasActionDecrement = driver.CanvasActionDecrement
+	CanvasActionScroll    = driver.CanvasActionScroll
+	CanvasActionDismiss   = driver.CanvasActionDismiss
 )
 
 const (
@@ -889,8 +968,12 @@ const (
 )
 
 const (
+	// TitleBarDefault is the system's title bar, blending with the app: in the color along the top of its content, with the system's title, window controls, dragging and menus. Content without an opaque color at its top keeps the system's colors.
 	TitleBarDefault = driver.TitleBarDefault
-	TitleBarHidden  = driver.TitleBarHidden
+	// TitleBarHidden lets the app fill the window up to its top edge and draw its own title bar.
+	TitleBarHidden = driver.TitleBarHidden
+	// TitleBarSystem is the system's opaque title bar in the system's colors, whatever the app's content shows.
+	TitleBarSystem = driver.TitleBarSystem
 )
 
 const (

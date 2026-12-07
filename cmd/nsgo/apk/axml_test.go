@@ -399,7 +399,7 @@ func decodeXML(t *testing.T, data []byte) xmlDocument {
 			}
 			count := int(u32(off + 8))
 			start := off + int(u32(off+20))
-			for i := 0; i < count; i++ {
+			for i := range count {
 				p := start + int(u32(off+28+4*i))
 				n := int(u16(p))
 				p += 2
@@ -420,7 +420,7 @@ func decodeXML(t *testing.T, data []byte) xmlDocument {
 		case xmlStartElement:
 			n := &xmlNode{name: doc.strings[u32(off+20)], doc: &doc}
 			count := int(u16(off + 28))
-			for i := 0; i < count; i++ {
+			for i := range count {
 				a := off + 36 + 20*i
 				attr := xmlAttribute{
 					ns:   int32(u32(a)),
@@ -634,6 +634,83 @@ func TestEncodeManifestRecording(t *testing.T) {
 	}
 	if !bytes.Contains(proto, pbVarint(nil, 5, 0x01010599)) || !bytes.Contains(proto, []byte(RecordingService)) {
 		t.Error("the bundle's manifest lacks the recording service's type")
+	}
+}
+
+func TestEncodeManifestDataSync(t *testing.T) {
+	declared := func(enabled bool) (map[string]int, *xmlNode) {
+		data, err := EncodeManifest(androidruntime.Manifest, Manifest{Package: "dev.oneo.nsgo.test", DataSync: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := decodeXML(t, data).root
+		asked := map[string]int{}
+		for _, kid := range root.kids {
+			if kid.name == "uses-permission" {
+				asked[kid.string(t, "name")]++
+			}
+		}
+		for _, kid := range root.child(t, "application").kids {
+			if kid.name == "service" && kid.string(t, "name") == DataSyncService {
+				return asked, kid
+			}
+		}
+		return asked, nil
+	}
+	asked, service := declared(false)
+	if service != nil {
+		t.Error("an app without android.data_sync declares DataSyncService")
+	}
+	for _, p := range dataSyncPermissions {
+		if asked[p] != 0 {
+			t.Errorf("an app without android.data_sync asks for %s", p)
+		}
+	}
+	asked, service = declared(true)
+	if service == nil {
+		t.Fatal("an app with android.data_sync declares no DataSyncService")
+	}
+	if service.value(t, "exported") != 0 {
+		t.Error("DataSyncService must not be exported")
+	}
+	if got := service.value(t, "foregroundServiceType"); got != 0x1 {
+		t.Errorf("DataSyncService foregroundServiceType = %#x, want dataSync (0x1)", got)
+	}
+	for _, p := range dataSyncPermissions {
+		if asked[p] != 1 {
+			t.Errorf("an app with android.data_sync asks for %s %d times, want 1", p, asked[p])
+		}
+	}
+
+	// Both BackgroundDownloads and DataSync share permissions without duplicates.
+	both, err := EncodeManifest(androidruntime.Manifest, Manifest{Package: "dev.oneo.nsgo.test", BackgroundDownloads: true, DataSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bothRoot := decodeXML(t, both).root
+	bothPerms := map[string]int{}
+	for _, kid := range bothRoot.kids {
+		if kid.name == "uses-permission" {
+			bothPerms[kid.string(t, "name")]++
+		}
+	}
+	for _, p := range dataSyncPermissions {
+		if bothPerms[p] != 1 {
+			t.Errorf("manifest with both BackgroundDownloads and DataSync asks for %s %d times, want 1", p, bothPerms[p])
+		}
+	}
+
+	// Bundle proto manifest also encodes DataSyncService and foregroundServiceType.
+	root, err := appManifest(androidruntime.Manifest, Manifest{Package: "dev.oneo.nsgo.test", DataSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proto, err := protoElement(root, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(proto, pbVarint(nil, 5, 0x01010599)) || !bytes.Contains(proto, []byte(DataSyncService)) {
+		t.Error("the bundle's manifest lacks DataSyncService or its foregroundServiceType")
 	}
 }
 

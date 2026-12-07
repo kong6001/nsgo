@@ -90,6 +90,7 @@ const (
 	d3d11SRVDimTexture2D      uint32 = 4
 	d3d11SRVDimTexture2DArray uint32 = 5
 	d3d11SRVDimTexture2DMS    uint32 = 6
+	d3d11SRVDimTexture3D      uint32 = 8
 	d3d11SRVDimTextureCube    uint32 = 9
 	d3d11SRVDimBufferEx       uint32 = 11
 
@@ -100,6 +101,7 @@ const (
 	d3d11RTVDimTexture2D      uint32 = 4
 	d3d11RTVDimTexture2DArray uint32 = 5
 	d3d11RTVDimTexture2DMS    uint32 = 6
+	d3d11RTVDimTexture3D      uint32 = 8
 
 	// D3D11_DSV_DIMENSION (d3d11.h).
 	d3d11DSVDimTexture2D      uint32 = 3
@@ -197,6 +199,12 @@ type d3d11Texture2DDesc struct {
 	width, height, mipLevels, arraySize, format uint32
 	sampleCount, sampleQuality                  uint32
 	usage, bindFlags, cpuAccess, misc           uint32
+}
+
+// d3d11Texture3DDesc matches D3D11_TEXTURE3D_DESC (36 bytes).
+type d3d11Texture3DDesc struct {
+	width, height, depth, mipLevels, format uint32
+	usage, bindFlags, cpuAccess, misc       uint32
 }
 
 // d3d11SRVDesc matches D3D11_SHADER_RESOURCE_VIEW_DESC (24 bytes).
@@ -320,6 +328,7 @@ type d3dInputElementSpec struct {
 func d3d11Limits() driver.GPULimits {
 	return driver.GPULimits{
 		MaxTextureDimension2D:     16384,
+		MaxTextureDimension3D:     2048,
 		MaxBufferSize:             256 << 20,
 		MaxUniformBufferSize:      d3d11MaxConstantBufferSize,
 		MaxBindGroups:             4,
@@ -339,6 +348,7 @@ func d3d11Features() driver.GPUFeatures {
 		Anisotropy:     true,
 		// ID3D11Device1::OpenSharedResource1, which every Windows 10 device has.
 		ImportD3D11Shared: true,
+		Texture3D:         true,
 	}
 }
 
@@ -419,10 +429,7 @@ func d3dAlignConstantBufferSize(size uint64) uint32 {
 	if size < d3d11ConstantBufferAlign {
 		return uint32(d3d11ConstantBufferAlign)
 	}
-	aligned := (size + (d3d11ConstantBufferAlign - 1)) &^ (d3d11ConstantBufferAlign - 1)
-	if aligned > d3d11MaxConstantBufferSize {
-		aligned = d3d11MaxConstantBufferSize
-	}
+	aligned := min((size+(d3d11ConstantBufferAlign-1))&^(d3d11ConstantBufferAlign-1), d3d11MaxConstantBufferSize)
 	return uint32(aligned)
 }
 
@@ -569,6 +576,10 @@ func d3dTexture2DDescriptor(desc driver.GPUTextureDesc) (d3d11Texture2DDesc, d3d
 		switch {
 		case samples > 1:
 			srv.viewDimension = d3d11SRVDimTexture2DMS
+		case desc.Dimension == driver.GPUDim3D:
+			srv.viewDimension = d3d11SRVDimTexture3D
+			srv.u0 = 0
+			srv.u1 = mipLevels
 		case desc.Dimension == driver.GPUDimCube:
 			srv.viewDimension = d3d11SRVDimTextureCube
 			srv.u0 = 0
@@ -588,7 +599,11 @@ func d3dTexture2DDescriptor(desc driver.GPUTextureDesc) (d3d11Texture2DDesc, d3d
 
 	var rtv d3d11RTVDesc
 	if desc.Usage&driver.GPUTextureRenderAttachment != 0 && !isDepth && rtvFmt != dxgiFmtUnknown {
-		rtv = d3dRTVDescriptorForSlice(rtvFmt, samples, arraySize, 0, 0)
+		if desc.Dimension == driver.GPUDim3D {
+			rtv = d3d11RTVDesc{format: rtvFmt, viewDimension: d3d11RTVDimTexture3D, u0: 0, u1: 0, u2: max(desc.Depth, 1)}
+		} else {
+			rtv = d3dRTVDescriptorForSlice(rtvFmt, samples, arraySize, 0, 0)
+		}
 	}
 
 	var dsv d3d11DSVDesc
@@ -609,6 +624,50 @@ func d3dTexture2DDescriptor(desc driver.GPUTextureDesc) (d3d11Texture2DDesc, d3d
 	}
 
 	return td, srv, rtv, dsv
+}
+
+// d3dTexture3DDescriptor builds D3D11_TEXTURE3D_DESC plus optional SRV and RTV view descriptors for a Dim3D texture.
+func d3dTexture3DDescriptor(desc driver.GPUTextureDesc) (d3d11Texture3DDesc, d3d11SRVDesc, d3d11RTVDesc) {
+	mipLevels := max(desc.MipLevels, 1)
+	depth := max(desc.Depth, 1)
+	sampled := desc.Usage&driver.GPUTextureSampled != 0
+	texFmt, srvFmt, rtvFmt, _ := d3dTextureFormats(desc.Format, sampled)
+	var bindFlags uint32
+	if sampled {
+		bindFlags |= d3d11BindShaderResource
+	}
+	if desc.Usage&driver.GPUTextureRenderAttachment != 0 {
+		bindFlags |= d3d11BindRenderTarget
+	}
+	td := d3d11Texture3DDesc{
+		width:     max(desc.Width, 1),
+		height:    max(desc.Height, 1),
+		depth:     depth,
+		mipLevels: mipLevels,
+		format:    texFmt,
+		usage:     d3d11UsageDefault,
+		bindFlags: bindFlags,
+	}
+	var srv d3d11SRVDesc
+	if sampled && srvFmt != dxgiFmtUnknown {
+		srv = d3d11SRVDesc{
+			format:        srvFmt,
+			viewDimension: d3d11SRVDimTexture3D,
+			u0:            0,
+			u1:            mipLevels,
+		}
+	}
+	var rtv d3d11RTVDesc
+	if desc.Usage&driver.GPUTextureRenderAttachment != 0 && rtvFmt != dxgiFmtUnknown {
+		rtv = d3d11RTVDesc{
+			format:        rtvFmt,
+			viewDimension: d3d11RTVDimTexture3D,
+			u0:            0,
+			u1:            0,
+			u2:            depth,
+		}
+	}
+	return td, srv, rtv
 }
 
 // d3dRTVDescriptorForSlice builds a D3D11_RENDER_TARGET_VIEW_DESC for a given mip level and array slice.
@@ -979,10 +1038,10 @@ func d3dCalcSubresource(mipSlice, arraySlice, mipLevels uint32) uint32 {
 // d3dSwizzleBGRAtoRGBA copies a width x height region from a BGRA8Unorm buffer with row pitch srcPitch into a tightly packed RGBA8Unorm buffer dst.
 func d3dSwizzleBGRAtoRGBA(dst, src []byte, width, height, srcPitch uint32) {
 	rowBytes := int(width) * 4
-	for y := uint32(0); y < height; y++ {
+	for y := range height {
 		sOff := int(y * srcPitch)
 		dOff := int(y) * rowBytes
-		for x := uint32(0); x < width; x++ {
+		for x := range width {
 			si := sOff + int(x)*4
 			di := dOff + int(x)*4
 			dst[di+0] = src[si+2] // R <- B-offset+2
@@ -996,7 +1055,7 @@ func d3dSwizzleBGRAtoRGBA(dst, src []byte, width, height, srcPitch uint32) {
 // d3dCopyPitchedRows copies a width x height region with bpp bytes per pixel from src (stride srcPitch) into tightly packed dst.
 func d3dCopyPitchedRows(dst, src []byte, width, height, bpp, srcPitch uint32) {
 	rowBytes := int(width * bpp)
-	for y := uint32(0); y < height; y++ {
+	for y := range height {
 		sOff := int(y * srcPitch)
 		dOff := int(y) * rowBytes
 		copy(dst[dOff:dOff+rowBytes], src[sOff:sOff+rowBytes])
@@ -1027,13 +1086,31 @@ func d3dLostReasonFromHR(hr uint32) driver.GPUDeviceLostReason {
 }
 
 // d3dCompiledHLSL holds the HLSL SM 5.0 sources, entry points, and register bindings produced from a GPUPipelineDesc via hlsl.CompilePipeline.
+// d3dRegisterBinding mirrors hlsl.RegisterBinding without naming the HLSL
+// writer's package, so an app that compiles no program links none of it.
+type d3dRegisterBinding struct {
+	Group    uint32
+	Binding  uint32
+	Kind     shaderir.BindingKind
+	Register uint32
+}
+
+// d3dRegisters copies the writer's bindings into d3dRegisterBinding.
+func d3dRegisters(bindings []hlsl.RegisterBinding) []d3dRegisterBinding {
+	out := make([]d3dRegisterBinding, len(bindings))
+	for i, b := range bindings {
+		out[i] = d3dRegisterBinding{b.Group, b.Binding, b.Kind, b.Register}
+	}
+	return out
+}
+
 type d3dCompiledHLSL struct {
 	VertexSource string
 	VertexEntry  string
 	PixelSource  string
 	PixelEntry   string
-	VSRegisters  []hlsl.RegisterBinding
-	PSRegisters  []hlsl.RegisterBinding
+	VSRegisters  []d3dRegisterBinding
+	PSRegisters  []d3dRegisterBinding
 }
 
 // d3dCompilePipelineHLSL compiles a pipeline's vertex and fragment shader IRs into HLSL SM 5.0 sources and per-stage register tables.
@@ -1051,7 +1128,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 	out := d3dCompiledHLSL{
 		VertexSource: vsOut.VertexSource,
 		VertexEntry:  vsOut.VertexEntry,
-		VSRegisters:  vsOut.Registers,
+		VSRegisters:  d3dRegisters(vsOut.Registers),
 	}
 	if desc.Vertex.EntryPoint != "" && desc.Vertex.IR.VertexEntry == desc.Vertex.EntryPoint {
 		out.VertexEntry = desc.Vertex.EntryPoint
@@ -1062,7 +1139,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 	if desc.Fragment.IR == desc.Vertex.IR {
 		out.PixelSource = vsOut.PixelSource
 		out.PixelEntry = vsOut.PixelEntry
-		out.PSRegisters = vsOut.Registers
+		out.PSRegisters = d3dRegisters(vsOut.Registers)
 	} else {
 		psOut, err := hlsl.CompilePipeline(desc.Fragment.IR)
 		if err != nil {
@@ -1070,7 +1147,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 		}
 		out.PixelSource = psOut.PixelSource
 		out.PixelEntry = psOut.PixelEntry
-		out.PSRegisters = psOut.Registers
+		out.PSRegisters = d3dRegisters(psOut.Registers)
 	}
 	if desc.Fragment.EntryPoint != "" && desc.Fragment.IR.FragmentEntry == desc.Fragment.EntryPoint {
 		out.PixelEntry = desc.Fragment.EntryPoint
@@ -1129,8 +1206,8 @@ type d3dTrackedPipeline struct {
 	elements  []d3dInputElementSpec
 	vbStrides []uint32
 	topology  uint32
-	vsRegs    []hlsl.RegisterBinding
-	psRegs    []hlsl.RegisterBinding
+	vsRegs    []d3dRegisterBinding
+	psRegs    []d3dRegisterBinding
 	handle    d3dReleaser
 }
 
@@ -1863,7 +1940,7 @@ func d3dErrorCodeFromHR(hr uint32, fallback driver.GPUErrorCode) driver.GPUError
 }
 
 // d3dResolveBinding maps one HLSL RegisterBinding to the matching resource entry in the currently bound bind groups.
-func d3dResolveBinding(rb hlsl.RegisterBinding, bound [8]*d3dTrackedBindGroup) (driver.GPUBindGroupEntry, bool) {
+func d3dResolveBinding(rb d3dRegisterBinding, bound [8]*d3dTrackedBindGroup) (driver.GPUBindGroupEntry, bool) {
 	if rb.Group >= uint32(len(bound)) {
 		return driver.GPUBindGroupEntry{}, false
 	}

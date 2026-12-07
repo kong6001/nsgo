@@ -5,7 +5,7 @@
 // desktops the build for the platform the package embeds, written once
 // into the user's cache. Android's package places its build beside libnsgo.so.
 //
-// The builds in lib/ come from Ghostty's sources at the commit the terminal binds, built by `go run ./tools/libghostty`. The nsgo tool signs them into iOS apps as GhosttyVT.framework and into macOS apps' Frameworks, stages it beside Windows and Linux executables, and supplies an iOS host's companion GhosttyVT.xcframework.
+// The builds in lib/ come from Ghostty's sources at the commit the terminal binds, built by `go run ./tools/libghostty`. The nsgo tool signs them into iOS and tvOS apps as GhosttyVT.framework and into macOS apps' Frameworks, stages it beside Windows and Linux executables, and supplies an iOS or tvOS host's companion GhosttyVT.xcframework.
 package library
 
 import (
@@ -37,6 +37,9 @@ func Find() (string, error) {
 	if embedded == nil {
 		if runtime.GOOS == "ios" {
 			return "", fmt.Errorf("terminal: the app has no GhosttyVT.framework: build it with the nsgo tool")
+		}
+		if runtime.GOOS == "android" && name != "" {
+			return "", fmt.Errorf("terminal: the app has no %s beside its executable: build it with the nsgo tool", name)
 		}
 		return "", fmt.Errorf("terminal: libghostty-vt has no build for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
@@ -82,13 +85,17 @@ func extract() (string, error) {
 
 // findInApp searches the host bundle as well as a standalone executable's directory. Catalyst uses a macOS bundle layout even though its terminal takes the iOS path.
 func findInApp(executable string) string {
+	return findInAppWithName(executable, name)
+}
+
+func findInAppWithName(executable, libName string) string {
 	dir := filepath.Dir(executable)
 	paths := []string{
 		filepath.Join(dir, "Frameworks", "GhosttyVT.framework", "GhosttyVT"),
 		filepath.Join(dir, "..", "Frameworks", "GhosttyVT.framework", "GhosttyVT"),
 	}
-	if name != "" {
-		paths = append(paths, filepath.Join(dir, "..", "Frameworks", name), filepath.Join(dir, name))
+	if libName != "" {
+		paths = append(paths, filepath.Join(dir, "..", "Frameworks", libName), filepath.Join(dir, libName))
 	}
 	for _, path := range paths {
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {

@@ -46,6 +46,7 @@ import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -302,20 +303,32 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
      * The predictive back gesture, on the UI thread: whether one runs, its
      * progress, the screen following it and the one it uncovers, their
      * translations and visibility before it, how far off the screen is and
-     * the animation settling it.
+     * the animation settling it. backLayers says the two are views of the
+     * app's own stack (BackOptions.Preview), which follow the gesture whole.
      */
-    private boolean backGesture;
+    private boolean backGesture, backLayers;
+    /** The back gesture comes from the screen's right edge. */
+    private boolean backFromRight;
+    /** The scrim over the uncovered layer, which fades with the gesture, and its opacity before it. */
+    private Node backScrim;
+    private float backScrimAlpha;
+    /** The moving layer's outline before a back gesture of the app's own layers rounded it. */
+    private android.view.ViewOutlineProvider backOutline;
+    private boolean backClip;
+    private float backCorner;
     private float backProgress, backBase, backBelowBase, backAt;
     private Node backScreen, backBelow;
     private int backBelowVisibility;
     private ValueAnimator backMove;
+    /**
+     * Whether the app takes back now (ITEM_HISTORY): while it does not, the
+     * view leaves back to the system, which previews leaving the app.
+     */
+    private boolean backTaken;
     /** The OnBackInvokedDispatcher and OnBackInvokedCallback of back on API 33 and later. */
     private Object backDispatcher, backCallback;
-    /** The keymap's bindings, oldest first: each key with its flags (1 fires in text, 2 repeats). */
-    private String[] keys = new String[0];
-    private int[] keyFlags = new int[0];
-    /** The keymap's binding IDs, which EventKey reports. */
-    private int[] keyIds = new int[0];
+    /** Matches key presses against the current keymap, tracking multi-stroke prefixes. */
+    private final KeyMatcher keyMatcher = new KeyMatcher();
     /** Set while a key Go did not consume re-enters the Activity's dispatch, so that no NSGo view asks Go about that same key again. UI thread only. */
     private static boolean deliveringHardwareContinuation;
     private final HardwareKeys hardwareKeys = new HardwareKeys(new HardwareKeys.Host() {
@@ -433,6 +446,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         return true;
     };
     private final LinkedHashSet<Node> moving = new LinkedHashSet<>();
+    private final ArrayList<Node> stickyBoundNodes = new ArrayList<>();
+    private final ArrayList<Node> headerNodes = new ArrayList<>();
+    private final byte[] frameBuf8 = new byte[8];
+    private final byte[] frameBuf12 = new byte[12];
     private final ArrayList<Ghost> ghosts = new ArrayList<>();
     private final Set<View> ghostViews = new HashSet<>();
     // The layout animation of the batch being mounted: its phases, when it
@@ -735,6 +752,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 ui.post(this::environment);
             });
         }
+        if (GameServices.isSdkPresent()) {
+            GameServices.probeState(activity(), report -> write(Protocol.GAME_SERVICES_REPORT, report));
+        }
         if (measuring) startTicking();
     }
 
@@ -745,6 +765,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!hasFocus) {
             hardwareKeys.cancel();
             activationKeys.clear();
+            keyMatcher.reset();
         }
         environment();
         videoPictureInPicture.windowChanged();
@@ -1066,6 +1087,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     private void start() {
         if (hostSocket != null) {
+            prepareAgent(null);
             try {
                 engine.start(hostSocket);
             } catch (IOException error) {
@@ -1084,6 +1106,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         livePressEarly = null;
         recordingState();
         RecordingService.connected(engine);
+        dataSyncState();
     }
 
     void setHostSocket(LocalSocket socket) {
@@ -1103,6 +1126,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         destroyNodes();
     }
 
+    private void prepareAgent(ProcessBuilder builder) {
+        if (test != null || automation) {
+            agent = new TestAgent(this);
+            if (test != null && builder != null) TestAgent.apply(test, builder);
+        }
+    }
+
     private void startProcess() {
         File exe = new File(getContext().getApplicationInfo().nativeLibraryDir, "libnsgo.so");
         ProcessBuilder builder = new ProcessBuilder(exe.getAbsolutePath());
@@ -1114,9 +1144,14 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!host.params.isEmpty()) builder.environment().put("NSGO_HOST_PARAMS", host.params);
         String installer = installer();
         if (installer != null) builder.environment().put("NSGO_INSTALLER", installer);
-        if (test != null || automation) {
-            agent = new TestAgent(this);
-            if (test != null) TestAgent.apply(test, builder);
+        prepareAgent(builder);
+        // Pass the Java host's launch time before Go can enter main.
+        long start = android.os.Process.getStartElapsedRealtime();
+        if (start > 0) {
+            long elapsed = SystemClock.elapsedRealtime();
+            long wall = System.currentTimeMillis();
+            elapsed += (SystemClock.elapsedRealtime() - elapsed) / 2;
+            builder.environment().put("NSGO_PROCESS_START_MS", Long.toString(wall - (elapsed - start)));
         }
         try {
             engine.start(builder);
@@ -1138,7 +1173,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     /** Whether an overlay or a foreground service keeps the app's process running without an activity. */
     private boolean keeps() {
         return (overlays != null && overlays.any()) || (sensors != null && sensors.hasBackground())
-                || RecordingService.active(engine);
+                || RecordingService.active(engine) || DataSyncService.active(engine);
     }
 
     /** Whether keepOffScreen kept the app's process, which still runs. */
@@ -1172,6 +1207,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     @Override
     public void onRecordingEnded() {
+        ui.post(this::keeperEnded);
+    }
+
+    @Override
+    public void onDataSyncEnded() {
         ui.post(this::keeperEnded);
     }
 
@@ -1276,6 +1316,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         byView.clear();
         outside.clear();
         moving.clear();
+        stickyBoundNodes.clear();
+        headerNodes.clear();
     }
 
     /** The surface this view shows. */
@@ -1482,7 +1524,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 boolean consumed = message.readUnsignedByte() != 0;
                 ui.post(() -> {
                     NsgoView view = from == surface ? this : overlays == null ? null : overlays.view(from);
-                    if (view != null) view.hardwareKeys.reply(request, consumed);
+                    if (view != null) {
+                        if (consumed) view.keyMatcher.reset();
+                        view.hardwareKeys.reply(request, consumed);
+                    }
                 });
                 break;
             }
@@ -1527,7 +1572,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 break;
             }
             case Protocol.EXT_GAME_SERVICES:
-                gameServicesUnavailable(payload);
+                // The command's JSON follows the kind byte.
+                GameServices.handle(activity(), Arrays.copyOfRange(payload, 1, payload.length), report -> write(Protocol.GAME_SERVICES_REPORT, report));
                 break;
             case Protocol.EXT_CLOUD_STORAGE:
                 // The command's JSON follows the kind byte.
@@ -1673,6 +1719,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             // The first byte's eight bits are taken: what else the device can do follows in a second.
             d.writeByte((Speaker.available(getContext()) ? 1 : 0) | (Scanner.available(getContext()) ? 2 : 0)
                     | (Services.canRequestReview(activity()) ? 4 : 0) | first.networkFlags
+                    | (GameServices.isSdkPresent() ? 64 : 0)
                     | (CloudStorage.signedIn ? 128 : 0));
             int idiom = config.smallestScreenWidthDp >= 600 ? Protocol.IDIOM_TABLET : Protocol.IDIOM_PHONE;
             if ((config.uiMode & Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION) {
@@ -1713,8 +1760,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             writeDisplay(d);
             // Optional environment tail, after the display, for mobile.OpenedURL.
             Protocol.writeString(d, first.openedURL);
-            // The third capability byte's bits are all taken: a fourth ends the environment, where readEnvironment reads it only if a runtime wrote it. Its bits: Protocol.CAP_EXTENDED_SENSORS, Protocol.CAP_AUTH_SESSION, Protocol.CAP_VIDEO_PIP, Protocol.CAP_CAPTURE and Protocol.CAP_FOLDER_HANDLES.
-            d.writeByte(Protocol.CAP_EXTENDED_SENSORS | Protocol.CAP_AUTH_SESSION | Protocol.CAP_VIDEO_PIP | Protocol.CAP_CAPTURE | Protocol.CAP_FOLDER_HANDLES);
+            // The third capability byte's bits are all taken: a fourth ends the environment, where readEnvironment reads it only if a runtime wrote it. Its bits: Protocol.CAP_EXTENDED_SENSORS, Protocol.CAP_AUTH_SESSION, Protocol.CAP_VIDEO_PIP, Protocol.CAP_CAPTURE, Protocol.CAP_FOLDER_HANDLES, Protocol.CAP_FOLDER_PERSIST, Protocol.CAP_FETCH_NO_REDIRECT and Protocol.CAP_DATA_SYNC.
+            d.writeByte(Protocol.CAP_EXTENDED_SENSORS | Protocol.CAP_AUTH_SESSION | Protocol.CAP_VIDEO_PIP | Protocol.CAP_CAPTURE | Protocol.CAP_FOLDER_HANDLES | Protocol.CAP_FOLDER_PERSIST | Protocol.CAP_FETCH_NO_REDIRECT | Protocol.CAP_DATA_SYNC);
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
         }
@@ -2011,7 +2058,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             return;
         }
         if (d.folder) {
-            answerDocuments(d, Services.pickedTree(context, created), "", false);
+            String token = d.persist ? Services.persistTree(context, created, data) : "";
+            answerDocuments(d, Services.pickedTree(context, created, token), "", false);
             return;
         }
         java.util.List<android.net.Uri> uris = Services.picked(data, d.limit);
@@ -2190,7 +2238,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             try {
                 android.graphics.Typeface typeface = android.graphics.Typeface.createFromAsset(getContext().getAssets(), path);
                 Object font = Text.assetFont(getContext().getAssets(), path, weight, italic);
-                Text.register(family, weight, italic, typeface, font);
+                Text.register(family, weight, italic, typeface, font, getContext().getAssets(), path, null);
             } catch (RuntimeException e) {
                 Log.w(TAG, "font " + path + ": " + e);
             }
@@ -2219,7 +2267,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             }
             android.graphics.Typeface typeface = android.graphics.Typeface.createFromFile(file);
             Object font = Text.fileFont(file, weight, italic);
-            Text.register(family, weight, italic, typeface, font);
+            Text.register(family, weight, italic, typeface, font, null, null, file);
         } catch (IOException | RuntimeException e) {
             Log.w(TAG, "font " + family + ": " + e);
         }
@@ -2459,6 +2507,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     b.write(read);
                 } else if (op == Protocol.FOLDER_CLOSE) {
                     folderHandles.close(in.readInt());
+                } else if (op == Protocol.FOLDER_REOPEN) {
+                    Services.reopenTree(context, Protocol.readString(in), b);
+                } else if (op == Protocol.FOLDER_RELEASE) {
+                    Services.releaseTree(context, Protocol.readString(in));
                 } else {
                     String tree = Protocol.readString(in), document = Protocol.readString(in);
                     long off = in.readLong();
@@ -2830,8 +2882,21 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         return true;
     }
 
+    /** Follows whether the app takes back, holding back's callback only while it does. */
+    private void backTaken(boolean taken) {
+        if (taken == backTaken) return;
+        backTaken = taken;
+        if (Build.VERSION.SDK_INT < 33 || primary != null) return;
+        if (!taken) {
+            unregisterBack();
+        } else if (backCallback == null && isAttachedToWindow() && attached) {
+            registerBack();
+        }
+    }
+
     /** Takes back on API 33 and later, where predictive back skips Activity.onBackPressed. */
     private void registerBack() {
+        if (!backTaken) return;
         OnBackInvokedDispatcher dispatcher = findOnBackInvokedDispatcher();
         if (dispatcher == null) return;
         OnBackInvokedCallback callback = Build.VERSION.SDK_INT >= 34 ? new BackGesture(this) : this::back;
@@ -2844,9 +2909,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
      * A predictive back gesture began: the engine answers which screen it
      * pops (ITEM_BACK_PREVIEW), which then follows the gesture.
      */
-    void backStarted(float progress) {
+    void backStarted(float progress, boolean fromRight) {
         if (!inputGate.allowInput()) return;
         backGesture = true;
+        backFromRight = fromRight;
         backProgress = progress;
         event(Protocol.EVENT_BACK_STARTED, 0, 0, 0, 0, "");
     }
@@ -2875,9 +2941,34 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         }
     }
 
-    /** How far off its screen the gesture's progress moves: part of the way, as Android's own does. */
-    private static float backDrag(float progress) {
-        return progress * 0.4f;
+    /** How far off its screen the gesture's progress moves: part of the way, as Android's own does; the app's own layers take it whole (placeLayers). */
+    private float backDrag(float progress) {
+        return backLayers ? progress : progress * 0.4f;
+    }
+
+    /**
+     * Answers backStarted with the app's own layer n and the one below it,
+     * which slides from where it lies back to its place as n goes.
+     */
+    private void previewLayers(Node n, Node below, Node scrim) {
+        if (!backGesture || n == null || below == null || backScreen != null || backMove != null) return;
+        backLayers = true;
+        backScreen = n;
+        backBelow = below;
+        backBase = n.view.getTranslationX();
+        backBelowBase = below.view.getTranslationX();
+        backScrim = scrim;
+        if (scrim != null) backScrimAlpha = scrim.view.getAlpha();
+        backOutline = n.view.getOutlineProvider();
+        backClip = n.view.getClipToOutline();
+        n.view.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), backCorner);
+            }
+        });
+        n.view.setClipToOutline(true);
+        placeBack(backDrag(backProgress));
     }
 
     /** Answers backStarted with screen n, or null when back goes elsewhere first. */
@@ -2909,14 +3000,126 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     /** Moves the screen a fraction t of the way off, and the one below from a quarter of the way in. */
     private void placeBack(float t) {
         backAt = t;
+        if (backLayers) {
+            placeLayers(t);
+            return;
+        }
         float w = backScreen.view.getWidth();
         if (getLayoutDirection() == LAYOUT_DIRECTION_RTL) w = -w;
         backScreen.view.setTranslationX(backBase + t * w);
-        if (backBelow != null) backBelow.view.setTranslationX(backBelowBase - (1 - t) * w * 0.25f);
+        if (backScreen.background != null) backScreen.background.resetApplied();
+        if (backBelow != null) {
+            backBelow.view.setTranslationX(backBelowBase - (1 - t) * w * 0.25f);
+            if (backBelow.background != null) backBelow.background.resetApplied();
+        }
+    }
+
+    /**
+     * Places the app's own layers a fraction t into a back gesture, as
+     * Android's predictive back draws a page going back: the layer shrinks
+     * to 90%, its corners round to 32dp and it leans away from the edge the
+     * gesture comes from, by a twentieth of its width less 8dp, over the
+     * layer below, which comes back from where it lies to its place.
+     */
+    private void placeLayers(float t) {
+        View v = backScreen.view;
+        float lean = backLean(v);
+        v.setScaleX(1 - 0.1f * t);
+        v.setScaleY(1 - 0.1f * t);
+        v.setTranslationX(backBase + t * lean);
+        backCorner = 32 * density * t;
+        v.invalidateOutline();
+        backBelow.view.setTranslationX(backBelowBase * (1 - t));
+        if (backScrim != null) backScrim.view.setAlpha(backScrimAlpha * (1 - t));
+    }
+
+    /** How far layer v leans in a back gesture, away from the edge it comes from. */
+    private float backLean(View v) {
+        float reach = Math.max(v.getWidth() / 20f - 8 * density, 0);
+        return backFromRight ? -reach : reach;
+    }
+
+    /**
+     * Ends a back gesture of the app's own layers: back in place, or, as
+     * Android's own pages go, the layer goes on from where the gesture left
+     * it, shrinking a little more and leaning on as it fades out, the one
+     * below settles in place, and the app hears back, which takes the layer
+     * away. Either way the layer gets its own look and outline again; a
+     * cancelled gesture gives the one below and the scrim theirs too, and a
+     * finished one leaves them where it put them until the app restyles them.
+     */
+    private void settleLayers(boolean pop) {
+        Node screen = backScreen, below = backBelow;
+        View v = screen.view;
+        float base = backBase;
+        float from = v.getTranslationX(), belowFrom = below.view.getTranslationX(), scale = v.getScaleX();
+        float lean = backLean(v);
+        float at = backAt;
+        Node scrim = backScrim;
+        float scrimFrom = scrim != null ? scrim.view.getAlpha() : 0;
+        ValueAnimator a = ValueAnimator.ofFloat(0, 1);
+        a.setDuration(pop ? 200 : Math.round(200 * Math.max(at, 0.2f)));
+        a.setInterpolator(new DecelerateInterpolator(1.5f));
+        a.addUpdateListener(x -> {
+            float k = (float) x.getAnimatedValue();
+            if (pop) {
+                v.setScaleX(scale - 0.05f * k);
+                v.setScaleY(scale - 0.05f * k);
+                v.setTranslationX(from + lean * k);
+                v.setAlpha(1 - k);
+                below.view.setTranslationX(belowFrom * (1 - k));
+                if (scrim != null) scrim.view.setAlpha(scrimFrom * (1 - k));
+            } else {
+                placeLayers(at * (1 - k));
+            }
+        });
+        a.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                backMove = null;
+                backScreen = backBelow = backScrim = null;
+                backLayers = false;
+                v.setTranslationX(base);
+                v.setScaleX(1);
+                v.setScaleY(1);
+                v.setAlpha(1);
+                v.setOutlineProvider(backOutline);
+                v.setClipToOutline(backClip);
+                backOutline = null;
+                restoreLook(screen);
+                if (pop) {
+                    // Look.apply skips what it applied before, so the
+                    // engine's next look for them applies whole.
+                    if (below.background != null) below.background.resetApplied();
+                    if (scrim != null && scrim.background != null) scrim.background.resetApplied();
+                    // Until the app takes it away (BackOptions.Previewed).
+                    v.setVisibility(GONE);
+                    event(Protocol.EVENT_BACK, screen.id, 0, 0, 0, "");
+                } else {
+                    restoreLook(below);
+                    if (scrim != null) restoreLook(scrim);
+                }
+            }
+        });
+        backMove = a;
+        a.start();
+    }
+
+    /**
+     * Gives n the look the engine last set again after a back gesture moved
+     * it, as Look.apply skips the properties it applied before.
+     */
+    private void restoreLook(Node n) {
+        if (n.background != null) n.background.resetApplied();
+        paint(n);
     }
 
     /** Ends the gesture's motion: off, reporting the back, or back in place. */
     private void settleBack(boolean pop) {
+        if (backLayers) {
+            settleLayers(pop);
+            return;
+        }
         Node screen = backScreen, below = backBelow;
         float base = backBase, belowBase = backBelowBase;
         int belowVisibility = backBelowVisibility;
@@ -2930,8 +3133,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 backMove = null;
                 backScreen = backBelow = null;
                 screen.view.setTranslationX(base);
+                if (screen.background != null) screen.background.resetApplied();
                 if (below != null) {
                     below.view.setTranslationX(belowBase);
+                    if (below.background != null) below.background.resetApplied();
                     if (!pop) below.view.setVisibility(belowVisibility);
                 }
                 if (pop) {
@@ -2983,7 +3188,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     public boolean dispatchTouchEvent(MotionEvent e) {
         if (!inputGate.allowInput()) return true;
         boolean down = e.getActionMasked() == MotionEvent.ACTION_DOWN;
-        if (down) modality(Protocol.MODALITY_POINTER);
+        if (down) {
+            modality(Protocol.MODALITY_POINTER);
+            keyMatcher.reset();
+        }
         boolean mouseHandled = mouse.touch(e);
         if (selectTouch(e)) return true;
         touches(e);
@@ -3666,6 +3874,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 engine.text.hide(surface, n.laid);
                 outside.remove(n);
                 moving.remove(n);
+                if (n.stickyBound) stickyBoundNodes.remove(n);
+                if (n.header != null) headerNodes.remove(n);
                 mouse.forget(n.id);
                 animator.forget(n.id);
                 if (n == focusedInput) focusedInput = null;
@@ -3743,6 +3953,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             }
             case Protocol.ITEM_EVENTS:
                 events(n, in.readLong());
+                if (n != null && n.canvas != null) {
+                    n.canvas.handlesActions = n.has(Protocol.EVENT_ACCESSIBILITY_ACTION);
+                }
                 break;
             case Protocol.ITEM_VIEW_PROPS:
                 props(n, in);
@@ -3842,6 +4055,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 // Each cell: its id, start and end, the animated node its
                 // inset follows (0: none) and the inset start counts.
                 float[] cells = new float[in.readInt() * 5];
+                boolean wasStickyBound = n.stickyBound;
                 n.stickyBound = false;
                 for (int i = 0; i < cells.length; i += 5) {
                     cells[i] = in.readInt();
@@ -3850,6 +4064,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     cells[i + 3] = in.readInt();
                     cells[i + 4] = in.readFloat();
                     n.stickyBound |= cells[i + 3] != 0;
+                }
+                if (n.stickyBound != wasStickyBound) {
+                    if (n.stickyBound) stickyBoundNodes.add(n);
+                    else stickyBoundNodes.remove(n);
                 }
                 if (n.sticky != null) {
                     for (int i = 0; i < n.sticky.length; i += 5) stick(nodes.get((int) n.sticky[i]), 0, false);
@@ -3884,14 +4102,24 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 for (int i = 0; i < parts.length; i++) {
                     float x = in.readFloat(), y = in.readFloat(), w = in.readFloat(), h = in.readFloat();
                     int role = in.readUnsignedByte();
-                    String label = Protocol.readString(in), testID = Protocol.readString(in);
-                    boolean selected = in.readUnsignedByte() != 0;
-                    parts[i] = new CanvasNode.Part(x, y, w, h, role, label, testID, selected);
+                    String partID = Protocol.readString(in), label = Protocol.readString(in),
+                            hint = Protocol.readString(in), testID = Protocol.readString(in);
+                    float value = in.readFloat(), min = in.readFloat(), max = in.readFloat(), step = in.readFloat();
+                    String valueText = Protocol.readString(in);
+                    int flags = in.readUnsignedByte();
+                    int expanded = in.readUnsignedByte(), checked = in.readUnsignedByte(),
+                            live = in.readUnsignedByte(), actions = in.readUnsignedByte();
+                    parts[i] = new CanvasNode.Part(x, y, w, h, role, partID, label, hint, testID,
+                            value, min, max, step, valueText,
+                            Protocol.flag(flags, 0), Protocol.flag(flags, 1), Protocol.flag(flags, 2),
+                            expanded, checked, live, actions);
                 }
                 float resolution = in.readFloat();
                 boolean nearest = in.readUnsignedByte() != 0;
                 String[] keys = new String[in.readInt()];
                 for (int i = 0; i < keys.length; i++) keys[i] = Protocol.readString(in);
+                n.canvas.spoken = spoken;
+                n.canvas.handlesActions = n.has(Protocol.EVENT_ACCESSIBILITY_ACTION);
                 n.canvas.setPixels(keys, frames);
                 n.canvas.setResolution(resolution, !nearest);
                 n.canvas.setOps(ops, offsets, colors, parts);
@@ -4072,9 +4300,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             }
             case Protocol.ITEM_PICK_DIRECTORIES: {
                 long count = in.readInt() & 0xffffffffL;
-                // The tree picker picks one folder, whatever the limit.
-                in.readInt();
-                startDocuments(new Services.Documents(count, 1, null, true), Services::startFolder);
+                // The tree picker picks one folder; bit 31 requests a persistable read grant.
+                boolean persist = (in.readInt() & Protocol.PICK_DIR_PERSIST) != 0;
+                startDocuments(new Services.Documents(count, 1, null, true, persist), a -> Services.startFolder(a, persist));
                 break;
             }
             case Protocol.ITEM_SAVE_FILE:
@@ -4088,6 +4316,35 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     } else {
                         startDocuments(new Services.Documents(count, 1, from, false), a -> Services.startSave(a, name, mime));
                     }
+                }
+                break;
+            }
+            case Protocol.ITEM_SAVE_PHOTO: {
+                long count = in.readInt() & 0xffffffffL;
+                String from = Protocol.readString(in), name = Protocol.readString(in), mime = Protocol.readString(in);
+                if (from.isEmpty()) break;
+                Context appContext = getContext().getApplicationContext();
+                java.util.function.Consumer<Boolean> save = allowed -> {
+                    if (!allowed) {
+                        event(Protocol.EVENT_FILES, 0, count, 0, 0, "photo library access denied", 0, 0, 0, 0, 0, 0, 0, null, 0, 0, false, "", false);
+                        return;
+                    }
+                    files.execute(() -> {
+                        String error = "", uri = "";
+                        try { uri = Services.savePhoto(appContext, from, name, mime).toString(); }
+                        catch (IOException | RuntimeException e) {
+                            String msg = e.getMessage();
+                            error = (msg != null && !msg.isEmpty()) ? msg : e.toString();
+                        }
+                        final String message = error, savedURI = uri;
+                        post(() -> event(Protocol.EVENT_FILES, 0, count, 0, 0, message, 0, 0, 0, 0, 0, 0, 0, null, 0, 0, false, savedURI, message.isEmpty()));
+                    });
+                };
+                String permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE;
+                if (Build.VERSION.SDK_INT <= 28 && getContext().checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                    askMediaPermissions(new String[]{permission}, save);
+                } else {
+                    save.accept(true);
                 }
                 break;
             }
@@ -4198,9 +4455,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     flags[i] = in.readUnsignedByte();
                     ids[i] = in.readInt();
                 }
-                keys = bindings;
-                keyFlags = flags;
-                keyIds = ids;
+                keyMatcher.setKeymap(bindings, flags, ids);
                 reportHeldKeys = in.readUnsignedByte() != 0;
                 break;
             }
@@ -4257,8 +4512,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 describe(n);
                 break;
             case Protocol.ITEM_ACCESSIBILITY_FOCUS: {
-                View view = n.accessible();
-                view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+                String partID = Protocol.readString(in);
+                if (!partID.isEmpty() && n.canvas != null) {
+                    n.canvas.focusPart(partID);
+                } else {
+                    View view = n.accessible();
+                    view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+                }
                 break;
             }
             case Protocol.ITEM_ANIMATION:
@@ -4300,12 +4560,20 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 break;
             }
             case Protocol.ITEM_MENU:
+                // Desktop menus; Go writes no fields.
+                break;
             case Protocol.ITEM_HISTORY:
-                // Desktop menus and the web's history; Go writes no fields.
+                backTaken(Protocol.flag(in.readUnsignedByte(), 0));
                 break;
-            case Protocol.ITEM_BACK_PREVIEW:
-                previewBack(n);
+            case Protocol.ITEM_BACK_PREVIEW: {
+                int uncovered = in.readInt(), scrim = in.readInt();
+                if (uncovered != 0) {
+                    previewLayers(n, nodes.get(uncovered), scrim != 0 ? nodes.get(scrim) : null);
+                } else {
+                    previewBack(n);
+                }
                 break;
+            }
             case Protocol.ITEM_BACK_UNHANDLED: {
                 // As the system's back does from API 31: a task's root
                 // activity goes to the background, keeping the app; any
@@ -4336,18 +4604,21 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             n.background = new Box();
             n.view.setBackground(n.background);
         }
-        Look l = n.shown;
-        if (n.values != null) l = l.animated(n.values, density);
+        Look l = n.appliedLook;
+        if (l == null) l = n.appliedLook = new Look();
+        if (n.values != null) {
+            n.shown.animatedInto(l, n.values, density);
+        } else {
+            l.copyFrom(n.shown);
+        }
         if (n.keyframer != null) {
             l = n.keyframes.apply(l, (float) n.keyframer.getAnimatedValue(), n.view.getHeight());
         }
         if (l.cameraDistance == 0 && n.up != null && n.up.shown != null && n.up.shown.childPerspective > 0) {
             // Seen in its parent's perspective, about its own pivot.
-            if (l == n.shown) l = l.copy();
             l.cameraDistance = n.up.shown.childPerspective;
         }
         if (n.appear != null) {
-            if (l == n.shown) l = l.copy();
             float p = (float) n.appear.at(System.nanoTime() - n.appearStart);
             if (n.appear.property == LayoutTransition.SCALE) {
                 l.scaleX *= p;
@@ -4356,12 +4627,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 l.opacity *= p;
             }
         }
+        if (n.shift != 0) {
+            if (n.shiftAcross) l.translateX += n.shift * density;
+            else l.translateY += n.shift * density;
+        }
         l.apply(n.view, n.background);
         followScale(n, Math.max(Math.abs(l.scaleX), Math.abs(l.scaleY)));
-        if (n.shift != 0) {
-            if (n.shiftAcross) n.view.setTranslationX(n.view.getTranslationX() + n.shift * density);
-            else n.view.setTranslationY(n.view.getTranslationY() + n.shift * density);
-        }
         if (!backdropAncestors.isEmpty()) {
             // A container records what is behind its backdrop children as it draws, so a sibling that moves or changes redraws it.
             ViewParent p = n.view.getParent();
@@ -4506,9 +4777,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             }
             paint(n);
         });
-        for (int i = 0; i < nodes.size(); i++) {
-            Node s = nodes.valueAt(i);
-            if (s.stickyBound) pinSticky(s);
+        for (int i = 0, count = stickyBoundNodes.size(); i < count; i++) {
+            pinSticky(stickyBoundNodes.get(i));
         }
         animator.changedCanvases((id, c) -> {
             Node n = nodes.get(id);
@@ -4600,9 +4870,22 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             frameWanted = false;
             lastFrameSent = now;
             // The frame's vsync time, on System.nanoTime's clock, for RequestAnimationFrame's time.
-            java.nio.ByteBuffer frame = java.nio.ByteBuffer.allocate(surface == 0 ? 8 : 12).putLong(now);
-            if (surface != 0) frame.putInt(surface);
-            write(Protocol.FRAME, frame.array());
+            byte[] frame = surface == 0 ? frameBuf8 : frameBuf12;
+            frame[0] = (byte) (now >>> 56);
+            frame[1] = (byte) (now >>> 48);
+            frame[2] = (byte) (now >>> 40);
+            frame[3] = (byte) (now >>> 32);
+            frame[4] = (byte) (now >>> 24);
+            frame[5] = (byte) (now >>> 16);
+            frame[6] = (byte) (now >>> 8);
+            frame[7] = (byte) now;
+            if (surface != 0) {
+                frame[8] = (byte) (surface >>> 24);
+                frame[9] = (byte) (surface >>> 16);
+                frame[10] = (byte) (surface >>> 8);
+                frame[11] = (byte) surface;
+            }
+            write(Protocol.FRAME, frame);
         }
         long begin = measuring ? System.nanoTime() : 0;
         boolean animating = animator.running();
@@ -4610,21 +4893,23 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (animating) animator.step(now);
         applyAnimated();
         boolean more = animator.running();
-        for (Node n : new ArrayList<>(moving)) {
-            if (nodes.get(n.id) != n) {
-                moving.remove(n);
-                continue;
+        if (!moving.isEmpty()) {
+            for (Node n : new ArrayList<>(moving)) {
+                if (nodes.get(n.id) != n) {
+                    moving.remove(n);
+                    continue;
+                }
+                if (n.motion != null) {
+                    boolean finished = n.motion.step(now);
+                    place(n, n.motion.shown.clone());
+                    if (finished) n.motion = null;
+                }
+                if (n.appear != null) {
+                    if (n.appear.done(now - n.appearStart)) n.appear = null;
+                    paint(n);
+                }
+                if (n.motion == null && n.appear == null) moving.remove(n);
             }
-            if (n.motion != null) {
-                boolean finished = n.motion.step(now);
-                place(n, n.motion.shown.clone());
-                if (finished) n.motion = null;
-            }
-            if (n.appear != null) {
-                if (n.appear.done(now - n.appearStart)) n.appear = null;
-                paint(n);
-            }
-            if (n.motion == null && n.appear == null) moving.remove(n);
         }
         more |= !moving.isEmpty();
         for (int i = ghosts.size() - 1; i >= 0; i--) {
@@ -4731,6 +5016,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             n.header = new Header(getContext(), density, () -> event(Protocol.EVENT_BACK, n.id, 0, 0, 0, ""));
             n.header.colors(dark());
             n.children.addView(n.header.view);
+            headerNodes.add(n);
         }
         n.header.configure(in, id -> {
             Node item = nodes.get(id);
@@ -4768,9 +5054,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     /** Reports EventScreenInsets for every visible screen whose effective insets changed. */
     private void reportAllScreenInsets() {
-        for (int i = 0; i < nodes.size(); i++) {
-            Node n = nodes.valueAt(i);
-            if (n != null && n.header != null) reportScreenInsets(n);
+        for (int i = 0, count = headerNodes.size(); i < count; i++) {
+            reportScreenInsets(headerNodes.get(i));
         }
     }
 
@@ -4826,7 +5111,24 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             return;
         }
         int left = px(f[0]), top = px(f[1]);
-        LayoutParams lp = new LayoutParams(px(f[0] + f[2]) - left, px(f[1] + f[3]) - top, Gravity.LEFT | Gravity.TOP);
+        int width = px(f[0] + f[2]) - left, height = px(f[1] + f[3]) - top;
+        ViewGroup.LayoutParams existing = n.view.getLayoutParams();
+        if (existing instanceof LayoutParams) {
+            LayoutParams lp = (LayoutParams) existing;
+            if (lp.width == width && lp.height == height
+                    && lp.leftMargin == left && lp.topMargin == top
+                    && lp.gravity == (Gravity.LEFT | Gravity.TOP)) {
+                return;
+            }
+            lp.width = width;
+            lp.height = height;
+            lp.leftMargin = left;
+            lp.topMargin = top;
+            lp.gravity = Gravity.LEFT | Gravity.TOP;
+            n.view.setLayoutParams(lp);
+            return;
+        }
+        LayoutParams lp = new LayoutParams(width, height, Gravity.LEFT | Gravity.TOP);
         lp.leftMargin = left;
         lp.topMargin = top;
         n.view.setLayoutParams(lp);
@@ -5471,23 +5773,6 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         write(Protocol.COOKIES_SET, bytes.toByteArray());
     }
 
-    /** Answers an EXT_GAME_SERVICES command, whose JSON follows the kind byte in payload: this runtime has no Play Games Services hook, so a command's request hears that game services are unavailable rather than waiting for a report. */
-    private void gameServicesUnavailable(byte[] payload) {
-        long id = 0;
-        try {
-            id = new JSONObject(new String(payload, 1, payload.length - 1, java.nio.charset.StandardCharsets.UTF_8)).optLong("id");
-        } catch (JSONException e) {
-            Log.w(TAG, "invalid game services message from app");
-        }
-        if (id == 0) return;
-        try {
-            JSONObject report = new JSONObject().put("type", "result").put("id", id).put("error", "unavailable");
-            write(Protocol.GAME_SERVICES_REPORT, report.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        } catch (JSONException impossible) {
-            throw new AssertionError(impossible);
-        }
-    }
-
     /** Takes a RECORDING message, on the engine's reader thread: a stop and the app's taking of an earlier recording go to the service at once, a start and an authorize to the UI thread. */
     private void recording(byte[] payload) {
         JSONObject m;
@@ -5600,6 +5885,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (sent.equals(recordingSent)) return;
         recordingSent = sent;
         write(Protocol.RECORDING_REPORT, state);
+    }
+
+    /** Tells the app whether its manifest declares DataSyncService. */
+    private void dataSyncState() {
+        if (engine == null || !engine.isAlive()) return;
+        write(Protocol.DATA_SYNC_REPORT, DataSyncService.state(getContext()));
     }
 
     /** A notification's press that came before the engine mounted its first batch. */
@@ -5832,18 +6123,16 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private boolean keyBinding(KeyEvent e) {
         int code = e.getKeyCode();
         if (e.getAction() == KeyEvent.ACTION_UP && consumedKeys.remove(code)) return true;
-        if (e.getAction() == KeyEvent.ACTION_DOWN && keys.length > 0) {
+        if (e.getAction() == KeyEvent.ACTION_DOWN && !keyMatcher.isEmpty()) {
             String[] names = names(e);
-            int focus = names == null ? 0 : focusKeyUse();
-            // The newest binding of the key that fires here, as driver.FindKey decides.
-            for (int i = keys.length - 1; names != null && i >= 0; i--) {
-                if (!keys[i].equals(names[0]) && !keys[i].equals(names[1])) continue;
-                if ((focus & Protocol.KEY_USE_TEXT) != 0 && (keyFlags[i] & 1) == 0) continue;
-                if ((focus & (keyFlags[i] >> 2)) != 0) continue;
-                consumedKeys.add(code);
-                // The count carries the binding's ID, as driver.EventKey's.
-                if (e.getRepeatCount() == 0 || (keyFlags[i] & 2) != 0) event(Protocol.EVENT_KEY, 0, keyIds[i], 0, 0, "");
-                return true;
+            if (names != null) {
+                KeyMatcher.Match m = keyMatcher.match(names, focusKeyUse(), e.getRepeatCount() > 0, android.os.SystemClock.uptimeMillis());
+                if (m.consumed) {
+                    consumedKeys.add(code);
+                    // The count carries the binding's ID, as driver.EventKey's.
+                    if (m.id != 0) event(Protocol.EVENT_KEY, 0, m.id, 0, 0, "");
+                    return true;
+                }
             }
         }
         return false;
@@ -6081,13 +6370,24 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 : kind == Protocol.KIND_MODAL ? new Layer(context) : new Group(context);
         Node n = new Node(id, view);
         if (view instanceof ScrollEdges) ((ScrollEdges) view).backdropHost = backdropHost;
-        // Styles can arrive before Android lays the view out. Its pivot is relative to the actual size, so refresh it after a first layout or resize rather than retaining a pivot computed against zero bounds.
+        // Styles can arrive before Android lays the view out. Its pivot and height-relative keyframes depend on actual size, so refresh only when they are active.
         view.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
-            if (r - l != oldR - oldL || b - t != oldB - oldT) paint(n);
+            if ((r - l != oldR - oldL || b - t != oldB - oldT)
+                    && (n.keyframer != null || (n.shown != null && (n.shown.originX != 0 || n.shown.originY != 0)))) {
+                paint(n);
+            }
         });
         if (view instanceof CanvasNode) {
-            ((CanvasNode) view).presser = this::pressAtScreen;
-            ((CanvasNode) view).pictures = canvasImages;
+            CanvasNode cn = (CanvasNode) view;
+            cn.presser = this::pressAtScreen;
+            cn.pictures = canvasImages;
+            cn.spoken = spoken;
+            cn.actionListener = (nodeID, action, val, hasVal) -> {
+                if (!n.has(Protocol.EVENT_ACCESSIBILITY_ACTION)) return false;
+                event(Protocol.EVENT_ACCESSIBILITY_ACTION, n.id, 0, 0, 0, action, 0, 0, 0, 0, 0, 0, val, null,
+                        0, 0, false, nodeID, hasVal);
+                return true;
+            };
         }
         byView.put(view, n);
         view.setOnFocusChangeListener((v, focused) -> {
@@ -6498,6 +6798,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         field.setTextColor(style.color);
         field.setLetterSpacing(style.letterSpacingEm());
         field.setFontFeatureSettings(style.features);
+        if (Build.VERSION.SDK_INT >= 26) field.setFontVariationSettings(style.variations);
         field.setPaintFlags(style.paintFlags(field.getPaintFlags()));
         field.setTextLocale(style.locale != null ? style.locale : Locale.getDefault());
         if (Build.VERSION.SDK_INT >= 33) {
@@ -6846,7 +7147,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     /** Sets what assistive technology reads: the label, else a text node's text. */
     private static void describe(Node n) {
         String d = !n.label.isEmpty() ? n.label : n.text;
-        n.accessible().setContentDescription(d.isEmpty() ? null : d);
+        String next = d.isEmpty() ? null : d;
+        if (Objects.equals(n.described, next)) return;
+        n.described = next;
+        n.accessible().setContentDescription(next);
     }
 
     private void describe(Node n, AccessibilityNodeInfo info) {
@@ -7727,9 +8031,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         GpuView gpu;
         WebNode web;
         VideoNode video;
-        /** The view's background, the look it shows and the transition moving it. */
+        /** The view's background, the look it shows, its reusable applied scratch look, and the transition moving it. */
         Box background;
         Look shown;
+        Look appliedLook;
         /** Stepped raster scales for this node's transform, scroll zoom, and ancestor chain. */
         float rasterStep = 1f, zoomRasterStep = 1f, inheritedRasterStep = 1f;
         /** Whether it still shows the default style startDefault gave it, which the first style replaces. */
@@ -7755,6 +8060,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         int labelFor;
         int[] labelledBy = new int[0];
         String label = "", text = "", testID = "";
+        String described;
         /** Accessibility beyond the role, label and states, as core.ViewProps has it. */
         String hint = "", valueText = "";
         boolean expandable, expanded, hidden, range;

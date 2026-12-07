@@ -51,7 +51,9 @@ core.Text{Style: core.Style{FontSize: 17, LineHeight: 24}, Spans: []core.Span{
 
 ## 字体
 
-`FontFamily` 指定一个字体系列或 CSS 列表（`Inter, "Noto Sans SC", sans-serif`），前面的字体缺少的字符由后面的字体补上。列表中的每个字体都采用指定的字重和样式。在 macOS 和 iOS 上，一行的行高和基线取自该行字符实际使用的字体，因此整行都由后面的字体绘制时采用该字体的度量，而浏览器会以第一个字体的度量作为下限。`FontWeight`、`FontStyle`、`FontVariant`、`LineHeight`、`LineHeightMultiple`、`LetterSpacing` 和 `LetterSpacingEm` 设置字形和间距，`core.FontMonospace` 是平台等宽字体。
+`FontFamily` 指定一个字体系列或 CSS 列表（`Inter, "Noto Sans SC", sans-serif`），前面的字体缺少的字符由后面的字体补上。列表中的每个字体都采用指定的字重和样式。在 macOS 和 iOS 上，一行的行高和基线取自该行字符实际使用的字体，因此整行都由后面的字体绘制时采用该字体的度量，而浏览器会以第一个字体的度量作为下限。`FontWeight`、`FontStyle`、`FontVariant`、`FontAxes`、`FontFeatures`、`LineHeight`、`LineHeightMultiple`、`LetterSpacing` 和 `LetterSpacingEm` 设置字形和间距，`core.FontMonospace` 是平台等宽字体。
+
+在 `core.Style` 上设置 `FontAxes`（或在 `core.Font` 上设置 `Axes`），按四字符 OpenType 标签（如 `"wdth"`、`"opsz"`、`"slnt"` 或自定义轴）指定可变字体轴坐标；设置 `FontFeatures`（或在 `core.Font` 上设置 `Features`）以开启、关闭（`0`）或选择任意 OpenType 特性标签（如 `"ss01"`、`"zero"`、`"liga"`、`"cv01"`、`"frac"`）。`FontVariant` 继续作为小型大写字母与数字形态的简写；同标签的显式 `Features` 条目会覆盖它，非 `nil` 空 map 可清除继承的轴或特性。
 
 `Language` 是文本的 BCP 47 语言标签，和上面的字段一样会在文本、`Span` 与输入框上继承。汉字按它的字形绘制，所以设为 `ja` 的 `直` 即使在偏好中文的系统上也显示日文字形；韩语（`ko`）按词边界换行，与 CSS 的 `word-break: keep-all` 一致。没有设置的文本和输入框采用应用显示的语言，并在语言切换时跟着变化。在视图上设置作用于整个子树，在 `Span` 上设置只作用于这一段：
 
@@ -93,32 +95,15 @@ textview.TextView{
 }
 ```
 
-公式（`$…$`、`$$…$$`）默认显示 TeX 源码；应用传入 `base/formula` 的 `RenderMath: formula.RenderMath` 后才会排版，字号和颜色与周围文本一致，读屏时使用应用的语言，复制时得到 TeX。它会让桌面应用增大约 6.5 MB，网页应用增大约 3 MB（gzip 压缩后），其中包括字体。在其他地方显示公式用 `formula.View`，支持 TeX 和 Typst；它的 `OnHit` 回调会把 Untie 的源码部分、最近插入符和重叠诊断传给公式编辑器。watchOS 也使用同一画布路径；链接公式会让可执行文件增大约 6.1 MB，其中包括 1.4 MB 字体。在手表模拟器中测得，加载并解析字体会增加约 3.9 MB 的常驻 Go 堆，包括字体字节的独立副本。模拟器的测量不能确定真实手表的应用内存上限或剩余空间，这些需要在运行应用的手表上测量。配置的字体无法覆盖的文本（`\text{}` 或 Typst 字符串）使用系统字体，包括中日韩文字及其他文字系统；显式设置的 `formula.Fonts.Fallbacks` 优先。
+公式（`$…$`、`$$…$$`）默认显示 TeX 源码。要排版公式，添加 [NSGo Formula](https://github.com/nsgo-dev/nsgo-formula)（`github.com/nsgo-dev/nsgo-formula`），并在视图的 `Plugins` 中传入它的 `formula.Plugin()`；它的 README 也说明了流式输出的源码、复制为 MathML 以及支持的平台。
 
-源码分段到达时，为 `formula.View` 设置 `SourceFunc`，并设 `Streaming: true`，或让 `StreamingFunc` 读取应用的接收状态。这会在有效内容继续排版时隐藏可恢复错误和占位符的图形；接收完成后清除标记，显示仍然存在的错误。在 `TextView` 中，通过 `RenderMath` 返回这样的 `formula.View`，传入 `Math.TeX` 和 `Math.Display`，并让 `StreamingFunc` 读取同一接收状态。
+`mermaid` 代码块默认显示源码。要把它画成原生图表，添加 [NSGo Diagram](https://github.com/nsgo-dev/nsgo-diagram)（`github.com/nsgo-dev/nsgo-diagram`），并在视图的 `Plugins` 中传入它的 `diagram.Plugin()`；它的 README 也说明了如何让图表使用应用的 `ui` 调色板。
 
-块级公式按扣除内边距和边框后的宽度，在安全的关系符和运算符处换行，保持文本字号；调整宽度或字号会重新分行。无法安全拆分的部分仍可横向滚动，行内公式保持自然尺寸。
-
-`mermaid` 代码块默认显示源码；应用传入 `base/diagram` 的 `RenderDiagram: diagram.RenderDiagram` 后，会用 limu 把它画成原生图表，支持流程图、时序图、类图、状态图、实体关系图、甘特图、饼图、思维导图、时间线等，使用平台字体，并随应用的浅色或深色外观切换。带链接的图表项目按下时通过应用的 URL 服务打开，指针停在项目上时显示 Mermaid 提示。图表按文本的可用宽度布局，过宽的流程图会改为向下排列，标签字号保持不变；无法适配的图表仍可横向滚动。复制时得到源码；仍在流式输出中的代码块会先显示为代码，写完后再画成图。在其他地方显示图表用 `diagram.View`，它会随容器宽度的变化重新布局。它的 `Icons` 把 `"fa:fa-car"` 等 Mermaid 名称映射到 `*core.SVG`，也可使用 `icons/lucide` 中的图标；缺少的名称不会留下行内空隙。图片节点通过共用的画布图片加载器加载 HTTP(S)、文件或 `asset:` 来源；设置 `constraint: "on"` 时保持比例并居中，否则拉伸填满。Mermaid 会先筛选图片地址（包括拒绝 `data:` URL）。要给文本中的图表提供图标，把 `RenderDiagram` 设为返回 `diagram.View{Source: code.Code, Icons: icons}` 的回调。
-
-在 `RenderDiagram` 回调中返回带有 `ThemeFunc` 的 `diagram.View`，可以让图表采用应用的 `ui` 调色板。这个函数在画布绘制时读取颜色，因此调色板或子树外观变化时会给现有视图重新着色。保持为零的颜色继续使用图表的默认值：
-
-```go
-func drawDiagram(cx *core.Scope, code textview.CodeBlock) core.Node {
-	colors := ui.ColorsOf(cx)
-	return diagram.View{Source: code.Code, ThemeFunc: func() *diagram.Theme {
-		return &diagram.Theme{
-			Text: colors.Text(), Surface: colors.Surface(), Border: colors.Border(),
-			Line: colors.Muted(), Accent: colors.Accent(), Critical: colors.Danger(),
-		}
-	}}
-}
-// ui.TextView{Markdown: source, RenderDiagram: drawDiagram}
-```
+任何包都能用同样的方式画某种代码语言：提供一个 `textview.Plugin`，用它的 `RenderCode` 画每个语言为 `CodeLanguage`（不区分大小写）的代码块。复制时得到带围栏的源码，仍在流式输出中的代码块先显示为代码；画出的内容作为附件在无边界空间中布局，所以由 `textview.BlockWidth(cx)` 提供代码块的宽度。`textview.Provide(cx, plugins...)` 把插件提供给某个作用域下的所有文本视图，排在各视图自己的插件之后。`PartDrawing` 和 `PartDrawingScroll` 设置插件所画区块（包括独立公式）的样式，`NoDrawingScrollbar` 隐藏它的滚动条。
 
 `textview.Parse` 读取 Markdown，`textview.ParseHTML` 读取 HTML，得到应用也可以自己构建的块。`Options.Streaming` 修复仍在到达的文档：补全末尾未闭合的语法，并暂缓显示含义还要由后续字符决定的最后一行，例如单独的列表标记，让回复不会把标记闪成文本；`StreamingCaret` 在末尾绘制光标，适合逐字生成的回复。`FadeIn` 让文档新增的字符依次淡入，且不会落后到达太久，让成批到达的回复也读起来流畅。
 
-`textview.Search` 在加入它的各个视图里查找文本，视图通过 `Search` 字段或上层的 `textview.ProvideSearch` 加入。查找栏用 `SetQuery`、`Open` 和 `Close` 驱动它，`Count` 和 `Selected` 给出位置，`Next` 和 `Previous` 按阅读顺序逐个切换匹配。视图给每个匹配加上 `PartSearch`，给选中的匹配再加 `PartSearchSelected`，颜色由应用的样式决定；视图还会把选中的匹配滚动到视野内，并且不改动用户的选择。
+`textview.Search` 在加入它的各个视图里查找文本，视图通过 `Search` 字段或上层的 `textview.ProvideSearch` 加入。查找栏用 `SetQuery`、`Open` 和 `Close` 驱动它，`Count` 和 `Selected` 给出位置，`Next` 和 `Previous` 按阅读顺序逐个切换匹配。视图给每个匹配加上 `PartSearch`，给选中的匹配再加 `PartSearchSelected`，颜色由应用的样式决定；视图还会把选中的匹配滚动到视野内，并且不改动用户的选择。`chat.Conversation` 和 `chat.FloatingConversation` 按 Mod+F 在查找栏里打开它们的搜索；应用自己的“查找”按钮或菜单项用 `ConversationState` 的 `OpenSearch` 和 `CloseSearch` 打开和关闭查找栏，关闭时焦点回到查找栏打开前所在的位置，与 Mod+F 和 Esc 相同。
 
 ```go
 search := textview.NewSearch(cx)

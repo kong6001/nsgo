@@ -160,9 +160,9 @@ func (a *App) PressWith(selector string, mods driver.Modifiers) {
 	a.done()
 }
 
-// PressAt presses the view selector matches at a point in it, or what is
-// pressable there, as Press does its middle: for what finds its own
-// targets under the pointer, such as a canvas.
+// PressAt presses at a point in the view selector matches, as Press does
+// its middle. Headless, the point hits the frontmost view that accepts
+// pointer input; only that view or one of its ancestors can take the press.
 func (a *App) PressAt(selector string, at driver.Point) {
 	a.t.Helper()
 	a.PressAtWith(selector, at, driver.Modifiers{})
@@ -222,8 +222,10 @@ func (a *App) pressAt(v *View, at driver.Point, index int, mods driver.Modifiers
 	}
 	a.countClick(v)
 	a.inputBy(driver.ModalityPointer)
+	a.keyMatcher.Reset()
 	a.touchAt(driver.GestureBegan, at, 0)
 	a.pressOutside(v, at)
+	a.keyboardAwayOnTap(v)
 	// A pointer's press takes the keyboard focus off pressable views and moves it into an editable field it hits.
 	for _, o := range a.views {
 		if o.Focused && (o.Kind != KindInput && a.tabs() || field && o != v) {
@@ -310,14 +312,30 @@ func walk(v *View, fn func(*View)) {
 	}
 }
 
-// pressableAt returns the topmost visible view at the surface point p
-// that takes presses, following visible overflow until a view that clips
-// stops it, as a pointer there finds it.
+// pressableAt finds the press target at p. Headless, views without press
+// handlers can still hit-test, so search only within the hit's ancestor
+// chain. A touch-only descendant does not take the press from a button.
 func (a *App) pressableAt(p driver.Point) *View {
-	if v := a.viewAt(p, primaryPressTarget); v != nil {
-		return v
+	if a.target != nil {
+		// Native input goes through the platform's own hit testing.
+		if v := a.viewAt(p, primaryPressTarget); v != nil {
+			return v
+		}
+		return a.viewAt(p, pointerPressable)
 	}
-	return a.viewAt(p, pointerPressable)
+	var touch *View
+	for v := a.viewAt(p, func(*View) bool { return true }); v != nil; v = v.Parent {
+		if v.Props.PointerEvents == driver.PointerEventsBoxNone {
+			continue
+		}
+		if primaryPressTarget(v) {
+			return v
+		}
+		if touch == nil && pointerPressable(v) {
+			touch = v
+		}
+	}
+	return touch
 }
 
 // viewAt returns the topmost visible view at the surface point p that ok
@@ -337,8 +355,8 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 		self, children := driver.ReachView(v.Frame.Size, &props, driver.Bounds{}, !s.Clip && v.Kind != KindScroll, local)
 		if children {
 			inner := v.intoContent(local)
-			for i := len(v.Children) - 1; i >= 0; i-- {
-				if hit := visit(v.Children[i], inner); hit != nil {
+			for _, v0 := range slices.Backward(v.Children) {
+				if hit := visit(v0, inner); hit != nil {
 					return hit
 				}
 			}
@@ -1045,6 +1063,7 @@ func (a *App) press(key, code string) {
 	k := driver.NormalizeKey(key)
 	a.inputBy(driver.ModalityKeyboard)
 	if (k == "escape" || strings.HasSuffix(k, "+escape")) && a.unlockPointer() {
+		a.keyMatcher.Reset()
 		a.done()
 		return
 	}
@@ -1057,9 +1076,10 @@ func (a *App) press(key, code string) {
 	}
 	_, repeat := a.held[identity]
 	if a.keyDown(k, name, code, identity, repeat) {
+		a.keyMatcher.Reset()
 		return
 	}
-	if id, consumed := driver.FindKey(a.keyBindings, names, a.focusKeyUse(), repeat); consumed {
+	if id, consumed := a.keyMatcher.Match(names, a.focusKeyUse(), repeat, a.Clock.Now()); consumed {
 		if id != 0 {
 			a.dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 		}
@@ -1152,11 +1172,11 @@ func (a *App) press(key, code string) {
 			return
 		case k == "escape" && a.selectedText != "":
 			if v := a.views[a.selectedArea]; v != nil {
-				a.selectedArea, a.selectedText = 0, ""
+				a.selectedArea, a.selectedText, a.selectedItem = 0, "", nil
 				a.send(v, driver.Event{Kind: driver.EventSelectionChange})
 				return
 			}
-			a.selectedArea, a.selectedText = 0, ""
+			a.selectedArea, a.selectedText, a.selectedItem = 0, "", nil
 		}
 	}
 	if k == "escape" {
@@ -1246,27 +1266,35 @@ func (a *App) editSelectionArea(role driver.MenuRole) bool {
 	}
 	v := a.views[a.selectedArea]
 	if v == nil {
-		a.selectedArea, a.selectedText = 0, ""
+		a.selectedArea, a.selectedText, a.selectedItem = 0, "", nil
 		return false
 	}
 	switch role {
 	case driver.MenuCopy:
-		if a.selectedText == "" {
+		if a.selectedText == "" && a.selectedItem == nil {
 			return false
 		}
-		a.Clipboard, a.ClipboardImage, a.ClipboardFiles = a.selectedText, nil, nil
+		if a.selectedItem != nil {
+			a.applyClipboard(&driver.MountItem{Kind: driver.ItemSetClipboardItems, Data: []driver.ClipboardItem{*a.selectedItem}})
+		} else {
+			a.applyClipboard(&driver.MountItem{Kind: driver.ItemSetClipboard, Value: a.selectedText})
+		}
 		return true
 	case driver.MenuSelectAll:
 		texts := areaTextsOf(v)
 		var m driver.SelectionModel
 		m.SelectAll(texts)
 		text := m.Text(texts)
+		var item *driver.ClipboardItem
+		if ci, ok := m.ClipboardItem(texts); ok {
+			item = &ci
+		}
 		var ranges []driver.SelectedRange
 		for _, r := range m.Ranges(texts) {
 			ranges = append(ranges, driver.SelectedRange{ID: texts[r.Text].v.ID, Start: r.Start, End: r.End})
 		}
 		b := m.Extent(texts)
-		a.selectedText = text
+		a.selectedText, a.selectedItem = text, item
 		a.send(v, driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges})
 		return true
 	}
@@ -1622,4 +1650,47 @@ func (a *App) Back() {
 	}
 	a.dispatch(driver.Event{Kind: driver.EventBack, ID: a.rootID})
 	a.done()
+}
+
+// keyboardAwayOnTap puts the software keyboard away for a tap on v, as the scroll view v is in does while a field shows it on iOS and Android, by KeyboardShouldPersistTaps (driver.KeyboardTaps): KeyboardTapsNever, the default, on every tap but one in a field, KeyboardTapsHandled on one on nothing that takes presses, KeyboardTapsAlways never. The tap goes on to what it landed on either way, as UIKit's recognizer cancels no touches (internal/platform/ios/behavior.go, newScroll) and Android's dismisses the keyboard beside the tap (Scrolling.java, tapped).
+func (a *App) keyboardAwayOnTap(v *View) {
+	if a.env == nil || a.env.Idiom == driver.IdiomTV || (a.env.OS != driver.OSIOS && a.env.OS != driver.OSAndroid) || v.Kind == KindInput {
+		return
+	}
+	var field *View
+	for _, o := range a.views {
+		if o.Focused && o.Kind == KindInput {
+			field = o
+			break
+		}
+	}
+	if field == nil {
+		return
+	}
+	var scroll *View
+	handled := false
+	for p := v; p != nil; p = p.Parent {
+		if p.Kind == KindInput {
+			// A tap in a field, as on its caret, is the field's.
+			return
+		}
+		if p.Kind == KindScroll {
+			scroll = p
+			break
+		}
+		handled = handled || pointerPressable(p)
+	}
+	if scroll == nil {
+		return
+	}
+	switch scroll.Scroll.Behavior.KeyboardShouldPersistTaps {
+	case driver.KeyboardTapsAlways:
+		return
+	case driver.KeyboardTapsHandled:
+		if handled {
+			return
+		}
+	}
+	a.setFocus(field, false)
+	a.Settle()
 }

@@ -20,8 +20,8 @@ func TestRangesStartEndAndStartAgain(t *testing.T) {
 	if v.picked(a) != (DateValue{Range: true, Start: a}) {
 		t.Fatal("a complete range does not start again")
 	}
-	if (DateValue{Range: true, Start: b}).picked(a) != (DateValue{Range: true, Start: a}) {
-		t.Fatal("a day before the start does not start there")
+	if (DateValue{Range: true, Start: b}).picked(a) != (DateValue{Range: true, Start: a, End: b}) {
+		t.Fatal("a day before the start does not swap the ends")
 	}
 }
 

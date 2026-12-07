@@ -307,3 +307,25 @@ func TestListInUnplacedContentLeavesTheKeys(t *testing.T) {
 		t.Fatalf("placed again, the list's cursor is on %v and the page heard %d keys, want Banana and 2", got, page)
 	}
 }
+
+// TestListKeysLoadMoreAtTheLastRow runs OnLoadMore once as the keys reach
+// the last row, which a list that shows every row never scrolls near.
+func TestListKeysLoadMoreAtTheLastRow(t *testing.T) {
+	loads := 0
+	app := startDesktop(t, func(cx *core.Scope) core.Node {
+		l := rowsOf(base.NewSelection(cx, false), nil)
+		l.OnLoadMore = func() { loads++ }
+		return l
+	})
+	loads = 0
+	app.Press("label:Apple")
+	app.Key("down")
+	if loads != 0 {
+		t.Fatalf("a row before the last loaded %d times", loads)
+	}
+	app.Key("end")
+	app.Key("end")
+	if loads != 1 {
+		t.Errorf("reaching the last row loaded %d times, want once", loads)
+	}
+}

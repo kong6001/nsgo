@@ -7,7 +7,7 @@ order: 10
 
 ## Requisitos
 
-- [Go](https://go.dev/dl/) 1.27.3 ou superior.
+- [Go](https://go.dev/dl/) 1.27.4 ou superior.
 - Para compilar para iOS, tvOS e watchOS, um Mac com Xcode. Todos os outros alvos compilam no macOS apenas com Go; o emulador de Android x86_64 também precisa de um Android NDK.
 - Para executar em um iPhone, uma conta Apple ID configurada nas Contas do Xcode e o iPhone marcado como confiável, com o Modo de Desenvolvedor ativado.
 - Para executar no Android, `adb` do pacote platform-tools do Android SDK.
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | O app, um contador: um componente `Root` e `main`, que chama `nsgo.Run(Root)` |
 | `app_test.go` | Um teste que pressiona o botão |
 | `nsgo.yaml` | O nome, id, versão e alvos do app |
+| `.gitignore` | Ignora `.nsgo/` e `dist/`, que o `nsgo` escreve; um `.gitignore` que já esteja no diretório é mantido |
 
 `go tool nsgo init -template tsx` cria um app em TSX, e `-template mixed` cria um app em Go cuja entrada em TSX utiliza componentes próprios escritos em Go.
+
+Dois argumentos são o modelo e o diretório: `nsgo init tsx hello` equivale a `nsgo init -template tsx hello`. Um nome de modelo que não é embutido nem um caminho de módulo, como `platformer2d`, é o modelo com esse nome do [NSGo Game](https://github.com/nsgo-dev/game), o módulo `github.com/nsgo-dev/game/template/<name>`, com um `@version` opcional: `nsgo init platformer2d mygame`.
 
 Adicione bibliotecas com `nsgo add <módulo>` em vez de `go get`: ele mostra o que `go.mod` e `go.sum` receberiam antes de gravá-los e nunca tira o NSGo do projeto de suas versões publicadas ([Adicionar bibliotecas](building.md#adicionar-bibliotecas)).
 

@@ -26,7 +26,10 @@ type Select[T comparable] struct {
 	OptionsFunc func() []Option[T]
 	Value       func() T
 	OnChange    func(value T)
-	Placeholder string
+	// Placeholder shows while no option is chosen. PlaceholderFunc replaces
+	// it with text that follows the signals it reads.
+	Placeholder     string
+	PlaceholderFunc func() string
 	// Searchable shows a field above the rows that filters them by label,
 	// with SearchPlaceholder in it and Empty while none matches.
 	Searchable        bool
@@ -42,10 +45,10 @@ type Select[T comparable] struct {
 	// Presentation is base's: a popup at the field by default, or a
 	// sheet, which ui chooses on no device of its own.
 	Presentation base.Presentation
-	// Label names the field for assistive technology. An empty label uses Placeholder.
+	// Label names the field for assistive technology. An empty label uses the current placeholder.
 	Label     string
 	LabelFunc func() string
-	// TestID names the field; each option adds "-" and its index.
+	// TestID names the field. An option's row takes the option's TestID, or without one this TestID, "-" and its index.
 	TestID string
 	// Style merges over the field's, 200 pt wide: its height, padding and
 	// type reach the field, as an Input's do, so a smaller one lines up
@@ -76,7 +79,7 @@ func optionRow[T comparable](cx *core.Scope, o Option[T], id string) core.Node {
 	if o.Leading != nil {
 		children = append(children, o.Leading)
 	}
-	children = append(children, core.Text{ContentFunc: o.label, MaxLines: 1, Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: 1}), StyleFunc: Colored(colors.Text)})
+	children = append(children, core.Text{ContentFunc: o.label, MaxLines: 1, Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}), StyleFunc: Colored(colors.Text)})
 	if o.Trailing != nil {
 		children = append(children, o.Trailing)
 	}
@@ -119,16 +122,11 @@ func (s Select[T]) Render(cx *core.Scope) core.Node {
 		return ""
 	}
 	root, field := pickerStyle(s.Style)
-	face := pickerField(cx, field, leading, pickerText(cx, field, title, s.Placeholder), lucide.ChevronDown, open.Get)
+	face := pickerField(cx, field, leading, pickerText(cx, field, title, s.Placeholder, s.PlaceholderFunc), lucide.ChevronDown, open.Get)
 	row, look := listRowStyle(cx, s.Presentation)
 	group, groupLook := listGroupStyle(cx)
 	popup, backdrop := pickerSurface(cx, s.Presentation)
-	label, labelFunc := s.Label, s.LabelFunc
-	if labelFunc == nil {
-		label = cmp.Or(label, s.Placeholder)
-	} else {
-		labelFunc = func() string { return cmp.Or(s.LabelFunc(), s.Placeholder) }
-	}
+	label, labelFunc := textBinding(s.Label, s.LabelFunc, s.Placeholder, s.PlaceholderFunc)
 	b := base.Select{Items: optionItemsFunc(options), Disabled: s.Disabled, Presentation: s.Presentation, Open: open.Get, OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
 		Value: func() *string {
 			if i := chosen.Get(); i >= 0 {
@@ -158,15 +156,16 @@ func (s Select[T]) Render(cx *core.Scope) core.Node {
 		Trigger:   face, PopupStyleFunc: popup, BackdropStyle: backdrop, ListStyle: core.Style{MaxHeight: core.Pt(320)},
 		ItemStyle: row, ItemStyleFunc: look, GroupStyle: group, GroupStyleFunc: groupLook, Ref: s.Ref, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Label: label, LabelFunc: labelFunc, TestID: s.TestID,
 		RenderItem: func(e base.SelectEntry) core.Node {
-			id := ""
-			if s.TestID != "" {
-				id = s.TestID + "-" + strconv.Itoa(e.Index)
-			}
 			options := options()
 			if e.Index < 0 || e.Index >= len(options) {
 				return nil
 			}
-			return optionRow(cx, options[e.Index], id)
+			o := options[e.Index]
+			id := o.TestID
+			if id == "" && s.TestID != "" {
+				id = s.TestID + "-" + strconv.Itoa(e.Index)
+			}
+			return optionRow(cx, o, id)
 		}}
 	if s.Searchable {
 		b.Searchable = func() bool { return true }

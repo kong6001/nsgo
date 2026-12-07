@@ -27,111 +27,6 @@ import (
 // packages do not carry, such as the icons they are made from.
 const assetsDir = "assets"
 
-// resolveIcons makes nsgo.yaml's icon paths absolute, or finds the
-// defaults in assets: AppIcon.icon, AppIcon.icns and Icon.png, and the
-// Apple TV's and Apple Watch's own, AppIconTV.* and AppIconWatch.*; for
-// dev.icon the same names ending in -dev. A path nsgo.yaml names must
-// exist; a missing default only leaves the app without that icon.
-func (p *project) resolveIcons() error {
-	if err := p.resolveIconSet(&p.Icon, "icon", ""); err != nil {
-		return err
-	}
-	return p.resolveIconSet(&p.Dev.Icon, "dev.icon", "-dev")
-}
-
-func (p *project) resolveIconSet(set *icons, key, suffix string) error {
-	var err error
-	if set.Apple, err = p.iconPath(key, set.Apple, "AppIcon"+suffix+".icon", "AppIcon"+suffix+".icns"); err != nil {
-		return err
-	}
-	if ext := filepath.Ext(set.Apple); set.Apple != "" && ext != ".icon" && ext != ".icns" {
-		return fmt.Errorf("%s.apple: %s is neither an .icon nor an .icns", key, rel(set.Apple))
-	}
-	if set.PNG, err = p.iconPath(key, set.PNG, "Icon"+suffix+".png"); err != nil {
-		return err
-	}
-	if set.TVOS, err = p.iconPath(key, set.TVOS, "AppIconTV"+suffix+".brandassets", "AppIconTV"+suffix+".png"); err != nil {
-		return err
-	}
-	switch ext := filepath.Ext(set.TVOS); ext {
-	case "", ".png":
-	case ".brandassets":
-		if info, err := os.Stat(set.TVOS); err != nil || !info.IsDir() {
-			return fmt.Errorf("%s.tvos: %s is not a .brandassets folder", key, rel(set.TVOS))
-		}
-	default:
-		return fmt.Errorf("%s.tvos: %s is neither a .brandassets nor a .png", key, rel(set.TVOS))
-	}
-	if set.WatchOS, err = p.iconPath(key, set.WatchOS, "AppIconWatch"+suffix+".icon", "AppIconWatch"+suffix+".png"); err != nil {
-		return err
-	}
-	if ext := filepath.Ext(set.WatchOS); set.WatchOS != "" && ext != ".icon" && ext != ".png" {
-		return fmt.Errorf("%s.watchos: %s is neither an .icon nor a .png", key, rel(set.WatchOS))
-	}
-	if set.Windows, err = p.iconPath(key+".windows", set.Windows, "IconWindows"+suffix+".png"); err != nil {
-		return err
-	}
-	if set.Linux, err = p.iconPath(key+".linux", set.Linux, "IconLinux"+suffix+".png"); err != nil {
-		return err
-	}
-	if set.Android != nil {
-		if set.Android.PNG != "" {
-			if set.Android.PNG, err = p.iconPath(key+".android.png", set.Android.PNG); err != nil {
-				return err
-			}
-		}
-		adaptive := set.Android.Foreground != "" || set.Android.Background != "" || set.Android.Monochrome != ""
-		if adaptive && (set.Android.Foreground == "" || set.Android.Background == "") {
-			return fmt.Errorf("%s.android needs foreground and background", key)
-		}
-		if !adaptive {
-			if set.Android.PNG == "" {
-				return fmt.Errorf("%s.android needs png or foreground and background", key)
-			}
-			return nil
-		}
-		if strings.HasPrefix(set.Android.Background, "#") {
-			if _, err := androidIconLayer(set.Android.Background); err != nil {
-				return err
-			}
-		} else {
-			resolved := p.resolve(set.Android.Background)
-			if _, err := os.Stat(resolved); err != nil {
-				return fmt.Errorf("%s.android.background: %w", key, err)
-			}
-			set.Android.Background = resolved
-		}
-		for name, path := range map[string]*string{"foreground": &set.Android.Foreground, "monochrome": &set.Android.Monochrome} {
-			if *path == "" {
-				continue
-			}
-			resolved := p.resolve(*path)
-			if _, err := os.Stat(resolved); err != nil {
-				return fmt.Errorf("%s.android.%s: %w", key, name, err)
-			}
-			*path = resolved
-		}
-	}
-	return nil
-}
-
-func (p *project) iconPath(key, path string, defaults ...string) (string, error) {
-	if path != "" {
-		path = p.resolve(path)
-		if _, err := os.Stat(path); err != nil {
-			return "", fmt.Errorf("%s: %w", key, err)
-		}
-		return path, nil
-	}
-	for _, name := range defaults {
-		path := filepath.Join(p.Dir, assetsDir, name)
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
-		}
-	}
-	return "", nil
-}
-
 // useDevIcons points icon at the files dev.icon has, for nsgo dev's
 // builds.
 func (p *project) useDevIcons() {
@@ -315,7 +210,8 @@ func scaledTo(img image.Image, w, h int) *image.NRGBA {
 
 // writeMacIcon puts the app's icon into a macOS bundle's Resources and
 // returns the Info.plist entries naming it. An Icon Composer .icon
-// compiles with actool, an .icns is copied, and a PNG becomes an .icns.
+// compiles with actool on Xcode 26 or later; older Xcode uses a sibling
+// .icns or the PNG. An .icns is copied, and a PNG becomes an .icns.
 func writeMacIcon(ctx context.Context, p *project, resources string) (string, error) {
 	minimum, err := p.appleMinimum(nil)
 	if err != nil {
@@ -323,7 +219,33 @@ func writeMacIcon(ctx context.Context, p *project, resources string) (string, er
 	}
 	switch filepath.Ext(p.Icon.Apple) {
 	case ".icon":
-		return compileIcon(ctx, p.Icon.Apple, resources, "macosx", minimum, nil)
+		version, err := actoolVersion(ctx)
+		if err != nil {
+			return "", err
+		}
+		supported, err := actoolSupportsIconComposer(version)
+		if err != nil {
+			return "", err
+		}
+		if supported {
+			return compileAssetsWith(ctx, version, []string{p.Icon.Apple}, iconAssetName(p.Icon.Apple), resources, "macosx", minimum, nil)
+		}
+		fallback := strings.TrimSuffix(p.Icon.Apple, ".icon") + ".icns"
+		if data, err := os.ReadFile(fallback); err == nil {
+			warnIn(ctx, "Xcode's actool does not support Icon Composer icons; using %s instead of %s", rel(fallback), rel(p.Icon.Apple))
+			return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), data, 0o644)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		img, err := p.iconImage()
+		if err != nil {
+			return "", err
+		}
+		if img == nil {
+			return "", fmt.Errorf("the Icon Composer app icon needs Xcode 26 or later; provide %s or a PNG icon", rel(fallback))
+		}
+		warnIn(ctx, "Xcode's actool does not support Icon Composer icons; using %s instead of %s", rel(p.Icon.PNG), rel(p.Icon.Apple))
+		return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), icns(img), 0o644)
 	case ".icns":
 		data, err := os.ReadFile(p.Icon.Apple)
 		if err != nil {
@@ -413,7 +335,7 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 		}
 	}
 	if p.LaunchScreen != nil {
-		if err := p.LaunchScreen.writeIOSCatalog(catalog); err != nil {
+		if err := writeIOSLaunchCatalog(p.LaunchScreen, catalog); err != nil {
 			return "", err
 		}
 	}
@@ -656,18 +578,58 @@ func compileIcon(ctx context.Context, input, out, platform, minimum string, idio
 	return compileAssets(ctx, []string{input}, iconAssetName(input), out, platform, minimum, idioms)
 }
 
+// actoolSupportsIconComposer reports whether actool's Xcode can compile
+// Icon Composer .icon files, introduced in Xcode 26.
+func actoolSupportsIconComposer(version string) (bool, error) {
+	value, err := decodePlist([]byte(version))
+	if err != nil {
+		return false, fmt.Errorf("read actool version: %w", err)
+	}
+	root, ok := value.(map[string]any)
+	if !ok {
+		return false, errors.New("read actool version: expected a dictionary")
+	}
+	info, ok := root["com.apple.actool.version"].(map[string]any)
+	if !ok {
+		return false, errors.New("read actool version: missing com.apple.actool.version")
+	}
+	short, ok := info["short-bundle-version"].(string)
+	if !ok {
+		return false, errors.New("read actool version: missing short-bundle-version")
+	}
+	parsed, valid := appleVersion(short)
+	if !valid {
+		return false, fmt.Errorf("read actool version: invalid short-bundle-version %q", short)
+	}
+	return parsed[0] >= 26, nil
+}
+
+// actoolVersion returns what actool --version prints, the plist naming its Xcode's version.
+func actoolVersion(ctx context.Context) (string, error) {
+	version, err := output(ctx, "xcrun", "actool", "--version")
+	if err != nil {
+		return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)
+	}
+	return version, nil
+}
+
 // compileAssets writes actool's output to out and caches it by tool version, arguments and source files. name is empty for catalogs without an icon.
 func compileAssets(ctx context.Context, inputs []string, name, out, platform, minimum string, idioms []string) (string, error) {
+	version, err := actoolVersion(ctx)
+	if err != nil {
+		return "", err
+	}
+	return compileAssetsWith(ctx, version, inputs, name, out, platform, minimum, idioms)
+}
+
+// compileAssetsWith is compileAssets for the actool whose version is already read.
+func compileAssetsWith(ctx context.Context, version string, inputs []string, name, out, platform, minimum string, idioms []string) (string, error) {
 	args := []string{"--platform", platform, "--minimum-deployment-target", minimum}
 	if name != "" {
 		args = append(args, "--app-icon", name)
 	}
 	for _, idiom := range idioms {
 		args = append(args, "--target-device", idiom)
-	}
-	version, err := output(ctx, "xcrun", "actool", "--version")
-	if err != nil {
-		return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)
 	}
 	sum := sha256.New()
 	fmt.Fprintf(sum, "%s\n%q\n", version, args)

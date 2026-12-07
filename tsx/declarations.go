@@ -188,19 +188,19 @@ type declarer struct {
 	async bool
 }
 
-// typePrefixes name the types of the packages of a component as NSH
-// does, after it: editor.Position is EditorPosition.
-var typePrefixes = map[string]string{
-	"github.com/nsgo-dev/nsgo/base/datatable": "DataTable",
-	"github.com/nsgo-dev/nsgo/base/diff":      "Diff",
-	"github.com/nsgo-dev/nsgo/base/diagram":   "Diagram",
-	"github.com/nsgo-dev/nsgo/base/dock":      "Dock",
-	"github.com/nsgo-dev/nsgo/base/editor":    "Editor",
-	"github.com/nsgo-dev/nsgo/base/formula":   "Formula",
-	"github.com/nsgo-dev/nsgo/base/plot":      "Plot",
-	"github.com/nsgo-dev/nsgo/base/textview":  "TextView",
-	"github.com/nsgo-dev/nsgo/base/toast":     "Toast",
-	"github.com/nsgo-dev/nsgo/core":           "Core",
+// typePrefixes name the types of a package after it, as NSH does for a
+// component's (editor.Position is EditorPosition), by package path: core's
+// here, and those Register's TypePrefix gives. Register writes it under
+// registryMu before an app starts; declarations only read it.
+var typePrefixes = map[string]string{"github.com/nsgo-dev/nsgo/core": "Core"}
+
+// prefixTypes gives the types of package pkg prefix, panicking when pkg
+// already has another. The caller holds registryMu.
+func prefixTypes(pkg, prefix string) {
+	if p, ok := typePrefixes[pkg]; ok && p != prefix {
+		panic(fmt.Sprintf("tsx: TypePrefix(%q) for %s, whose types are already prefixed %q", prefix, pkg, p))
+	}
+	typePrefixes[pkg] = prefix
 }
 
 // typeRenames are the types NSH names otherwise, by the name they would
@@ -354,8 +354,7 @@ func (d *declarer) propType(f reflect.StructField) string {
 // are what they get.
 func (d *declarer) params(t reflect.Type, render bool) string {
 	var ps []string
-	for i := range t.NumIn() {
-		in := t.In(i)
+	for in := range t.Ins() {
 		if in == scopeType {
 			continue
 		}
@@ -785,8 +784,7 @@ func (d *declarer) refType(t reflect.Type) string {
 	d.named[t] = n
 	var b strings.Builder
 	fmt.Fprintf(&b, "export interface %s {\n  readonly node: YNode;\n", n)
-	for i := range t.NumMethod() {
-		m := t.Method(i)
+	for m := range t.Methods() {
 		if decl, ok := refDecls[t][m.Name]; ok {
 			fmt.Fprintf(&b, "  %s;\n", decl)
 			continue

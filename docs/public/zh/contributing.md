@@ -7,7 +7,7 @@ order: 80
 
 ## 环境要求
 
-装有 Xcode 的 macOS 和 Go 1.27.3 或更新版本即可构建 arm64 的所有目标，包括 Android 的 APK。在设备上运行所需的条件见[环境准备](getting-started.md#环境要求)；x86_64 Android 模拟器目标 `android_x64` 还需要 Android NDK，因为 Go 只能通过 cgo 链接 android/amd64。Windows 安装与卸载程序只需 Go 即可构建。
+装有 Xcode 的 macOS 和 Go 1.27.4 或更新版本即可构建 arm64 的所有目标，包括 Android 的 APK。在设备上运行所需的条件见[环境准备](getting-started.md#环境要求)；x86_64 Android 模拟器目标 `android_x64` 还需要 Android NDK，因为 Go 只能通过 cgo 链接 android/amd64。Windows 安装与卸载程序只需 Go 即可构建。
 
 ```sh
 git clone https://github.com/nsgo-dev/nsgo.git
@@ -46,13 +46,16 @@ go tool nsgo test -bench . ./core  # core 的基准测试
 
 在仓库根目录或 `internal/dev` 中运行无头测试命令时，它会带上 `nsgodev` 构建标签再测试一次 `internal/dev`（dev client 的文件需要这个标签），让本地和 CI 都运行 dev client 的测试。两次运行使用相同的筛选条件和参数，结果合并到同一份统计和 JUnit 报告中，第二次运行的包名为 `internal/dev [nsgodev]`。
 
-`check -target all` 在任何宿主系统上都会检查 macOS、Windows、Linux、Android arm64 和 Web 目标。有对应 Xcode SDK 时，还会检查 iOS、tvOS 和 watchOS，并集中列出跳过的目标。显式指定的目标（例如 `check -target ios`）在所需工具不可用时仍会失败，与 `all` 一起指定时也一样。一个目标失败不会阻止后续目标的检查，任何必需检查失败都会让命令失败。`build -target all` 仍需要装有 Xcode 的 macOS。在 NSGo 自己的仓库里，每个指定的目标还会带 `nsgotest` 检查平台的测试宿主；`harmonyos` 预览目标不在 `all` 里，CI 会单独指定它。
+`check -target all` 在任何宿主系统上都会检查 macOS、Windows、Linux、Android arm64 和 Web 目标。有对应 Xcode SDK 时，还会检查 iOS、tvOS 和 watchOS，并集中列出跳过的目标。显式指定的目标（例如 `check -target ios`）在所需工具不可用时仍会失败，与 `all` 一起指定时也一样。一个目标失败不会阻止后续目标的检查，任何必需检查失败都会让命令失败。`build -target all` 仍需要装有 Xcode 的 macOS。在 NSGo 自己的仓库里，每个指定的目标还会带 `nsgotest` 检查平台的测试宿主，且宿主检查与每个被检查的目标都会运行 `go fix -diff` 以防代码回退到旧写法，失败时给出应用修改的 `go fix` 命令。`go fix` 的修复随 Go 版本增加，请和 CI 一样用 `go.mod` 指定的 Go 版本检查；`go fix` 可能在 `slices.Backward` 循环开头留下空行，需手动删除；`harmonyos` 预览目标不在 `all` 里，CI 会单独指定它。
 
-Linux CI 通过 Node.js 和 Go 的 Wasm 启动器运行 HarmonyOS Go 后端的 `js/wasm` 测试。Gallery 测试需通过 `hdc` 连接 ArkUI 模拟器后单独运行。编译 [HarmonyOS 宿主模板](building.md#harmonyos) 需要 OpenHarmony SDK API 26。
+Linux CI 通过 Node.js 和 Go 的 Wasm 启动器运行 HarmonyOS 和小程序 Go 后端的 `js/wasm` 测试，小程序包还会带 `nsgominigame` 标签为小游戏再运行一次；`miniprogram` 包的测试带 `nsgominiprogram` 标签，分别不带和带 `nsgominigame` 各运行一次。`GOOS` 和 `GOARCH` 为 `js` 和 `wasm` 的无界面 `test` 通过 `go_js_wasm_exec`（取自 `PATH` 或 Go 的 `lib/wasm`）运行每个测试二进制，只传入 Go 读取的变量、`NSGO_` 变量和 `-env` 设置的变量，因为 Go 的 `wasm_exec.js` 在参数和环境变量超过 8 KiB 时拒绝启动；运行自己传入的 `-exec` 会取代它。Gallery 测试需通过 `hdc` 连接 ArkUI 模拟器后单独运行。编译 [HarmonyOS 宿主模板](building.md#harmonyos) 需要 OpenHarmony SDK API 26。
 
 ```sh
-go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/harmonyos \
-  -- "-exec=env -i \"PATH=$PATH\" \"$(go env GOROOT)/lib/wasm/go_js_wasm_exec\"" -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/harmonyos -- -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/miniprogram -- -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/miniprogram -- -tags=nsgominigame -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./miniprogram -- -tags=nsgominiprogram -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./miniprogram -- -tags=nsgominiprogram,nsgominigame -count=1
 go tool nsgo test -target harmonyos -run TestHarmonyOSPages -timeout 10m ./examples/gallery
 ```
 
@@ -62,9 +65,13 @@ Linux 宿主可用 Docker 时，运行 `go tool nsgo test -run '^TestLinuxPackag
 
 ## 发布版本
 
-下游项目需要带标签的版本，或维护者有可以发布的改动时，NSGo 会按需发布。为下游库请求发布时，请链接依赖的工作，并注明包含该库所需最后一项 NSGo 改动的提交。第一个包含该提交的发布标签，就是该库可以依赖的版本。
+NSGo 提供三种版本渠道：
 
-要在打标签前测试已合入的改动，可以在下游模块中运行 `go get github.com/nsgo-dev/nsgo@main`。也可以用提交 ID 代替 `main`，选定已验证的版本。Go 会把生成的伪版本记录在 `go.mod` 中。
+- **正式版本（`vX.Y.Z`）**：遵循严格的版本发布流程，在 `main` 最新提交上校验更新日志、Android 运行时以及 `test.yml` 的全量检查与测试（包含 Apple 模拟器任务），全部通过后才打标签并发布，适合生产应用与下游库依赖。
+- **Nightly 版本（`vX.Y.(Z+1)-nightly.YYYYMMDD`）**：滚动更新近期特性。[Nightly 工作流](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/nightly.yml)每天 UTC 00:00 在 `main` 有新提交时自动发布，版本号取最新正式版标签 `vX.Y.Z` 的下一个修订号加上 UTC 日期，附带各平台预编译的 `nsgo` 压缩包与 `checksums.txt`，并标记为 GitHub prerelease，不影响 `latest` 正式版。
+- **`main` 提交哈希（`@main` 或 `@<commit>`）**：用于快速尝鲜刚合入的改动，可在下游模块中运行 `go get github.com/nsgo-dev/nsgo@main` 或指定提交 ID（Go 会将其记录为伪版本）。如果在 Nightly 或 `main` 上遇到问题，欢迎携带提交哈希和目标平台[提交 issue](https://github.com/nsgo-dev/nsgo/issues) 及时反馈。
+
+下游项目需要带标签的正式版本，或维护者有可以发布的改动时，NSGo 会按需发布正式版。为下游库请求发布时，请链接依赖的工作，并注明包含该库所需最后一项 NSGo 改动的提交。第一个包含该提交的发布标签，就是该库可以依赖的版本。
 
 维护者在基于最新 `main` 的 `chore/release-X.Y.Z` 分支上运行 `go run ./tools/changelog release X.Y.Z`，在 `CHANGELOG.md` 中为改动写上版本和日期并留出新的 Unreleased 小节。如果 `classes.dex` 和 `classes.jar` 上次重新构建之后，有提交修改了 Android 运行时的 Java 代码或构建输入，它还会用 `gh` 在 `main` 上启动 [Android 运行时工作流](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/android-runtime.yml)，等它完成后把构建出的文件写入 `internal/platform/android/runtime/`，由同一个拉取请求提交；这需要 `gh` 已登录并有权运行工作流。如果运行时已经在 `bot/android-runtime` 拉取请求中用 `build.sh` 手动重新构建过，可以加 `-no-runtime` 跳过这一步。维护者把拉取请求合并到 `main` 后，以这个版本运行[发布工作流](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/release.yml)：`gh workflow run release.yml -f version=X.Y.Z`。工作流在 `main` 的最新提交上跑完所有检查和测试，全部通过后才为该提交打上 `vX.Y.Z` 标签并发布，失败时版本号不会被占用；发布后这一节从 `CHANGELOG.md` 中移除，`CHANGELOG.md` 只保留尚未发布的改动，已发布的说明见 [Releases](https://github.com/nsgo-dev/nsgo/releases)。
 

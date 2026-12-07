@@ -33,7 +33,7 @@ func TestExpandAllTargets(t *testing.T) {
 
 func TestRejectDesktopCgo(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/cgo\n\ngo 1.27.3\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/cgo\n\ngo 1.27.4\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\n/* int answer(void) { return 42; } */\nimport \"C\"\n\nfunc main() { _ = C.answer() }\n"), 0o644); err != nil {
@@ -458,5 +458,32 @@ func TestWindowsCommandLineBuilds(t *testing.T) {
 		if got := p.windowsCommandLine(); got != c.want {
 			t.Errorf("command_line %v on channel %q: companion %v, want %v", c.commandLine, c.channel, got, c.want)
 		}
+	}
+}
+
+func TestPageCSSOverscrollBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		appearance string
+		wantBg     string
+	}{
+		{"default", "", ""},
+		{"dark", "dark", "background: #000000;"},
+		{"light", "light", "background: #ffffff;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &project{}
+			p.Appearance = tc.appearance
+			css := string(pageCSS(p, ""))
+			if !strings.Contains(css, "* { touch-action: pan-x pan-y; }") {
+				t.Errorf("pageCSS missing global touch-action rule:\n%s", css)
+			}
+			if !strings.Contains(css, "html, body { margin: 0; height: 100%; overscroll-behavior: none;") {
+				t.Errorf("pageCSS missing overscroll-behavior: none on html, body:\n%s", css)
+			}
+			if tc.wantBg != "" && !strings.Contains(css, tc.wantBg) {
+				t.Errorf("pageCSS missing %q:\n%s", tc.wantBg, css)
+			}
+		})
 	}
 }

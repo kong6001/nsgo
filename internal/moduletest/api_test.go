@@ -162,16 +162,16 @@ func TestPublicAPINamesNoInternalType(t *testing.T) {
 					missing[obj.Pkg().Name()+"."+obj.Name()] = append(missing[obj.Pkg().Name()+"."+obj.Name()], from)
 				}
 				if st, ok := typ.Underlying().(*types.Struct); ok {
-					for i := range st.NumFields() {
-						if f := st.Field(i); f.Exported() {
+					for f := range st.Fields() {
+						if f.Exported() {
 							walk(f.Type(), obj.Name()+"."+f.Name())
 						}
 					}
 				} else {
 					walk(typ.Underlying(), obj.Name())
 				}
-				for i := range typ.NumMethods() {
-					if m := typ.Method(i); m.Exported() {
+				for m := range typ.Methods() {
+					if m.Exported() {
 						walk(m.Type(), obj.Name()+"."+m.Name())
 					}
 				}
@@ -187,19 +187,19 @@ func TestPublicAPINamesNoInternalType(t *testing.T) {
 			case *types.Chan:
 				walk(typ.Elem(), from)
 			case *types.Signature:
-				for i := range typ.Params().Len() {
-					walk(typ.Params().At(i).Type(), from)
+				for v := range typ.Params().Variables() {
+					walk(v.Type(), from)
 				}
-				for i := range typ.Results().Len() {
-					walk(typ.Results().At(i).Type(), from)
+				for v := range typ.Results().Variables() {
+					walk(v.Type(), from)
 				}
 			case *types.Interface:
-				for i := range typ.NumMethods() {
-					walk(typ.Method(i).Type(), from)
+				for method := range typ.Methods() {
+					walk(method.Type(), from)
 				}
 			case *types.Struct:
-				for i := range typ.NumFields() {
-					if f := typ.Field(i); f.Exported() {
+				for f := range typ.Fields() {
+					if f.Exported() {
 						walk(f.Type(), from)
 					}
 				}
@@ -232,8 +232,8 @@ var twinned = []string{"base.List.ListStyle", "base.Slider.StartLabel", "base.Tr
 // component props still awaiting bindings. Remove a field when adding its
 // twin.
 var textFuncExceptions = strings.Fields(`
-core.AutomationTool.Description core.Composition.Text core.HeaderSymbol.Label core.MenuItem.Label core.Notification.Title
-core.PickDirectoriesOptions.Title core.PickFilesOptions.Title core.ShareOptions.Text core.TabBarItem.Title
+core.AutomationTool.Description core.Composition.Text core.DataSyncNotification.Title core.HeaderSymbol.Label core.MenuItem.Label core.Notification.Title
+core.PickDirectoriesOptions.Title core.PickFilesOptions.Title core.ShareOptions.Text core.SuggestTrigger.Text core.TabBarItem.Title
 core.SelectionBlock.Label core.SelectionBlock.Title core.SelectionInline.Label core.SelectionInline.Text core.SelectionInline.Title
 core.TextSelection.Text core.TrayOptions.Title core.WindowOptions.Title
 
@@ -248,7 +248,7 @@ base.CommandItem.Label base.CommandItem.Description base.DatePicker.Label base.D
 base.Link.Label base.Link.Hint base.List.Label
 base.Pagination.Label base.RadioGroup.Label base.ResizeHandle.Label
 base.Scrollbar.Label base.ScrollbarLook.Label base.SelectEntry.Title base.SelectGroup.Title
-base.SelectItem.Title base.Submenu.Label base.SuggestItem.Label base.SuggestList.Label base.Switch.Hint
+base.SelectItem.Title base.Submenu.Label base.SuggestItem.Label base.Switch.Hint
 base.Table.Label base.TimeField.Label base.TimeFieldSegmentEntry.Label base.Toggle.Label base.Toggle.Hint
 base.ToggleGroup.Label base.Toolbar.Label base.ToolbarGroup.Label base.Tree.Label base.TreeEntry.Label
 base.TreeItem.Label
@@ -260,11 +260,11 @@ ui.HoldToConfirm.Hint ui.HoldToConfirm.Text
 ui.Image.Label ui.ImageCompare.Label ui.Link.Label ui.Link.Text ui.List.Label ui.MenuLabel.Text
 ui.Pagination.Label ui.PlainShell.Title
 ui.Radio.Label ui.Radio.Hint ui.Radio.Text ui.RadioGroup.Label ui.Rating.Label ui.ResizeHandle.Label
-ui.Scrollbar.Label ui.Select.Placeholder ui.Settings.Title ui.SettingsCategory.Title
+ui.Scrollbar.Label ui.Settings.Title ui.SettingsCategory.Title
 ui.SettingsCategory.Description ui.SettingsDialog.Label ui.SettingsGroup.Title ui.SettingsItem.Title
 ui.SettingsItem.Description ui.SidebarButton.Text ui.SidebarItem.Text
 ui.SidebarSection.Title ui.Skeleton.Label ui.Stepper.Label ui.StepperStep.Label
-ui.StepperStep.Description ui.Submenu.Text ui.SuggestList.Label ui.TagInput.Label
+ui.StepperStep.Description ui.Submenu.Text ui.TagInput.Label
 ui.TagInput.Placeholder ui.TimeField.Label ui.ToastContent.Title ui.ToastContent.Description
 ui.ToggleButton.Label ui.ToggleButton.Text ui.ToggleGroup.Label ui.Toolbar.Label ui.ToolbarGroup.Label
 ui.Tree.Label
@@ -277,7 +277,7 @@ base.NumberInput.IncrementLabel base.NumberInput.DecrementLabel
 base.Pagination.NextLabel base.Pagination.PreviousLabel base.ResizablePanelGroup.HandleLabel
 base.Select.ClearButtonLabel base.SuggestItem.Detail
 ui.Carousel.PreviousLabel ui.Carousel.NextLabel ui.Combobox.Empty ui.Command.SearchLabel
-ui.Command.Empty ui.Command.LoadingText ui.DatePicker.TimeLabel ui.DockArea.HandleLabel ui.DockTabLabel.CloseLabel
+ui.Command.EmptyText ui.Command.LoadingText ui.DatePicker.TimeLabel ui.DockArea.HandleLabel ui.DockTabLabel.CloseLabel
 ui.HoldToConfirm.ConfirmedText ui.ImageCompare.BeforeLabel ui.ImageCompare.AfterLabel ui.NavHeader.BackLabel
 ui.NumberInput.IncrementLabel ui.NumberInput.LeadingText ui.NumberInput.DecrementLabel
 ui.Pagination.PreviousLabel ui.Pagination.NextLabel ui.ResizablePanelGroup.HandleLabel
@@ -325,8 +325,8 @@ func TestFuncFieldsBindTheirValue(t *testing.T) {
 				continue
 			}
 			fields := map[string]types.Type{}
-			for i := range st.NumFields() {
-				fields[st.Field(i).Name()] = st.Field(i).Type()
+			for field := range st.Fields() {
+				fields[field.Name()] = field.Type()
 			}
 			if checkText {
 				for text := range fields {
@@ -342,8 +342,7 @@ func TestFuncFieldsBindTheirValue(t *testing.T) {
 					}
 				}
 			}
-			for i := range st.NumFields() {
-				f := st.Field(i)
+			for f := range st.Fields() {
 				base, ok := strings.CutSuffix(f.Name(), "Func")
 				if !f.Exported() || !ok || base == "" {
 					continue

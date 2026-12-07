@@ -22,74 +22,23 @@ import (
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/apk"
 )
 
-// signing is nsgo.yaml's sign section: what release packages are signed
-// with. Passwords never go in it: NSGO_KEYSTORE_PASSWORD and
-// NSGO_KEY_PASSWORD give them.
-type signing struct {
-	// Identity is the codesign identity of the macOS and iOS packages,
-	// its name or SHA-1. By default macOS packages are signed ad hoc and
-	// iOS ones with the keychain's identity for one of Profile's
-	// certificates.
-	Identity string `yaml:"identity"`
-	// Profile is the provisioning profile the iOS package carries and
-	// takes its entitlements from; wildcard profiles sign the app's ID.
-	Profile string `yaml:"profile"`
-	// WidgetsProfile is the provisioning profile of an iOS or Mac App Store package's widget extension, <id>.widgets, granting the app group.
-	WidgetsProfile string `yaml:"widgets_profile"`
-	// ShareProfile signs the iOS share extension.
-	ShareProfile string `yaml:"share_profile"`
-	// AssetPacksProfile signs the iOS Background Assets downloader extension.
-	AssetPacksProfile string `yaml:"asset_packs_profile"`
-	// ClipProfile is the provisioning profile of the iOS package's App
-	// Clip, app_clip.id.
-	ClipProfile string `yaml:"clip_profile"`
-	// MacOSProfile is the Mac App Store's provisioning profile, which a
-	// store build of a macOS target embeds and takes its identity from;
-	// Installer is the Mac Installer Distribution identity that signs its
-	// package, by default the keychain's of the profile's team.
-	MacOSProfile string `yaml:"macos_profile"`
-	Installer    string `yaml:"installer"`
-	// Keystore signs Android packages: a PKCS#12 or JKS file, KeyAlias
-	// naming its key when it holds several. Without it they carry the
-	// project's debug key.
-	Keystore string `yaml:"keystore"`
-	KeyAlias string `yaml:"key_alias"`
-	// Notarize is the notarytool keychain profile (xcrun notarytool
-	// store-credentials) the macOS package is notarized with, signed by
-	// Identity, a Developer ID. NSGO_NOTARY_KEY, NSGO_NOTARY_KEY_ID and
-	// NSGO_NOTARY_ISSUER, an App Store Connect API key, notarize without
-	// one, as CI does.
-	Notarize string `yaml:"notarize"`
-	// Certificate is a Windows code signing certificate: the .pfx (PKCS
-	// #12) whose key and chain sign the executable, the command companion,
-	// the app's commands, the resources' programs and libraries, and the
-	// installer and its uninstaller, which keeps SmartScreen from warning
-	// users.
-	// NSGO_CERTIFICATE_PASSWORD gives its password. SignCommand signs a
-	// file instead, for a certificate on a hardware token or in a cloud
-	// service, %1 standing for the file's path.
-	Certificate string `yaml:"certificate"`
-	SignCommand string `yaml:"sign_command"`
-	// TimestampURL is the RFC 3161 server that timestamps what
-	// Certificate signs, so that the signatures last past the
-	// certificate's expiration.
-	TimestampURL string `yaml:"timestamp_url"`
-}
-
 // signFlags are nsgo build's flags that replace nsgo.yaml's sign values.
 type signFlags struct {
-	identity, profile, widgetsProfile, shareProfile, clipProfile, macOSProfile *override[string]
-	installer                                                                  *override[string]
-	keystore, alias, notarize                                                  *override[string]
-	certificate, signCommand, timestamp                                        *override[string]
+	identity, profile, watchProfile, widgetsProfile, shareProfile, clipProfile, quickLookProfile, quickLookThumbnailProfile, macOSProfile *override[string]
+	installer                                                                                                                             *override[string]
+	keystore, alias, notarize                                                                                                             *override[string]
+	certificate, signCommand, timestamp                                                                                                   *override[string]
 }
 
 func (f *signFlags) bind(fs *flag.FlagSet) {
 	f.identity = stringFlag(fs, "sign", "the macOS and iOS codesign `identity` (default: nsgo.yaml's sign.identity, else ad hoc on macOS and the profile's in the keychain on iOS)")
-	f.profile = stringFlag(fs, "profile", "the iOS provisioning `profile` (default: nsgo.yaml's sign.profile)")
+	f.profile = stringFlag(fs, "profile", "the iOS, tvOS or watchOS provisioning `profile` (default: nsgo.yaml's sign.profile)")
+	f.watchProfile = stringFlag(fs, "watch-profile", "the watchOS app's provisioning `profile` inside a watch-only IPA (default: nsgo.yaml's sign.watch_profile)")
 	f.widgetsProfile = stringFlag(fs, "widgets-profile", "the iOS or Mac App Store widget extension's provisioning `profile` (default: nsgo.yaml's sign.widgets_profile)")
 	f.shareProfile = stringFlag(fs, "share-profile", "the iOS share extension's provisioning `profile` (default: nsgo.yaml's sign.share_profile)")
 	f.clipProfile = stringFlag(fs, "clip-profile", "the iOS App Clip's provisioning `profile` (default: nsgo.yaml's sign.clip_profile)")
+	f.quickLookProfile = stringFlag(fs, "quicklook-profile", "the Mac App Store QuickLook extension's provisioning `profile` (default: nsgo.yaml's sign.quicklook_profile)")
+	f.quickLookThumbnailProfile = stringFlag(fs, "quicklook-thumbnail-profile", "the Mac App Store QuickLook thumbnail extension's provisioning `profile` (default: nsgo.yaml's sign.quicklook_thumbnail_profile)")
 	f.macOSProfile = stringFlag(fs, "macos-profile", "the Mac App Store provisioning `profile` (default: nsgo.yaml's sign.macos_profile)")
 	f.installer = stringFlag(fs, "installer", "the Mac Installer Distribution `identity` (default: nsgo.yaml's sign.installer)")
 	f.keystore = stringFlag(fs, "keystore", "the Android `keystore`, PKCS#12 or JKS; NSGO_KEYSTORE_PASSWORD and NSGO_KEY_PASSWORD give its passwords (default: nsgo.yaml's sign.keystore)")
@@ -105,6 +54,9 @@ func (f *signFlags) apply(p *project) {
 	if f.profile.set {
 		p.Sign.Profile = p.resolve(f.profile.value)
 	}
+	if f.watchProfile.set {
+		p.Sign.WatchProfile = p.resolve(f.watchProfile.value)
+	}
 	if f.widgetsProfile.set {
 		p.Sign.WidgetsProfile = p.resolve(f.widgetsProfile.value)
 	}
@@ -113,6 +65,12 @@ func (f *signFlags) apply(p *project) {
 	}
 	if f.clipProfile.set {
 		p.Sign.ClipProfile = p.resolve(f.clipProfile.value)
+	}
+	if f.quickLookProfile.set {
+		p.Sign.QuickLookProfile = p.resolve(f.quickLookProfile.value)
+	}
+	if f.quickLookThumbnailProfile.set {
+		p.Sign.QuickLookThumbnailProfile = p.resolve(f.quickLookThumbnailProfile.value)
 	}
 	if f.macOSProfile.set {
 		p.Sign.MacOSProfile = p.resolve(f.macOSProfile.value)
@@ -180,6 +138,9 @@ func signMacApp(ctx context.Context, p *project, app string) error {
 		if err := signMacWidgets(ctx, p, appex, p.Sign.Identity); err != nil {
 			return err
 		}
+	}
+	if err := signMacQuickLooks(ctx, p, app, p.Sign.Identity); err != nil {
+		return err
 	}
 	if err := p.signMacCommands(ctx, app, p.macSignArgs); err != nil {
 		return err
@@ -408,26 +369,59 @@ func readProfile(ctx context.Context, data []byte) (map[string]any, error) {
 // profileIdentity finds the keychain's codesign identity for one of the
 // profile's certificates, by its SHA-1.
 func profileIdentity(ctx context.Context, profile map[string]any) (string, error) {
-	certs, _ := profile["DeveloperCertificates"].([]any)
-	var want []string
-	for _, c := range certs {
-		if der, ok := c.([]byte); ok {
-			sum := sha1.Sum(der)
-			want = append(want, strings.ToUpper(hex.EncodeToString(sum[:])))
+	return profileSharedIdentity(ctx, profile)
+}
+
+// profileSharedIdentity finds a keychain codesign identity whose certificate is
+// listed in every profile given, by its SHA-1.
+func profileSharedIdentity(ctx context.Context, profiles ...map[string]any) (string, error) {
+	if len(profiles) == 0 {
+		return "", errors.New("no provisioning profile to resolve a signing identity from")
+	}
+	want := profileCertSHA1s(profiles[0])
+	for _, profile := range profiles[1:] {
+		other := profileCertSHA1s(profile)
+		var common []string
+		for _, sha := range want {
+			if slices.Contains(other, sha) {
+				common = append(common, sha)
+			}
 		}
+		want = common
+	}
+	if len(profiles) > 1 && len(want) == 0 {
+		return "", errors.New("the provisioning profiles share no signing certificate: use profiles signed for the same certificate, or pass -sign")
 	}
 	out, err := output(ctx, "security", "find-identity", "-v", "-p", "codesigning")
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		for _, sha := range want {
 			if strings.Contains(line, sha) {
 				return sha, nil
 			}
 		}
 	}
+	if len(profiles) > 1 {
+		return "", errors.New("the keychain has no identity shared by the provisioning profiles' certificates: install the certificate, or pass -sign")
+	}
 	return "", errors.New("the keychain has no identity for the provisioning profile's certificates: install the certificate, or pass -sign")
+}
+
+func profileCertSHA1s(profile map[string]any) []string {
+	certs, _ := profile["DeveloperCertificates"].([]any)
+	var shas []string
+	for _, c := range certs {
+		if der, ok := c.([]byte); ok {
+			sum := sha1.Sum(der)
+			sha := strings.ToUpper(hex.EncodeToString(sum[:]))
+			if !slices.Contains(shas, sha) {
+				shas = append(shas, sha)
+			}
+		}
+	}
+	return shas
 }
 
 // profileAllows reports whether a profile's application-identifier

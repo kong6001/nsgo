@@ -30,15 +30,19 @@ type Canvas struct {
 	StyleFunc func() Style
 	OnPress   func(PressEvent)
 	OnLayout  func(Bounds)
-	Ref       *Ref
+	// OnAccessibilityAction receives assistive-technology actions performed
+	// on the drawing's CanvasNodes (ActionActivate, ActionIncrement,
+	// ActionDecrement, ActionScroll, ActionDismiss) with the node's ID.
+	OnAccessibilityAction func(CanvasActionEvent)
+	Ref                   *Ref
 	// Label names the drawing for assistive technology, which reads it as an image; LabelFunc follows what it reads, as Text's does.
 	Label     string
 	LabelFunc func() string
 	TestID    string
-	// Em sizes the canvas where its style sets no size, in ems of the font size it inherits, scaled by the user's text size setting as text is: Em.Width wide and Em.Ascent+Em.Descent high, so it grows with the text around it as an icon does. In a text's attachment aligned to the baseline (VerticalAlignBaseline), its baseline, Em.Descent ems above its bottom, sits on the line's, and the text's NoFontScaling and MaxFontSizeMultiplier hold it too. AdjustsFontSizeToFit shrinks its font-relative size with the text. EmFunc follows what it reads, laying the canvas out again; base/formula sizes its formulas so.
+	// Em sizes the canvas where its style sets no size, in ems of the font size it inherits, scaled by the user's text size setting as text is: Em.Width wide and Em.Ascent+Em.Descent high, so it grows with the text around it as an icon does. In a text's attachment aligned to the baseline (VerticalAlignBaseline), its baseline, Em.Descent ems above its bottom, sits on the line's, and the text's NoFontScaling and MaxFontSizeMultiplier hold it too. AdjustsFontSizeToFit shrinks its font-relative size with the text. EmFunc follows what it reads, laying the canvas out again; nsgo-formula sizes its formulas so.
 	Em     EmBox
 	EmFunc func() EmBox
-	// MeasureEm measures a width-aware em canvas, such as base/formula's display math, at width in points (Auto when unconstrained) and the resolved, scaled font size. It returns its box in ems without drawing. Em or EmFunc may supply its preferred box. Reads are tracked; the callback also runs during layout, so it must not change signals.
+	// MeasureEm measures a width-aware em canvas, such as nsgo-formula's display math, at width in points (Auto when unconstrained) and the resolved, scaled font size. It returns its box in ems without drawing. Em or EmFunc may supply its preferred box. Reads are tracked; the callback also runs during layout, so it must not change signals.
 	MeasureEm func(width, fontSize Points) EmBox
 	// ResolutionScale multiplies the pixels per point the canvas is drawn at, the screen's density times any zoom or transform around it: 0.5 draws half the pixels per side and stretches them to the canvas's box, so a heavy drawing such as a game's scene has fewer to fill. Zero and values outside (0, 1) draw at the screen's density. ResolutionScaleFunc follows what it reads, playing the last drawing again at the new scale without running Draw. Hit tests, OnPress and the size Draw gets stay in points.
 	ResolutionScale     float32
@@ -46,6 +50,24 @@ type Canvas struct {
 	// Sampling is how a canvas drawn below the screen's density (ResolutionScale) is stretched to its box: smoothly by default, or to the nearest pixel for pixel art. SamplingFunc follows what it reads, as ResolutionScaleFunc does.
 	Sampling     ImageSampling
 	SamplingFunc func() ImageSampling
+	// CopyItem supplies extra clipboard representations when a text selection copies this canvas as a single attachment; CopyItemFunc follows what it reads. nsgo-formula provides Presentation MathML and source representations through it.
+	CopyItem     *ClipboardItem
+	CopyItemFunc func() *ClipboardItem
+}
+
+// CanvasActionEvent is an assistive-technology action performed on a
+// CanvasNode of a Canvas.
+type CanvasActionEvent struct {
+	// NodeID is the CanvasNode's ID, or its TestID when ID is empty.
+	NodeID string
+	// Action is the action name: ActionActivate, ActionIncrement,
+	// ActionDecrement, ActionScroll or ActionDismiss.
+	Action string
+	// Value is an optional target value supplied by assistive technology
+	// (such as Android's ACTION_SET_PROGRESS or UIA's SetValue), valid
+	// when HasValue is true.
+	Value    float32
+	HasValue bool
 }
 
 // canvasResolution is the ResolutionScale a canvas sends: r within (0, 1), or 0 for any other value, which draws at the screen's density.
@@ -113,7 +135,11 @@ type canvasNode struct {
 	effect  *computation
 	size    *Signal[Size]
 	drawing *Drawing
-	fresh   bool
+	// pool holds reusable drawings for this canvas so steady-state redraws
+	// keep Ops, Images and Sprites capacities without overwriting a drawing
+	// still retained by a platform.
+	pool  []*Drawing
+	fresh bool
 	// paint and color are the paint properties and text color the
 	// canvas inherits, which its drawing's view paints take.
 	paint driver.PaintStyle
@@ -131,11 +157,32 @@ type canvasNode struct {
 	sampling   ImageSampling
 	// frames are the copies of the pixels the drawing last sent draws, by the app's buffer and version.
 	frames map[pixelKey]*image.RGBA
+	// copyItem is the extra clipboard representations supplied when a text selection copies this canvas as a single attachment.
+	copyItem *driver.ClipboardItem
 }
 
 type pixelKey struct {
 	from    *image.RGBA
 	version uint64
+}
+
+const maxCanvasPool = 4
+
+// nextDrawing returns an idle pooled drawing reset for the next frame, or
+// creates a new pooled drawing when none is free (e.g. first two frames or
+// while previous frames are still retained by a platform).
+func (cn *canvasNode) nextDrawing(text driver.TextEngine) *Drawing {
+	for _, d := range cn.pool {
+		if d != cn.drawing && !d.InUse() {
+			d.Reset()
+			return d
+		}
+	}
+	d := driver.NewPooledDrawing(text)
+	if len(cn.pool) < maxCanvasPool {
+		cn.pool = append(cn.pool, d)
+	}
+	return d
 }
 
 // scaled returns d carrying the canvas's resolution and sampling, in a
@@ -194,12 +241,22 @@ func (t *Tree) mountCanvas(cx *Scope, parent *node, c Canvas) {
 	t.bindClasses(cx, n, c.Class, c.ClassFunc)
 	t.bindStyle(cx, n, c.Style, c.StyleFunc)
 	t.setRef(n, c.Ref)
-	n.h = handlers{press: c.OnPress, layout: c.OnLayout}
-	n.props = driver.ViewProps{Role: RoleImage, Label: c.Label, TestID: c.TestID}
+	n.setHandlers(handlers{press: c.OnPress, layout: c.OnLayout, canvasAction: c.OnAccessibilityAction})
+	n.setProps(driver.ViewProps{Role: RoleImage, Label: c.Label, TestID: c.TestID})
 	t.bindAccessibility(cx, n, a11y{labelFunc: c.LabelFunc})
 	cn := &canvasNode{draw: c.Draw, size: NewSignal(cx, Size{}),
-		resolution: canvasResolution(c.ResolutionScale), sampling: c.Sampling}
-	n.canvas = cn
+		resolution: canvasResolution(c.ResolutionScale), sampling: c.Sampling,
+		copyItem: driver.CloneClipboardItem(c.CopyItem)}
+	n.ownExtra().canvas = cn
+	if c.CopyItemFunc != nil {
+		cx.renderEffect(func() {
+			next := driver.CloneClipboardItem(c.CopyItemFunc())
+			if !driver.ClipboardItemEqual(next, cn.copyItem) {
+				cn.copyItem = next
+				t.markAttachmentCopyChanged(n)
+			}
+		})
+	}
 	// A new scale or sampling plays the last drawing again.
 	replay := func() {
 		if cn.drawing != nil {
@@ -254,7 +311,7 @@ func (t *Tree) mountCanvas(cx *Scope, parent *node, c Canvas) {
 		if size == (Size{}) || cn.draw == nil {
 			return
 		}
-		d := driver.NewDrawing(t.text)
+		d := cn.nextDrawing(t.text)
 		cn.draw(d, size)
 		// A canvas that has drawn nothing has nothing to clear.
 		if cn.drawing == nil && len(d.Ops) == 0 && len(d.Nodes) == 0 {
@@ -267,6 +324,7 @@ func (t *Tree) mountCanvas(cx *Scope, parent *node, c Canvas) {
 		if d.Shaded() {
 			t.enableCanvasShaders()
 		}
+		d.Resolution, d.Upscale = cn.resolution, cn.sampling
 		cn.drawing, cn.fresh = d, true
 		t.touch(n)
 	})
@@ -275,17 +333,18 @@ func (t *Tree) mountCanvas(cx *Scope, parent *node, c Canvas) {
 // pickDrawingScales has the images d draws name the variant for the
 // screen, as Image's do.
 func (t *Tree) pickDrawingScales(d *Drawing) {
-	for i := range d.Ops {
-		if op := &d.Ops[i]; op.Image != nil && op.Image.Scales != 0 {
-			src := t.pickScale(*op.Image)
-			op.Image = &src
+	for i := range d.Images {
+		if d.Images[i].Scales != 0 {
+			d.Images[i] = t.pickScale(d.Images[i])
 		}
 	}
-	eachShaderImage(d, func(img *ImageSource) {
-		if img.Scales != 0 {
-			*img = t.pickScale(*img)
-		}
-	})
+	if d.Shaded() {
+		eachShaderImage(d, func(img *ImageSource) {
+			if img.Scales != 0 {
+				*img = t.pickScale(*img)
+			}
+		})
+	}
 }
 
 // eachShaderImage calls fn with each image the shaders of d's ops read,
@@ -323,15 +382,34 @@ func (t *Tree) refuseDrawingImages(n *node, d *Drawing) {
 }
 
 func (t *Tree) refuseDrawingImagesOwner(owner *Scope, d *Drawing) {
-	for i := range d.Ops {
-		if op := &d.Ops[i]; op.Image != nil {
-			src := *op.Image
-			t.refuseImageOwner(owner, &src)
-			op.Image = &src
-		}
+	for i := range d.Images {
+		t.refuseImageOwner(owner, &d.Images[i])
 	}
-	eachShaderImage(d, func(img *ImageSource) { t.refuseImageOwner(owner, img) })
+	if d.Shaded() {
+		eachShaderImage(d, func(img *ImageSource) { t.refuseImageOwner(owner, img) })
+	}
 }
+
+// canvasNodeAccepts reports whether canvas node n's current drawing holds an
+// enabled CanvasNode identified by nodeID that offers action.
+func (t *Tree) canvasNodeAccepts(n *node, nodeID, action string) bool {
+	if n.canvas == nil || n.canvas.drawing == nil || n.labelProps().Disabled {
+		return false
+	}
+	idx := driver.FindCanvasNode(n.canvas.drawing.Nodes, nodeID)
+	if idx < 0 {
+		return false
+	}
+	cn := n.canvas.drawing.Nodes[idx]
+	return !cn.Disabled && cn.HasAction(action)
+}
+
+// NewDrawing returns an empty drawing that measures, aligns and wraps its
+// text with text, as a Canvas records its drawings, for a drawing played
+// outside a canvas, such as by Scope.RenderDrawing or nsgotest.Render with
+// nsgotest.PlatformTextEngine. A nil engine approximates, as a zero
+// Drawing does.
+func NewDrawing(text TextEngine) *Drawing { return driver.NewDrawing(text) }
 
 // MeasureText returns the advance width and the metrics of text's first
 // line in font, laid out by the platform's text engine as a canvas measures

@@ -7,7 +7,7 @@ order: 10
 
 ## 요구 사항
 
-- [Go](https://go.dev/dl/) 1.27.3 이상.
+- [Go](https://go.dev/dl/) 1.27.4 이상.
 - iOS, tvOS, watchOS용으로 빌드하려면 Xcode가 설치된 Mac이 필요합니다. 다른 모든 대상은 macOS에서 Go만으로 빌드할 수 있으며, x86_64 Android 에뮬레이터용 빌드에는 Android NDK도 필요합니다.
 - iPhone에서 실행하려면 Xcode의 Accounts에 등록된 Apple ID와 신뢰할 수 있는 기기로 설정된 iPhone이 필요하며, 개발자 모드(Developer Mode)가 켜져 있어야 합니다.
 - Android에서 실행하려면 Android SDK의 platform-tools에 포함된 `adb`가 필요합니다.
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | 카운터 앱: `Root` 컴포넌트와 `nsgo.Run(Root)`를 호출하는 `main` 함수 |
 | `app_test.go` | 버튼을 누르는 테스트 |
 | `nsgo.yaml` | 앱의 이름, ID, 버전 및 대상 |
+| `.gitignore` | `nsgo`가 쓰는 `.nsgo/`와 `dist/`를 무시합니다. 디렉터리에 이미 있는 `.gitignore`는 그대로 둡니다 |
 
 `go tool nsgo init -template tsx`는 대신 TSX 앱을 생성하며, `-template mixed`는 TSX 진입점이 자체 Go 컴포넌트를 사용하는 Go 앱을 생성합니다.
+
+인수가 두 개이면 템플릿과 디렉터리입니다. `nsgo init tsx hello`는 `nsgo init -template tsx hello`와 같습니다. 내장 템플릿도 모듈 경로도 아닌 템플릿 이름(예: `platformer2d`)은 [NSGo Game](https://github.com/nsgo-dev/game)의 같은 이름 템플릿, 즉 모듈 `github.com/nsgo-dev/game/template/<name>`을 가리키며 `@version`을 붙일 수 있습니다: `nsgo init platformer2d mygame`.
 
 라이브러리는 `go get` 대신 `nsgo add <모듈>`로 추가하세요. 쓰기 전에 `go.mod`와 `go.sum`에 무엇이 들어갈지 보여 주며, 프로젝트의 NSGo를 릴리스가 아닌 버전으로 옮기지 않습니다([라이브러리 추가](building.md#라이브러리-추가)).
 

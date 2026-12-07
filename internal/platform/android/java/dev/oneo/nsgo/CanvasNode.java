@@ -62,20 +62,62 @@ class CanvasNode extends View {
 
     /** A named part of the drawing, in points. */
     static final class Part {
+        static final int ACTION_ACTIVATE = 1;
+        static final int ACTION_INCREMENT = 2;
+        static final int ACTION_DECREMENT = 4;
+        static final int ACTION_SCROLL = 8;
+        static final int ACTION_DISMISS = 16;
+
         final float x, y, w, h;
         final int role;
-        final String label, testID;
-        final boolean selected;
+        final String id, label, hint, testID;
+        final float value, min, max, step;
+        final String valueText;
+        final boolean selected, disabled, busy;
+        final int expanded, checked, live, actions;
 
-        Part(float x, float y, float w, float h, int role, String label, String testID, boolean selected) {
+        Part(float x, float y, float w, float h, int role, String id, String label, String hint, String testID,
+                float value, float min, float max, float step, String valueText,
+                boolean selected, boolean disabled, boolean busy, int expanded, int checked, int live, int actions) {
             this.x = x;
             this.y = y;
             this.w = w;
             this.h = h;
             this.role = role;
-            this.label = label;
-            this.testID = testID;
+            this.id = id != null ? id : "";
+            this.label = label != null ? label : "";
+            this.hint = hint != null ? hint : "";
+            this.testID = testID != null ? testID : "";
+            this.value = value;
+            this.min = min;
+            this.max = max;
+            this.step = step;
+            this.valueText = valueText != null ? valueText : "";
             this.selected = selected;
+            this.disabled = disabled;
+            this.busy = busy;
+            this.expanded = expanded;
+            this.checked = checked;
+            this.live = live;
+            this.actions = actions;
+        }
+
+        String nodeID() {
+            return !id.isEmpty() ? id : testID;
+        }
+
+        boolean hasRange() {
+            return max > min;
+        }
+
+        String liveText() {
+            String val = valueText;
+            if (val.isEmpty() && hasRange()) {
+                val = Float.toString(value);
+            }
+            if (!label.isEmpty() && !val.isEmpty()) return label + ", " + val;
+            if (!label.isEmpty()) return label;
+            return val.trim();
         }
     }
 
@@ -84,12 +126,21 @@ class CanvasNode extends View {
         boolean pressAt(float rawX, float rawY);
     }
 
+    /** Reports an assistive-technology action performed on a canvas node. */
+    interface ActionListener {
+        boolean onAction(String nodeID, String action, float value, boolean hasValue);
+    }
+
     private byte[] ops;
     private int[] offsets = new int[0];
     private boolean[] colors = new boolean[0];
     private Part[] parts = new Part[0];
     Presser presser;
+    ActionListener actionListener;
+    String[] spoken;
+    boolean handlesActions;
     private int hovered = -1;
+    private int focusedPart = -1;
     /** Stepped raster scale (>1 when inside a scaled view or zooming scroll). */
     private float rasterScale = 1f;
     /** Canvas.ResolutionScale, in (0, 1], which multiplies rasterScale, and whether its pixels stretch smoothly. */
@@ -97,6 +148,12 @@ class CanvasNode extends View {
     private boolean smooth = true;
     private Bitmap backing;
     private boolean backingDirty = true;
+    private boolean fullRedraw = true;
+    /** Snapshot of ops as currently painted into backing, for partial redraw damage scans. */
+    private byte[] drawnOps;
+    /** Cached pixel clip from patch() for the next onDraw() at (pendingClipW, pendingClipH), or null. */
+    private CanvasDamage.PixelRect pendingClip;
+    private int pendingClipW, pendingClipH;
     private final Rect backingDst = new Rect();
     private final Paint backingPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
@@ -108,12 +165,19 @@ class CanvasNode extends View {
         return rasterScale;
     }
 
+    private boolean usesBacking(int w, int h, float eff) {
+        if (eff != 1f) return true;
+        return offsets.length > 0
+                && w <= RasterScale.MAX_SIDE
+                && h <= RasterScale.MAX_SIDE
+                && (long) w * h <= RasterScale.MAX_PIXELS;
+    }
+
     void setRasterScale(float scale) {
         float next = scale > 1f ? scale : 1f;
         if (next == rasterScale) return;
         rasterScale = next;
-        backingDirty = true;
-        if (rasterScale <= 1f && resolution >= 1f) releaseBacking();
+        if (rasterScale <= 1f && resolution >= 1f && offsets.length == 0) releaseBacking();
         invalidate();
     }
 
@@ -124,7 +188,7 @@ class CanvasNode extends View {
         resolution = next;
         this.smooth = smooth;
         backingPaint.setFilterBitmap(smooth || next >= 1f);
-        if (rasterScale <= 1f && resolution >= 1f) releaseBacking();
+        if (rasterScale <= 1f && resolution >= 1f && offsets.length == 0) releaseBacking();
         invalidate();
     }
 
@@ -134,11 +198,27 @@ class CanvasNode extends View {
             backing = null;
         }
         backingDirty = true;
+        fullRedraw = true;
+        drawnOps = null;
+        pendingClip = null;
+    }
+
+    private void snapshotDrawnOps() {
+        if (ops == null) {
+            drawnOps = null;
+            return;
+        }
+        if (drawnOps == null || drawnOps.length != ops.length) {
+            drawnOps = new byte[ops.length];
+        }
+        System.arraycopy(ops, 0, drawnOps, 0, ops.length);
     }
 
     @Override
     public void invalidate() {
         backingDirty = true;
+        fullRedraw = true;
+        pendingClip = null;
         super.invalidate();
     }
 
@@ -146,6 +226,9 @@ class CanvasNode extends View {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         backingDirty = true;
+        fullRedraw = true;
+        drawnOps = null;
+        pendingClip = null;
     }
 
     @Override
@@ -185,29 +268,94 @@ class CanvasNode extends View {
         this.ops = ops;
         this.offsets = offsets;
         this.colors = colors;
-        boolean changed = parts.length != this.parts.length;
+        drawnOps = null;
+        if (ops == null || ops.length == 0 || (rasterScale <= 1f && resolution >= 1f && offsets.length == 0)) {
+            releaseBacking();
+        }
+        Part[] prev = this.parts;
+        boolean changed = parts.length != prev.length;
         this.parts = parts;
+        if (focusedPart >= parts.length) focusedPart = -1;
         if (changed) {
             setImportantForAccessibility(parts.length > 0 ? IMPORTANT_FOR_ACCESSIBILITY_YES
                     : IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         }
+        announceLiveParts(prev, parts);
         if (parts.length > 0) sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         invalidate();
     }
 
-    /** Writes the values of the bound nodes into the ops and draws again. */
+    /** Writes the values of the bound nodes into the ops and redraws only the damaged area when safe. */
     void patch(double[] nums, int[] cols) {
         if (ops == null) return;
         ByteBuffer b = ByteBuffer.wrap(ops);
+        boolean mutated = false;
         for (int i = 0; i < offsets.length && i < nums.length; i++) {
-            if (offsets[i] < 0 || offsets[i] + 4 > ops.length) continue;
+            int at = offsets[i];
+            if (at < 0 || at + 4 > ops.length) continue;
             if (colors[i]) {
-                b.putInt(offsets[i], cols[i]);
+                int next = cols[i];
+                if (b.getInt(at) != next) {
+                    b.putInt(at, next);
+                    mutated = true;
+                }
             } else {
-                b.putFloat(offsets[i], (float) nums[i]);
+                float next = (float) nums[i];
+                if (Float.floatToRawIntBits(b.getFloat(at)) != Float.floatToRawIntBits(next)) {
+                    b.putFloat(at, next);
+                    mutated = true;
+                }
             }
         }
-        invalidate();
+        if (!mutated && !backingDirty) return;
+        if (fullRedraw || backing == null || drawnOps == null || drawnOps.length != ops.length) {
+            backingDirty = true;
+            pendingClip = null;
+            super.invalidate();
+            return;
+        }
+        if (backingDirty) {
+            // Another patch arrived before onDraw consumed the previous one:
+            // let onDraw scan once from drawnOps to the latest ops.
+            pendingClip = null;
+            return;
+        }
+        int w = getWidth(), h = getHeight();
+        if (w <= 0 || h <= 0) {
+            backingDirty = true;
+            fullRedraw = true;
+            pendingClip = null;
+            super.invalidate();
+            return;
+        }
+        CanvasDamage.Result dmg = CanvasDamage.scan(drawnOps, ops);
+        if (!dmg.bounded) {
+            backingDirty = true;
+            fullRedraw = true;
+            pendingClip = null;
+            super.invalidate();
+            return;
+        }
+        if (dmg.empty) {
+            snapshotDrawnOps();
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        float eff = RasterScale.canvasScale(w, h, rasterScale, resolution);
+        int bw = eff != 1f ? RasterScale.scaledPixels(w, eff) : w;
+        int bh = eff != 1f ? RasterScale.scaledPixels(h, eff) : h;
+        float sx = density * ((float) bw / w);
+        float sy = density * ((float) bh / h);
+        CanvasDamage.PixelRect clip = CanvasDamage.pixelClip(dmg, sx, sy, bw, bh);
+        if (clip == null) {
+            snapshotDrawnOps();
+            return;
+        }
+        pendingClip = clip;
+        pendingClipW = bw;
+        pendingClipH = bh;
+        backingDirty = true;
+        super.invalidate();
     }
 
     @Override
@@ -217,28 +365,70 @@ class CanvasNode extends View {
         if (w <= 0 || h <= 0) return;
         float density = getResources().getDisplayMetrics().density;
         float eff = RasterScale.canvasScale(w, h, rasterScale, resolution);
-        if (eff != 1f) {
-            int bw = RasterScale.scaledPixels(w, eff);
-            int bh = RasterScale.scaledPixels(h, eff);
+        if (usesBacking(w, h, eff)) {
+            int bw = eff != 1f ? RasterScale.scaledPixels(w, eff) : w;
+            int bh = eff != 1f ? RasterScale.scaledPixels(h, eff) : h;
             if (backing == null || backing.getWidth() != bw || backing.getHeight() != bh) {
                 releaseBacking();
                 backing = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
             }
             if (backingDirty) {
-                backing.eraseColor(Color.TRANSPARENT);
-                Canvas bmCanvas = new Canvas(backing);
-                bmCanvas.scale(density * ((float) bw / w), density * ((float) bh / h));
-                new Player(bmCanvas, w / density, h / density, pictures, pixels).play(ByteBuffer.wrap(ops));
-                backingDirty = false;
+                updateBacking(w, h, bw, bh, density);
             }
             backingDst.set(0, 0, w, h);
             canvas.drawBitmap(backing, null, backingDst, backingPaint);
             return;
         }
+        releaseBacking();
         int layer = canvas.saveLayer(0, 0, w, h, null);
         canvas.scale(density, density);
         new Player(canvas, w / density, h / density, pictures, pixels).play(ByteBuffer.wrap(ops));
         canvas.restoreToCount(layer);
+    }
+
+    private void updateBacking(int w, int h, int bw, int bh, float density) {
+        float sx = density * ((float) bw / w);
+        float sy = density * ((float) bh / h);
+        CanvasDamage.PixelRect clip = null;
+        if (!fullRedraw && drawnOps != null && drawnOps.length == ops.length) {
+            if (pendingClip != null && pendingClipW == bw && pendingClipH == bh) {
+                clip = pendingClip;
+            } else {
+                CanvasDamage.Result dmg = CanvasDamage.scan(drawnOps, ops);
+                if (dmg.bounded) {
+                    if (dmg.empty) {
+                        snapshotDrawnOps();
+                        backingDirty = false;
+                        pendingClip = null;
+                        return;
+                    }
+                    clip = CanvasDamage.pixelClip(dmg, sx, sy, bw, bh);
+                    if (clip == null) {
+                        snapshotDrawnOps();
+                        backingDirty = false;
+                        pendingClip = null;
+                        return;
+                    }
+                }
+            }
+        }
+        Canvas bmCanvas = new Canvas(backing);
+        if (clip != null) {
+            int save = bmCanvas.save();
+            bmCanvas.clipRect(clip.left, clip.top, clip.right, clip.bottom);
+            bmCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+            bmCanvas.scale(sx, sy);
+            new Player(bmCanvas, w / density, h / density, pictures, pixels).play(ByteBuffer.wrap(ops));
+            bmCanvas.restoreToCount(save);
+        } else {
+            backing.eraseColor(Color.TRANSPARENT);
+            bmCanvas.scale(sx, sy);
+            new Player(bmCanvas, w / density, h / density, pictures, pixels).play(ByteBuffer.wrap(ops));
+        }
+        snapshotDrawnOps();
+        backingDirty = false;
+        fullRedraw = false;
+        pendingClip = null;
     }
 
     /** Replays a static drawing, also used by the tab bar's SVG icons. */
@@ -284,6 +474,44 @@ class CanvasNode extends View {
         if (getParent() != null) getParent().requestSendAccessibilityEvent(this, e);
     }
 
+    /** Moves TalkBack accessibility focus to the named canvas part, if present. */
+    void focusPart(String nodeID) {
+        if (nodeID == null || nodeID.isEmpty()) return;
+        for (int i = 0; i < parts.length; i++) {
+            if (nodeID.equals(parts[i].nodeID())) {
+                focusedPart = i;
+                sendPartEvent(i, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+                return;
+            }
+        }
+    }
+
+    private void announceLiveParts(Part[] prev, Part[] next) {
+        if (prev == null || prev.length == 0 || next == null || next.length == 0) return;
+        Map<String, String> byID = new HashMap<>();
+        for (Part p : prev) {
+            String key = p.nodeID();
+            if (!key.isEmpty()) byID.put(key, p.liveText());
+        }
+        for (int i = 0; i < next.length; i++) {
+            Part p = next[i];
+            if (p.live == 0) continue;
+            String text = p.liveText();
+            if (text.isEmpty()) continue;
+            String old = null;
+            String key = p.nodeID();
+            if (!key.isEmpty()) {
+                old = byID.get(key);
+            } else if (i < prev.length && prev[i].nodeID().isEmpty()) {
+                old = prev[i].liveText();
+            }
+            if (old != null && !old.equals(text)) {
+                sendPartEvent(i, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+                announceForAccessibility(text);
+            }
+        }
+    }
+
     private final AccessibilityNodeProvider provider = new AccessibilityNodeProvider() {
         @Override
         public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
@@ -299,20 +527,60 @@ class CanvasNode extends View {
             AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(CanvasNode.this, id);
             info.setParent(CanvasNode.this);
             info.setPackageName(getContext().getPackageName());
-            info.setEnabled(true);
+            info.setEnabled(!p.disabled);
             info.setVisibleToUser(true);
             info.setContentDescription(p.label.isEmpty() ? null : p.label);
             info.setSelected(p.selected);
-            if (!p.testID.isEmpty()) info.setViewIdResourceName(p.testID);
-            switch (p.role) {
-                case Protocol.ROLE_BUTTON: info.setClassName("android.widget.Button"); break;
-                case Protocol.ROLE_IMAGE: info.setClassName("android.widget.ImageView"); break;
-                case Protocol.ROLE_TEXT: info.setClassName("android.widget.TextView"); break;
-                case Protocol.ROLE_HEADER: info.setHeading(true); break;
-                default: break;
+            String resID = !p.testID.isEmpty() ? p.testID : p.id;
+            if (!resID.isEmpty()) info.setViewIdResourceName(resID);
+            if (!p.hint.isEmpty() && Build.VERSION.SDK_INT >= 26) info.setHintText(p.hint);
+            Accessibility.Description d = Accessibility.describe(
+                    p.role, false, null, p.checked == 2, p.checked == 3, false, p.busy,
+                    p.expanded != 0, p.expanded == 2, 0, p.valueText, spoken);
+            if (d.className != null) info.setClassName(d.className);
+            if (d.heading && Build.VERSION.SDK_INT >= 28) info.setHeading(true);
+            if (d.roleDescription != null) {
+                info.getExtras().putCharSequence("AccessibilityNodeInfo.roleDescription", d.roleDescription);
             }
-            info.setClickable(true);
-            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+            if (d.checkable || p.checked != 0) {
+                info.setCheckable(true);
+                info.setChecked(p.checked == 2);
+            }
+            if (p.hasRange()) {
+                info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(
+                        AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, p.min, p.max, p.value));
+            }
+            if (d.stateDescription != null && Build.VERSION.SDK_INT >= 30) {
+                info.setStateDescription(d.stateDescription);
+            }
+            if (p.live == 1) info.setLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            else if (p.live == 2) info.setLiveRegion(ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
+            if (focusedPart == id) {
+                info.setAccessibilityFocused(true);
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+            } else {
+                info.setAccessibilityFocused(false);
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
+            }
+            if (!p.disabled) {
+                if ((p.actions & Part.ACTION_ACTIVATE) != 0 || (!handlesActions && presser != null)) {
+                    info.setClickable(true);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+                }
+                if ((p.actions & (Part.ACTION_INCREMENT | Part.ACTION_SCROLL)) != 0) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+                }
+                if ((p.actions & (Part.ACTION_DECREMENT | Part.ACTION_SCROLL)) != 0) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+                }
+                if (p.hasRange() && (p.actions & (Part.ACTION_INCREMENT | Part.ACTION_DECREMENT)) != 0
+                        && Build.VERSION.SDK_INT >= 24) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS);
+                }
+                if ((p.actions & Part.ACTION_DISMISS) != 0) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS);
+                }
+            }
             Rect parent = new Rect((int) (p.x * density), (int) (p.y * density), (int) ((p.x + p.w) * density),
                     (int) ((p.y + p.h) * density));
             info.setBoundsInParent(parent);
@@ -326,14 +594,70 @@ class CanvasNode extends View {
         @Override
         public boolean performAction(int id, int action, Bundle arguments) {
             if (id == View.NO_ID) return performAccessibilityAction(action, arguments);
-            if (id < 0 || id >= parts.length || action != AccessibilityNodeInfo.ACTION_CLICK || presser == null) {
+            if (id < 0 || id >= parts.length) return false;
+            if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
+                focusedPart = id;
+                sendPartEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+                return true;
+            }
+            if (action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) {
+                if (focusedPart == id) {
+                    focusedPart = -1;
+                    sendPartEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+                    return true;
+                }
                 return false;
             }
             Part p = parts[id];
-            float density = getResources().getDisplayMetrics().density;
-            int[] at = new int[2];
-            getLocationOnScreen(at);
-            return presser.pressAt(at[0] + (p.x + p.w / 2) * density, at[1] + (p.y + p.h / 2) * density);
+            if (p.disabled) return false;
+            if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                if (handlesActions && (p.actions & Part.ACTION_ACTIVATE) != 0 && actionListener != null) {
+                    return actionListener.onAction(p.nodeID(), "activate", 0f, false);
+                }
+                if (presser == null) return false;
+                float density = getResources().getDisplayMetrics().density;
+                int[] at = new int[2];
+                getLocationOnScreen(at);
+                return presser.pressAt(at[0] + (p.x + p.w / 2) * density, at[1] + (p.y + p.h / 2) * density);
+            }
+            if (!handlesActions || actionListener == null) return false;
+            if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+                if ((p.actions & Part.ACTION_INCREMENT) != 0) {
+                    return actionListener.onAction(p.nodeID(), "increment", 0f, false);
+                }
+                if ((p.actions & Part.ACTION_SCROLL) != 0) {
+                    return actionListener.onAction(p.nodeID(), "scroll", 0f, false);
+                }
+                return false;
+            }
+            if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+                if ((p.actions & Part.ACTION_DECREMENT) != 0) {
+                    return actionListener.onAction(p.nodeID(), "decrement", 0f, false);
+                }
+                if ((p.actions & Part.ACTION_SCROLL) != 0) {
+                    return actionListener.onAction(p.nodeID(), "scroll", 0f, false);
+                }
+                return false;
+            }
+            if (action == AccessibilityNodeInfo.ACTION_DISMISS) {
+                if ((p.actions & Part.ACTION_DISMISS) != 0) {
+                    return actionListener.onAction(p.nodeID(), "dismiss", 0f, false);
+                }
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 24
+                    && action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId()
+                    && arguments != null && arguments.containsKey(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE)) {
+                float target = arguments.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, p.value);
+                if (target > p.value && (p.actions & Part.ACTION_INCREMENT) != 0) {
+                    return actionListener.onAction(p.nodeID(), "increment", target, true);
+                }
+                if (target < p.value && (p.actions & Part.ACTION_DECREMENT) != 0) {
+                    return actionListener.onAction(p.nodeID(), "decrement", target, true);
+                }
+                return false;
+            }
+            return false;
         }
     };
 
@@ -859,8 +1183,29 @@ class CanvasNode extends View {
             }
         }
 
+        /** Whether source-over painting at zero alpha cannot change any pixel (its shadow included). */
+        private boolean transparent() {
+            return state.composite == SOURCE_OVER && state.alpha <= 0f;
+        }
+
+        /** Whether painting with color or gradient cannot change any pixel. */
+        private boolean unseen(int color, Gradient g) {
+            if (transparent()) return true;
+            if (state.composite != SOURCE_OVER) return false;
+            if (Color.alpha(state.shadowColor) != 0
+                    && (state.shadowX != 0 || state.shadowY != 0 || state.shadowBlur != 0)) {
+                return false;
+            }
+            if (g == null) return Color.alpha(color) == 0;
+            for (int c : g.colors) {
+                if (Color.alpha(c) != 0) return false;
+            }
+            return true;
+        }
+
         /** Fills the path, built in the canvas's points, in which the gradient is mapped by the transform. */
         private void fill() {
+            if (unseen(state.fill, state.fillGradient)) return;
             if (!paintWith(state.fill, state.fillGradient, state.ctm)) return;
             paint.setStyle(Paint.Style.FILL);
             draw(() -> canvas.drawPath(path, paint), false);
@@ -868,6 +1213,7 @@ class CanvasNode extends View {
 
         /** Strokes the path in the transform, as the web's canvas does: its width in the drawing's units. */
         private void stroke() {
+            if (unseen(state.stroke, state.strokeGradient)) return;
             Matrix inv = new Matrix();
             if (!state.ctm.invert(inv)) return;
             if (!paintWith(state.stroke, state.strokeGradient, new Matrix())) return;
@@ -895,8 +1241,18 @@ class CanvasNode extends View {
             String family = string(b);
             float size = b.getFloat();
             int weight = b.getShort() & 0xffff;
-            boolean italic = b.get() != 0;
-            String features = Text.features(b.get() & 0xff);
+            int flags = b.get() & 0xff;
+            boolean italic = (flags & 1) != 0;
+            boolean hasAxes = (flags & 2) != 0;
+            boolean hasFeatures = (flags & 4) != 0;
+            int variant = b.get() & 0xff;
+            String variations = hasAxes ? string(b) : null;
+            if (variations != null && variations.isEmpty()) variations = null;
+            String features = hasFeatures ? string(b) : Text.features(variant);
+            if (features != null && features.isEmpty()) features = null;
+            if (unseen(stroke ? state.stroke : state.fill, stroke ? state.strokeGradient : state.fillGradient)) {
+                return;
+            }
             if (stroke) {
                 if (!paintWith(state.stroke, state.strokeGradient, new Matrix())) return;
                 strokeStyle();
@@ -904,10 +1260,11 @@ class CanvasNode extends View {
                 if (!paintWith(state.fill, state.fillGradient, new Matrix())) return;
                 paint.setStyle(Paint.Style.FILL);
             }
-            paint.setTypeface(Text.typeface(family, weight, italic));
+            paint.setTypeface(Text.typeface(family, weight, italic, variations));
             paint.setTextSize(size);
             paint.setFlags(paint.getFlags() | Paint.LINEAR_TEXT_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
             paint.setFontFeatureSettings(features);
+            if (Build.VERSION.SDK_INT >= 26) paint.setFontVariationSettings(variations);
             canvas.save();
             canvas.concat(state.ctm);
             draw(() -> canvas.drawText(text, x, y, paint), true);
@@ -922,6 +1279,7 @@ class CanvasNode extends View {
             byte flags = b.get();
             boolean nearest = (flags & 1) != 0, tinted = (flags & 2) != 0;
             int tint = tinted ? Text.argb(b.getInt()) : 0;
+            if (transparent()) return;
             if (pixels.containsKey(key)) {
                 Picture picture = pixels.get(key);
                 if (picture != null) image(picture, x, y, w, h, sx, sy, sw, sh, nearest, tinted, tint);
@@ -962,6 +1320,10 @@ class CanvasNode extends View {
             boolean nearest = b.get() != 0;
             int count = b.getInt();
             int end = b.position() + count * 20;
+            if (transparent()) {
+                b.position(end);
+                return;
+            }
             if (pixels.containsKey(key)) {
                 Picture picture = pixels.get(key);
                 if (picture != null) vertices(b, count, picture, nearest);
@@ -1001,7 +1363,7 @@ class CanvasNode extends View {
             int count = ops.getInt();
             ByteBuffer sprites = ops.slice();
             ops.position(ops.position() + count * AtlasMesh.SPRITE_BYTES);
-            if (count == 0) return;
+            if (count == 0 || transparent()) return;
             if (pixels.containsKey(key)) {
                 Picture picture = pixels.get(key);
                 if (picture != null) atlas(picture, sprites, count, nearest);

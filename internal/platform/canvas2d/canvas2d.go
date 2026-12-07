@@ -23,7 +23,8 @@ var (
 // Player plays a drawing into a 2D context, which draws as NSGo's: the
 // context already does what the ops say, so most map one to one.
 type Player struct {
-	Ctx js.Value
+	Ctx     js.Value
+	Drawing *driver.Drawing
 	// Ratio is the canvas's pixels per point, and Size its diagonal in
 	// points, which repeating gradients cover.
 	Ratio, Size float64
@@ -314,11 +315,12 @@ func (p *Player) repeat(g *driver.CanvasGradient, x1, y1, x2, y2 float64) (float
 
 // image draws op's image once it has loaded.
 func (p *Player) image(op *driver.DrawOp) {
-	if op.Image == nil {
+	imgSrc := p.Drawing.Image(op)
+	if imgSrc == nil {
 		return
 	}
 	tinted := op.Tinted && op.Color != 0xffffffff
-	img, density, ok := p.Image(*op.Image, tinted)
+	img, density, ok := p.Image(*imgSrc, tinted)
 	if !ok {
 		return
 	}
@@ -373,7 +375,7 @@ func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color) (canvas 
 	}
 	ctx.Call("drawImage", img, 0, 0, w, h)
 	data := ctx.Call("getImageData", 0, 0, w, h)
-	buf := data.Get("data")
+	buf := pixelBytes(data.Get("data"))
 	pixels := make([]byte, buf.Length())
 	js.CopyBytesToGo(pixels, buf)
 	driver.TintImagePixels(pixels, pixels, tint, false, false)
@@ -387,8 +389,19 @@ func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color) (canvas 
 // font-variant-numeric, so tabular figures are drawn one by one, each
 // centered in the widest figure's advance, which is the width a font's
 // tabular figures share.
+func hasTabularNums(f driver.Font) bool {
+	if v, ok := f.Features["tnum"]; ok {
+		return v != 0
+	}
+	return f.Variant&driver.FontTabularNums != 0
+}
+
 func drawText(ctx js.Value, method string, op *driver.DrawOp, x, y float64) {
-	if op.Font.Variant&driver.FontTabularNums == 0 || !strings.ContainsAny(op.Text, "0123456789") {
+	if op.TextRendering == driver.TextRenderingGeometricPrecision {
+		ctx.Set("textRendering", "geometricPrecision")
+		defer ctx.Set("textRendering", "auto")
+	}
+	if !hasTabularNums(op.Font) || !strings.ContainsAny(op.Text, "0123456789") {
 		ctx.Call(method, op.Text, x, y)
 		return
 	}

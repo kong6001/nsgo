@@ -81,7 +81,25 @@ base.Slider{
 }
 ```
 
-`Min`、`Max` 和 `Step` 是响应式的 getter：改变它们的信号会更新已挂载的滑块及其无障碍范围，拖动中也一样。`Axis` 让它垂直，`Inverted` 把最小值放到另一端，`base.Progress` 的这两个字段也一样；`Marks` 在指示器上放置你自己的刻度，`OnChangeEnd` 在拖动停止时报告一次值。
+`Min`、`Max` 和 `Step` 是响应式的 getter：改变它们的信号会更新已挂载的滑块及其无障碍范围，拖动中也一样。`Axis` 让它垂直，`Inverted` 把最小值放到另一端，`base.Progress` 的这两个字段也一样；`Marks` 在指示器上放置你自己的刻度，`OnChangeEnd` 在拖动停止时报告一次值。受控滑块在拖动中也跟随 `Value`，应用拦下或改写的值会立即显示；Page Up、Page Down 和 Shift 加方向键按范围的十分之一移动它。
+
+## Rating
+
+`base.Rating` 是没有外观的星级评分：你在 `Star` 里按每颗星的填充比例（0 到 1）绘制它，比例跟随分数或指针预览的分数。
+
+```go
+base.Rating{
+	Value:    score.Get,
+	OnChange: score.Set,
+	Half:     true,
+	Label:    "评分",
+	Star: func(i int, fill func() float64) core.Node {
+		return core.Icon{SVGFunc: func() *core.SVG { return starOf(fill()) }}
+	},
+}
+```
+
+按一颗星给出它的分数，设置 `Half` 时按到哪一半给出半星；再按当前分数会清除它，除非设置了 `NoClear`。它是一个可调节的 Tab 停靠点，响应方向键、Home 和 End，用 `ValueText` 朗读，默认是“3.5 星（满分 5 星）”；`Readonly` 的评分是以这段文字命名的图片。每颗星的视图在全满时是 `checked:`，部分填充时是 `indeterminate:`，指针预览时带 `data-preview:`。
 
 ## Select
 
@@ -121,7 +139,7 @@ base.Tabs{Label: "分区", IndicatorStyle: core.Style{Height: core.Pt(2), Backgr
 
 `base.Dialog` 接受背景、图层和弹出层的样式、一个 `Animation` 或 `TransitionShader`，以及你的子元素。`Open`、`DefaultOpen` 和 `OnOpenChange` 控制它；`OnOpen`、`OnClose` 和 `OnCancel` 报告发生了什么。`OnConfirm` 是默认操作：Return 执行它，然后以 `ReasonSelect` 关闭对话框；键盘焦点在自己接收 Return 的按钮或输入框上，或上方另有模态层时除外。`Role` 和 `AccessibilityDescription` 决定屏幕阅读器读出的内容，确认框用 `RoleAlertDialog`。`NoCloseOnSwipe` 让 iOS 的滑动不关闭它，`Presentation` 选择 iOS 的呈现方式，`StatusBar` 在打开期间改变状态栏。
 
-`base.Sheet` 是任意一侧的面板，带背景和你的内容；设置 `CloseOnSwipe` 后，底部 sheet 跟随向下拖动，超过阈值后关闭。它和 `base.Dialog` 一样接受 `OnConfirm`、`Role` 和 `AccessibilityDescription`。`base.ShowAlertDialog` 显示系统的警告框或操作表，按钮按角色区分：
+`base.Sheet` 是任意一侧的面板，带背景和你的内容；设置 `CloseOnSwipe` 后，底部 sheet 跟随向下拖动，超过阈值后关闭。它和 `base.Dialog` 一样接受 `OnConfirm`、`Role` 和 `AccessibilityDescription`。`base.Popover` 接受用于触发器的 `Disabled`，以及返回 false 即保持关闭的 `OnPress`。`base.ShowAlertDialog` 显示系统的警告框或操作表，按钮按角色区分：
 
 ```go
 base.ShowAlertDialog(cx, base.AlertDialog{

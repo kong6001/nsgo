@@ -690,6 +690,12 @@ const (
 	textMenusClosed
 	textSystemEnvironment
 	textSystemUpdatesWhenTheWindowInsets
+	textSystemBattery
+	textSystemBatteryDescription
+	textSystemBatteryCharging
+	textSystemBatteryFull
+	textSystemBatteryUnplugged
+	textSystemBatteryUnknown
 	textSystemLive
 	textSystemWindow
 	textSystemKeyboard
@@ -1341,6 +1347,14 @@ const (
 	textCanvasALoop
 	textCanvasPaths
 	textCanvasSvgPathDataParsedBy
+	textCanvasMeasuringPaths
+	textCanvasLengthPointTrimSegments
+	textCanvasMeasuredPaths
+	textCanvasPlay
+	textCanvasPause
+	textCanvasProgress
+	textCanvasLength
+	textCanvasPoint
 	textCanvasCompositing
 	textCanvasClipShadowDestinationoutDashes
 	textCanvasClippedImage
@@ -1807,7 +1821,6 @@ const (
 	textStocksPriceRanges
 	textStocksResumeTheMarket
 	textStocksPauseTheMarket
-	textStocksRefreshRate
 	textStocksOrderTicket
 	textStocksPrice2
 	textStocksAvg
@@ -3012,6 +3025,12 @@ var keyOfText = [numTexts]string{
 	"menusClosed",
 	"systemEnvironment",
 	"systemUpdatesWhenTheWindowInsets",
+	"systemBattery",
+	"systemBatteryDescription",
+	"systemBatteryCharging",
+	"systemBatteryFull",
+	"systemBatteryUnplugged",
+	"systemBatteryUnknown",
 	"systemLive",
 	"systemWindow",
 	"systemKeyboard",
@@ -3663,6 +3682,14 @@ var keyOfText = [numTexts]string{
 	"canvasALoop",
 	"canvasPaths",
 	"canvasSvgPathDataParsedBy",
+	"canvasMeasuringPaths",
+	"canvasLengthPointTrimSegments",
+	"canvasMeasuredPaths",
+	"canvasPlay",
+	"canvasPause",
+	"canvasProgress",
+	"canvasLength",
+	"canvasPoint",
 	"canvasCompositing",
 	"canvasClipShadowDestinationoutDashes",
 	"canvasClippedImage",
@@ -4129,7 +4156,6 @@ var keyOfText = [numTexts]string{
 	"stocksPriceRanges",
 	"stocksResumeTheMarket",
 	"stocksPauseTheMarket",
-	"stocksRefreshRate",
 	"stocksOrderTicket",
 	"stocksPrice2",
 	"stocksAvg",
@@ -5332,6 +5358,12 @@ var textsEn = i18n.NewTexts(""+
 	"closed"+
 	"Environment"+
 	"Updates when the window, insets or keyboard change"+
+	"Battery"+
+	"The device's charge and charging state, from the system"+
+	"Charging"+
+	"Full"+
+	"On battery"+
+	"Unknown"+
 	"Live"+
 	"Window"+
 	"Keyboard"+
@@ -5983,6 +6015,14 @@ var textsEn = i18n.NewTexts(""+
 	"A loop"+
 	"Paths"+
 	"SVG path data, parsed by core"+
+	"Measuring paths"+
+	"Length, a point and its tangent, trims and segments"+
+	"A wave drawn on with an arrow along it, and a part running around a rounded rectangle"+
+	"Play"+
+	"Pause"+
+	"Progress"+
+	"Length"+
+	"Point and tangent"+
 	"Compositing"+
 	"Clip, shadow, DestinationOut, dashes"+
 	"Clipped image"+
@@ -6449,7 +6489,6 @@ var textsEn = i18n.NewTexts(""+
 	"Price ranges"+
 	"Resume the market"+
 	"Pause the market"+
-	"Refresh rate"+
 	"Order ticket"+
 	"Price"+
 	"Avg"+
@@ -7649,6 +7688,12 @@ var textsEn = i18n.NewTexts(""+
 		6,
 		11,
 		50,
+		7,
+		55,
+		8,
+		4,
+		10,
+		7,
 		4,
 		6,
 		8,
@@ -8300,6 +8345,14 @@ var textsEn = i18n.NewTexts(""+
 		6,
 		5,
 		29,
+		15,
+		51,
+		85,
+		4,
+		5,
+		8,
+		6,
+		17,
 		11,
 		36,
 		13,
@@ -8766,7 +8819,6 @@ var textsEn = i18n.NewTexts(""+
 		12,
 		17,
 		16,
-		12,
 		12,
 		5,
 		3,
@@ -9969,6 +10021,12 @@ var textsZhHans = i18n.NewTexts(""+
 	"已关闭"+
 	"环境"+
 	"窗口、边距或键盘变化时更新"+
+	"电池"+
+	"系统报告的电量与充电状态"+
+	"充电中"+
+	"已充满"+
+	"使用电池"+
+	"未知"+
 	"实时"+
 	"窗口"+
 	"键盘"+
@@ -10620,6 +10678,14 @@ var textsZhHans = i18n.NewTexts(""+
 	"一个循环"+
 	"路径"+
 	"SVG 路径数据，由 core 解析"+
+	"测量路径"+
+	"长度、某点及切线、裁剪和段"+
+	"一条逐渐描出、箭头沿其移动的波浪线，和绕圆角矩形转动的一段"+
+	"播放"+
+	"暂停"+
+	"进度"+
+	"长度"+
+	"点和切线"+
 	"合成"+
 	"裁剪、阴影、DestinationOut、虚线"+
 	"裁剪的图片"+
@@ -11086,7 +11152,6 @@ var textsZhHans = i18n.NewTexts(""+
 	"价格区间"+
 	"恢复行情"+
 	"暂停行情"+
-	"刷新频率"+
 	"下单"+
 	"价格"+
 	"均价"+
@@ -12287,6 +12352,12 @@ var textsZhHans = i18n.NewTexts(""+
 		6,
 		39,
 		6,
+		36,
+		9,
+		9,
+		12,
+		6,
+		6,
 		6,
 		6,
 		12,
@@ -12937,6 +13008,14 @@ var textsZhHans = i18n.NewTexts(""+
 		12,
 		6,
 		34,
+		12,
+		39,
+		87,
+		6,
+		6,
+		6,
+		6,
+		12,
 		6,
 		41,
 		15,
@@ -13400,7 +13479,6 @@ var textsZhHans = i18n.NewTexts(""+
 		7,
 		6,
 		21,
-		12,
 		12,
 		12,
 		12,
@@ -16884,6 +16962,50 @@ func SystemUpdatesWhenTheWindowInsets(cx *core.Scope) string {
 func (msgs Messages) SystemUpdatesWhenTheWindowInsets() string {
 	return msgs.text(textSystemUpdatesWhenTheWindowInsets)
 }
+
+// SystemBattery says "Battery"
+// in the language the app shows under cx.
+func SystemBattery(cx *core.Scope) string { return For(cx).SystemBattery() }
+
+// SystemBattery is the package's SystemBattery in the language of msgs.
+func (msgs Messages) SystemBattery() string { return msgs.text(textSystemBattery) }
+
+// SystemBatteryDescription says "The device's charge and charging state, from the system"
+// in the language the app shows under cx.
+func SystemBatteryDescription(cx *core.Scope) string { return For(cx).SystemBatteryDescription() }
+
+// SystemBatteryDescription is the package's SystemBatteryDescription in the language of msgs.
+func (msgs Messages) SystemBatteryDescription() string {
+	return msgs.text(textSystemBatteryDescription)
+}
+
+// SystemBatteryCharging says "Charging"
+// in the language the app shows under cx.
+func SystemBatteryCharging(cx *core.Scope) string { return For(cx).SystemBatteryCharging() }
+
+// SystemBatteryCharging is the package's SystemBatteryCharging in the language of msgs.
+func (msgs Messages) SystemBatteryCharging() string { return msgs.text(textSystemBatteryCharging) }
+
+// SystemBatteryFull says "Full"
+// in the language the app shows under cx.
+func SystemBatteryFull(cx *core.Scope) string { return For(cx).SystemBatteryFull() }
+
+// SystemBatteryFull is the package's SystemBatteryFull in the language of msgs.
+func (msgs Messages) SystemBatteryFull() string { return msgs.text(textSystemBatteryFull) }
+
+// SystemBatteryUnplugged says "On battery"
+// in the language the app shows under cx.
+func SystemBatteryUnplugged(cx *core.Scope) string { return For(cx).SystemBatteryUnplugged() }
+
+// SystemBatteryUnplugged is the package's SystemBatteryUnplugged in the language of msgs.
+func (msgs Messages) SystemBatteryUnplugged() string { return msgs.text(textSystemBatteryUnplugged) }
+
+// SystemBatteryUnknown says "Unknown"
+// in the language the app shows under cx.
+func SystemBatteryUnknown(cx *core.Scope) string { return For(cx).SystemBatteryUnknown() }
+
+// SystemBatteryUnknown is the package's SystemBatteryUnknown in the language of msgs.
+func (msgs Messages) SystemBatteryUnknown() string { return msgs.text(textSystemBatteryUnknown) }
 
 // SystemLive says "Live"
 // in the language the app shows under cx.
@@ -22372,6 +22494,66 @@ func (msgs Messages) CanvasSvgPathDataParsedBy() string {
 	return msgs.text(textCanvasSvgPathDataParsedBy)
 }
 
+// CanvasMeasuringPaths says "Measuring paths"
+// in the language the app shows under cx.
+func CanvasMeasuringPaths(cx *core.Scope) string { return For(cx).CanvasMeasuringPaths() }
+
+// CanvasMeasuringPaths is the package's CanvasMeasuringPaths in the language of msgs.
+func (msgs Messages) CanvasMeasuringPaths() string { return msgs.text(textCanvasMeasuringPaths) }
+
+// CanvasLengthPointTrimSegments says "Length, a point and its tangent, trims and segments"
+// in the language the app shows under cx.
+func CanvasLengthPointTrimSegments(cx *core.Scope) string {
+	return For(cx).CanvasLengthPointTrimSegments()
+}
+
+// CanvasLengthPointTrimSegments is the package's CanvasLengthPointTrimSegments in the language of msgs.
+func (msgs Messages) CanvasLengthPointTrimSegments() string {
+	return msgs.text(textCanvasLengthPointTrimSegments)
+}
+
+// CanvasMeasuredPaths says "A wave drawn on with an arrow along it, and a part running around a rounded rectangle"
+// in the language the app shows under cx.
+func CanvasMeasuredPaths(cx *core.Scope) string { return For(cx).CanvasMeasuredPaths() }
+
+// CanvasMeasuredPaths is the package's CanvasMeasuredPaths in the language of msgs.
+func (msgs Messages) CanvasMeasuredPaths() string { return msgs.text(textCanvasMeasuredPaths) }
+
+// CanvasPlay says "Play"
+// in the language the app shows under cx.
+func CanvasPlay(cx *core.Scope) string { return For(cx).CanvasPlay() }
+
+// CanvasPlay is the package's CanvasPlay in the language of msgs.
+func (msgs Messages) CanvasPlay() string { return msgs.text(textCanvasPlay) }
+
+// CanvasPause says "Pause"
+// in the language the app shows under cx.
+func CanvasPause(cx *core.Scope) string { return For(cx).CanvasPause() }
+
+// CanvasPause is the package's CanvasPause in the language of msgs.
+func (msgs Messages) CanvasPause() string { return msgs.text(textCanvasPause) }
+
+// CanvasProgress says "Progress"
+// in the language the app shows under cx.
+func CanvasProgress(cx *core.Scope) string { return For(cx).CanvasProgress() }
+
+// CanvasProgress is the package's CanvasProgress in the language of msgs.
+func (msgs Messages) CanvasProgress() string { return msgs.text(textCanvasProgress) }
+
+// CanvasLength says "Length"
+// in the language the app shows under cx.
+func CanvasLength(cx *core.Scope) string { return For(cx).CanvasLength() }
+
+// CanvasLength is the package's CanvasLength in the language of msgs.
+func (msgs Messages) CanvasLength() string { return msgs.text(textCanvasLength) }
+
+// CanvasPoint says "Point and tangent"
+// in the language the app shows under cx.
+func CanvasPoint(cx *core.Scope) string { return For(cx).CanvasPoint() }
+
+// CanvasPoint is the package's CanvasPoint in the language of msgs.
+func (msgs Messages) CanvasPoint() string { return msgs.text(textCanvasPoint) }
+
 // CanvasCompositing says "Compositing"
 // in the language the app shows under cx.
 func CanvasCompositing(cx *core.Scope) string { return For(cx).CanvasCompositing() }
@@ -26488,13 +26670,6 @@ func StocksPauseTheMarket(cx *core.Scope) string { return For(cx).StocksPauseThe
 
 // StocksPauseTheMarket is the package's StocksPauseTheMarket in the language of msgs.
 func (msgs Messages) StocksPauseTheMarket() string { return msgs.text(textStocksPauseTheMarket) }
-
-// StocksRefreshRate says "Refresh rate"
-// in the language the app shows under cx.
-func StocksRefreshRate(cx *core.Scope) string { return For(cx).StocksRefreshRate() }
-
-// StocksRefreshRate is the package's StocksRefreshRate in the language of msgs.
-func (msgs Messages) StocksRefreshRate() string { return msgs.text(textStocksRefreshRate) }
 
 // StocksOrderTicket says "Order ticket"
 // in the language the app shows under cx.

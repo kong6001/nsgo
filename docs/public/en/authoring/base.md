@@ -83,7 +83,25 @@ base.Slider{
 }
 ```
 
-`Min`, `Max` and `Step` are reactive getters: changing their signals updates the mounted slider and its accessible range, including during a drag. `Axis` makes it vertical and `Inverted` puts its minimum at the far end, as `base.Progress`'s do; `Marks` places your own ticks on the indicator, and `OnChangeEnd` reports the value once a drag stops.
+`Min`, `Max` and `Step` are reactive getters: changing their signals updates the mounted slider and its accessible range, including during a drag. `Axis` makes it vertical and `Inverted` puts its minimum at the far end, as `base.Progress`'s do; `Marks` places your own ticks on the indicator, and `OnChangeEnd` reports the value once a drag stops. A controlled slider's thumb follows `Value` during a drag too, so a value the app holds back or rewrites shows at once, and Page Up, Page Down and Shift with an arrow move it a tenth of the range.
+
+## Rating
+
+`base.Rating` is a score in stars with no look: you draw each star in `Star` from how full it is, 0 to 1, following the score or the score the pointer previews.
+
+```go
+base.Rating{
+	Value:    score.Get,
+	OnChange: score.Set,
+	Half:     true,
+	Label:    "Rating",
+	Star: func(i int, fill func() float64) core.Node {
+		return core.Icon{SVGFunc: func() *core.SVG { return starOf(fill()) }}
+	},
+}
+```
+
+A press on a star gives its score, or its half with `Half`, and a press on the score clears it unless `NoClear` is set. It is one adjustable Tab stop for the arrows, Home and End, read with `ValueText`, "3.5 of 5 stars" by default; a `Readonly` rating is an image named by that text. Each star's view is `checked:` when full and `indeterminate:` when part full, with `data-preview:` while the pointer previews.
 
 ## Select
 
@@ -123,7 +141,7 @@ base.Tabs{Label: "Sections", IndicatorStyle: core.Style{Height: core.Pt(2), Back
 
 `base.Dialog` takes its backdrop, layer and popup styles, an `Animation` or a `TransitionShader`, and your children. `Open`, `DefaultOpen` and `OnOpenChange` control it; `OnOpen`, `OnClose` and `OnCancel` report what happened. `OnConfirm` is the default action: Return runs it, unless the keyboard focus is on a button or a field that takes Return itself or another modal covers the dialog, then the dialog closes with `ReasonSelect`. `Role` and `AccessibilityDescription` are what screen readers announce, `RoleAlertDialog` for a confirmation. `NoCloseOnSwipe` keeps iOS's swipe from closing it, `Presentation` chooses the iOS presentation, and `StatusBar` changes the bar while it is open.
 
-`base.Sheet` is a panel at any edge, with a backdrop and your content; with `CloseOnSwipe` a bottom sheet follows a downward drag and closes past a threshold. It takes `OnConfirm`, `Role` and `AccessibilityDescription` as `base.Dialog` does. `base.ShowAlertDialog` shows the system's alert or action sheet with buttons by role:
+`base.Sheet` is a panel at any edge, with a backdrop and your content; with `CloseOnSwipe` a bottom sheet follows a downward drag and closes past a threshold. It takes `OnConfirm`, `Role` and `AccessibilityDescription` as `base.Dialog` does. `base.Popover` takes `Disabled` for its trigger and `OnPress`, which keeps it closed by returning false. `base.ShowAlertDialog` shows the system's alert or action sheet with buttons by role:
 
 ```go
 base.ShowAlertDialog(cx, base.AlertDialog{

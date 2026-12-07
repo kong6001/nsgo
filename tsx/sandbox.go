@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dlclark/regexp2/v2"
 	"github.com/nsgo-dev/nsgo/tsx/internal/js"
 	"github.com/nsgo-dev/nsgo/tsx/pkg"
 	"github.com/nsgo-dev/nsgo/tsx/websrc"
@@ -27,10 +26,8 @@ import (
 
 // Limits are what a bundle may use. Zero time budgets and quotas leave them unlimited.
 type Limits struct {
-	// Load limits the entry script and Call limits each slice of JS. On goja, a Plugin.Call whose slice is cut fails with ErrBudget even after it has awaited. CallTotal limits the wall time of a plugin call or sandboxed view event and its work. At the deadline, pending work is dropped and a waiting call fails with ErrBudget. When CallTotal is set, work begun by the entry module is held to Load, or CallTotal when Load is zero.
+	// Load limits the entry script and Call limits each slice of JS. On native targets, a Plugin.Call whose own slice is cut fails with ErrBudget; a promise reaction runs in the slice of the call that drains it. CallTotal limits the wall time of a plugin call or sandboxed view event and its work. At the deadline, pending work is dropped and a waiting call fails with ErrBudget. When CallTotal is set, work begun by the entry module is held to Load, or CallTotal when Load is zero.
 	Load, Call, CallTotal time.Duration
-	// Stack is the call depth in frames on native targets. Values at or below zero or above 10,000 use 10,000, so a plugin's recursion throws a catchable RangeError rather than overflowing the goroutine's stack. DefaultLimits uses 1,000. The web uses the browser's stack limit.
-	Stack int
 	// Harden deletes eval, makes the Function constructors throw and freezes the constructors and prototypes of the realm's built-ins, including typed arrays and DataView.
 	Harden bool
 	// Nodes is how many elements the bundle may hold at once, each of
@@ -44,12 +41,12 @@ type Limits struct {
 	// hold (Sandbox.Storage). Zero leaves no partition quota; use
 	// Sandbox.DisableStorage to deny the nsgo Storage module instead.
 	Storage int
-	// Memory limits metered allocation on goja, including buffers, large array stores and strings built by concatenation or replacement. Checks precede allocation and collected stores release their charge. It does not cap the whole heap: ordinary objects, closures, small allocations and other unmetered storage can still grow, and it does not apply in the browser. Zero leaves it unlimited; DefaultLimits holds 64 MiB.
+	// Memory limits what the bundle's JavaScript keeps on native targets, beyond what the runtime keeps as it starts: moejs counts what it allocates and, past the limit, measures what is still reachable, from the realm and from what Go holds of it, and stops the bundle once that does not fit. A built-in that knows the size it would allocate, as new ArrayBuffer or repeat does, throws a catchable RangeError instead; what a built-in allocates is counted once it returns. It does not apply in the browser. Zero leaves it unlimited; DefaultLimits holds 64 MiB.
 	Memory int
 }
 
 // DefaultLimits are NSH's, 10 seconds to load, 2 per call, 1000 frames, hardened, 200 000 nodes, 10 000 timers, 32 requests, 64 MiB bodies and 1 MiB of storage, and NSGo's 256 sounds and 64 MiB of memory.
-var DefaultLimits = Limits{Load: 10 * time.Second, Call: 2 * time.Second, Stack: 1000, Harden: true,
+var DefaultLimits = Limits{Load: 10 * time.Second, Call: 2 * time.Second, Harden: true,
 	Nodes: 200_000, Timers: 10_000, Requests: 32, Sounds: 256, Body: 64 << 20, Memory: 64 << 20, Storage: 1 << 20}
 
 // ErrBudget is what a call cut at its time budget fails with.
@@ -59,42 +56,13 @@ var ErrBudget = errors.New("tsx: the script ran past its time budget")
 // supplying its own error.
 var ErrInterrupted = errors.New("tsx: the plugin was interrupted")
 
-// regexpTimeouts are the match timeouts of the sandboxed calls running, whose shortest is regexp2's process-wide default while any runs, as a regular expression takes it when it compiles, and the default before them once none runs. The lock is held only while the default changes, never across a call: a sandboxed call can run another sandbox's on the same goroutine, as a host function calling a plugin does.
-var regexpTimeouts struct {
-	sync.Mutex
-	running []time.Duration
-	before  time.Duration
-}
-
-// limitRegexps makes d a match timeout of the regular expressions compiled until the returned func runs.
-func limitRegexps(d time.Duration) (restore func()) {
-	regexpTimeouts.Lock()
-	defer regexpTimeouts.Unlock()
-	if len(regexpTimeouts.running) == 0 {
-		regexpTimeouts.before = regexp2.DefaultMatchTimeout
-	}
-	regexpTimeouts.running = append(regexpTimeouts.running, d)
-	regexp2.DefaultMatchTimeout = slices.Min(regexpTimeouts.running)
-	return func() {
-		regexpTimeouts.Lock()
-		defer regexpTimeouts.Unlock()
-		i := slices.Index(regexpTimeouts.running, d)
-		regexpTimeouts.running = slices.Delete(regexpTimeouts.running, i, i+1)
-		if len(regexpTimeouts.running) == 0 {
-			regexp2.DefaultMatchTimeout = regexpTimeouts.before
-		} else {
-			regexp2.DefaultMatchTimeout = slices.Min(regexpTimeouts.running)
-		}
-	}
-}
-
 // ParseLimits reads limits as nsgo dev -limits writes them: DefaultLimits with the fields spec names set, as "nodes=1000,call=500ms". Its keys are load, call, call-total, stack, nodes, timers, requests, sounds, body, storage and memory; "default" or "" is DefaultLimits.
 func ParseLimits(spec string) (Limits, error) {
 	l := DefaultLimits
 	if spec == "" || spec == "default" {
 		return l, nil
 	}
-	for _, kv := range strings.Split(spec, ",") {
+	for kv := range strings.SplitSeq(spec, ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
 		if !ok {
 			return l, fmt.Errorf("tsx: limit %q is not key=value", kv)
@@ -113,15 +81,15 @@ func ParseLimits(spec string) (Limits, error) {
 					l.CallTotal = d
 				}
 			}
-		case "stack", "nodes", "timers", "requests", "sounds", "body", "storage", "memory":
+		case "nodes", "timers", "requests", "sounds", "body", "storage", "memory":
 			var n int
 			if n, err = strconv.Atoi(v); err == nil && n < 0 {
 				err = errors.New("is negative")
 			}
-			*map[string]*int{"stack": &l.Stack, "nodes": &l.Nodes, "timers": &l.Timers, "requests": &l.Requests,
+			*map[string]*int{"nodes": &l.Nodes, "timers": &l.Timers, "requests": &l.Requests,
 				"sounds": &l.Sounds, "body": &l.Body, "storage": &l.Storage, "memory": &l.Memory}[k] = n
 		default:
-			return l, fmt.Errorf("tsx: no limit %q: load, call, call-total, stack, nodes, timers, requests, sounds, body, storage or memory", k)
+			return l, fmt.Errorf("tsx: no limit %q: load, call, call-total, nodes, timers, requests, sounds, body, storage or memory", k)
 		}
 		if err != nil {
 			return l, fmt.Errorf("tsx: limit %s: %v", k, err)
@@ -162,16 +130,29 @@ type Sandbox struct {
 	// whose message is "tsx: Storage is disabled for this sandbox". It
 	// leaves existing data and the Secrets module alone.
 	DisableStorage bool
-	// WebUnisolated runs it on the web with the page's authority. The page's engine runs it in a realm of the page's origin, which reaches the page's own APIs (XMLHttpRequest, WebSocket, navigator, localStorage, the page's window) past Go. Capabilities and Grant hold only the requests the runtime and core make, and DisableStorage still withholds the nsgo Storage module's operations, not the page's storage APIs. Storage's partition and a pkg.Trust kept in the page's storage are open to its code. Without WebUnisolated, a sandbox with Capabilities, Grant or DisableStorage refuses to start on the web with ErrUnisolated. Other targets isolate it and ignore WebUnisolated.
+	// WebUnisolated runs it on the web in the page's origin with the page's authority instead of an opaque-origin sandboxed iframe. Capabilities and Grant then hold only the requests the runtime and core make, and DisableStorage still withholds the nsgo Storage module's operations, not the page's storage APIs. Storage's partition and a pkg.Trust kept in the page's storage are open to its code. Without WebUnisolated, a sandbox with Capabilities, Grant or DisableStorage runs in an opaque-origin sandboxed iframe over an asynchronous bridge on the web (or fails with ErrUnisolated where no DOM iframe is available). Other targets isolate it and ignore WebUnisolated.
 	WebUnisolated bool
 }
 
-// ErrUnisolated is what a sandbox with Capabilities, Grant or DisableStorage fails with on the web unless Sandbox.WebUnisolated is set: the page's engine cannot isolate a package's realm from the page, so its restrictions would not hold.
+// ErrUnsupported is what TSX entry points fail with on targets that do not run TSX, such as mini programs.
+var ErrUnsupported = fmt.Errorf("tsx: TSX is not supported on mini programs: %w", errors.ErrUnsupported)
+
+// ErrUnisolated is what a sandbox with Capabilities, Grant or DisableStorage fails with on a JS host that cannot create an opaque-origin sandboxed frame unless Sandbox.WebUnisolated is set.
 var ErrUnisolated = errors.New("tsx: the web cannot isolate a sandboxed package from the page, so its restrictions would not hold; set Sandbox.WebUnisolated to run it with the page's authority")
 
-// isolation checks whether the realm's access to the page would bypass the sandbox's restrictions.
+// needsWebIsolation reports whether s should run in an opaque-origin
+// sandboxed iframe on the web.
+func (s Sandbox) needsWebIsolation() bool {
+	return js.Properties().SharesPageAuthority && (s.Capabilities != nil || s.Grant != nil || s.DisableStorage) && !s.WebUnisolated
+}
+
+// isolation checks whether the host can isolate the sandbox when required.
 func (s Sandbox) isolation(sharesPageAuthority bool) error {
-	if sharesPageAuthority && (s.Capabilities != nil || s.Grant != nil || s.DisableStorage) && !s.WebUnisolated {
+	return s.isolationWith(sharesPageAuthority, webIsolationAvailable())
+}
+
+func (s Sandbox) isolationWith(sharesPageAuthority, hasIsolatedFrame bool) error {
+	if sharesPageAuthority && (s.Capabilities != nil || s.Grant != nil || s.DisableStorage) && !s.WebUnisolated && !hasIsolatedFrame {
 		return ErrUnisolated
 	}
 	return nil
@@ -186,7 +167,7 @@ type ViewOptions struct {
 	Props  map[string]any
 }
 
-// Sandboxed returns the app of a bundle, as App does, run within s, in a view of its own: its frame, which fills the room its parent gives it, no more, so the bundle cannot grow over the host's views, and clips what the bundle shows, overlays included (core.Scope.Confine). In a scroll view that room is the scroll view's height: a host that wants the bundle as tall as its content puts it in a view of its own. On the web it panics with ErrUnisolated when s has Capabilities, Grant or DisableStorage, unless s.WebUnisolated. When options has an Export, that named component, which runs within s as the rest of the bundle is, is rendered instead of the entry-mounted root; a missing one panics with ErrNoViewExport and one that is not a function with ErrViewExportNotComponent.
+// Sandboxed returns the app of a bundle, as App does, run within s, in a view of its own: its frame, which fills the room its parent gives it, no more, so the bundle cannot grow over the host's views, and clips what the bundle shows, overlays included (core.Scope.Confine). In a scroll view that room is the scroll view's height: a host that wants the bundle as tall as its content puts it in a view of its own. On the web, a sandbox with Capabilities, Grant or DisableStorage runs in an opaque-origin sandboxed iframe unless s.WebUnisolated is set (or panics with ErrUnisolated where no DOM iframe is available). When options has an Export, that named component, which runs within s as the rest of the bundle is, is rendered instead of the entry-mounted root; a missing one panics with ErrNoViewExport and one that is not a function with ErrViewExportNotComponent.
 func Sandboxed(name, src string, s Sandbox, options ...ViewOptions) func(cx *core.Scope) core.Node {
 	var view ViewOptions
 	if len(options) > 0 {
@@ -197,9 +178,17 @@ func Sandboxed(name, src string, s Sandbox, options ...ViewOptions) func(cx *cor
 		inner := cx.Child()
 		var root core.Node
 		inner.Run(func() {
-			r := s.start(inner, name, src)
-			if view.Export != "" && r.stoppedErr() == nil {
-				r.renderExport(view.Export, view.Props)
+			if targetUnsupported {
+				panic(ErrUnsupported)
+			}
+			var r *runtime
+			if s.needsWebIsolation() {
+				r = s.startIsolated(inner, name, src, view)
+			} else {
+				r = s.start(inner, name, src)
+				if view.Export != "" && r.stoppedErr() == nil {
+					r.renderExport(view.Export, view.Props)
+				}
 			}
 			root = r.root.elem
 		})
@@ -238,19 +227,19 @@ func (r *runtime) renderExport(name string, props map[string]any) {
 }
 
 // sandboxFrame is the style of the view a sandboxed bundle shows in, which the host's scope owns and the bundle cannot restyle.
-var sandboxFrame = core.Style{FlexGrow: 1, FlexShrink: 1, Overflow: core.Hidden}
+var sandboxFrame = core.Style{FlexGrow: 1, Overflow: core.Hidden}
 
-// start runs src in a new runtime under cx, panicking with what it throws as it loads, or with ErrUnisolated where it cannot be isolated.
+// start runs src in a new runtime under cx, panicking with what it throws as it loads, with ErrUnsupported on unsupported targets, or with ErrUnisolated where it cannot be isolated.
 func (s Sandbox) start(cx *core.Scope, name, src string) *runtime {
+	if targetUnsupported {
+		panic(ErrUnsupported)
+	}
 	if err := s.isolation(js.Properties().SharesPageAuthority); err != nil {
 		panic(err)
 	}
 	limits := DefaultLimits
 	if s.Limits != nil {
 		limits = *s.Limits
-	}
-	if limits.Stack <= 0 || limits.Stack > maxCallStack {
-		limits.Stack = maxCallStack
 	}
 	for _, c := range []*pkg.Capabilities{s.Capabilities, s.Grant} {
 		if c != nil {
@@ -266,11 +255,6 @@ func (s Sandbox) start(cx *core.Scope, name, src string) *runtime {
 	}
 	r := newRuntime(cx)
 	r.limits = limits
-	if limits.Call > 0 && (limits.Load <= 0 || limits.Call < limits.Load) {
-		r.regexTimeout = limits.Call
-	} else {
-		r.regexTimeout = limits.Load
-	}
 	r.sandbox = &sandboxed{
 		caps:           s.Capabilities != nil || s.Grant != nil,
 		modules:        s.Modules,
@@ -279,9 +263,6 @@ func (s Sandbox) start(cx *core.Scope, name, src string) *runtime {
 	r.exportView = s.exportView
 	if s.plugin {
 		r.onError = s.OnError
-	}
-	if limits.Stack < maxCallStack {
-		r.vm.SetMaxCallStackSize(limits.Stack)
 	}
 	if limits.Memory > 0 {
 		r.limitMemory(int64(limits.Memory))
@@ -483,17 +464,23 @@ func (r *runtime) stop(err error) {
 	}
 	r.stopTimers()
 	r.stopWatches()
+	if r.isolated != nil {
+		r.isolated.close()
+	}
 	if len(r.calls) > 0 || r.onStop != nil {
 		r.cx.Post(func() { r.finishStop(err) })
 	}
 	if !canInterrupt {
-		// A throw unwinds the page's engine.
+		// A throw unwinds the page's engine, or propagates out of isolated op application into core.Catch.
+		if r.isolated != nil {
+			panic(err)
+		}
 		panic(r.goError(err))
 	}
 	r.vm.Interrupt(err)
 }
 
-// interrupt stops the runtime for err as stop does, from any goroutine: goja's interrupt is safe to call concurrently, while the timers and the waiting calls belong to the engine's goroutine, which a post stops and fails.
+// interrupt stops the runtime for err as stop does, from any goroutine: the engine's interrupt is safe to call concurrently, while the timers and the waiting calls belong to the engine's goroutine, which a post stops and fails.
 func (r *runtime) interrupt(err error) {
 	if err == nil {
 		err = ErrInterrupted
@@ -503,6 +490,9 @@ func (r *runtime) interrupt(err error) {
 	}
 	r.interrupted.Store(true)
 	r.vm.Interrupt(err)
+	if r.isolated != nil {
+		r.isolated.close()
+	}
 	r.cx.Post(func() {
 		r.stopTimers()
 		r.finishStop(r.stoppedErr())
@@ -562,9 +552,6 @@ func (r *runtime) within(budget time.Duration, fn func() error) (err error, cut 
 	}
 	r.depth++
 	resumed := len(r.continuations.resume)
-	if r.regexTimeout > 0 && js.Properties().CanLimitRegexps {
-		defer limitRegexps(r.regexTimeout)()
-	}
 	r.sliceDeadline = r.current
 	var end time.Time
 	if budget > 0 {
@@ -593,7 +580,7 @@ func (r *runtime) within(budget time.Duration, fn func() error) (err error, cut 
 			r.slice = nil
 		}
 		r.sliceDeadline = nil
-		// Goja may unwind an interrupted reaction without calling Exited.
+		// An interrupted reaction unwinds without calling Exited.
 		for len(r.continuations.resume) > resumed {
 			r.continuations.Exited()
 		}

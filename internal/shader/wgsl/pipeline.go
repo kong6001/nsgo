@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/constant"
 	"strconv"
+	"sync"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
@@ -14,8 +15,9 @@ type PipelineProgram struct {
 	VertexEntries   []string
 	FragmentEntries []string
 	ComputeEntries  []string
-	WorkgroupSize   [3]uint32
-	Source          string
+	// SelectEntries lowers an alternative combination of entries. Empty names
+	// leave stages out; this is nil when every stage has at most one entry.
+	SelectEntries func(vertex, fragment, compute string) (*shaderir.Program, error)
 }
 
 // CompilePipeline compiles a WGSL 3D pipeline module with @vertex and/or
@@ -35,14 +37,75 @@ func CompilePipeline(src string) (*PipelineProgram, error) {
 		out = compilePipelineModule(m, src)
 	})
 	if err != nil {
-		e := err.(*Error)
-		if e.offset < len(src) {
-			e.Line, e.Column = position(src, e.offset)
-		}
-		return nil, e
+		return nil, pipelineError(src, err)
 	}
-	out.IR.SourceID = shaderir.CalcSourceID([]byte(src))
 	return out, nil
+}
+
+func pipelineError(src string, err error) error {
+	e := err.(*Error)
+	if e.offset < len(src) {
+		e.Line, e.Column = position(src, e.offset)
+	}
+	return e
+}
+
+type pipelineEntryNames struct {
+	vertex, fragment, compute string
+}
+
+type pipelineEntries struct {
+	base      shaderir.Program
+	global    *scope
+	src       string
+	vertices  []*fnDecl
+	fragments []*fnDecl
+	computes  []*fnDecl
+	mu        sync.Mutex
+	programs  map[pipelineEntryNames]*shaderir.Program
+}
+
+func (e *pipelineEntries) selectEntries(vertex, fragment, compute string) (*shaderir.Program, error) {
+	names := pipelineEntryNames{vertex, fragment, compute}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p := e.programs[names]; p != nil {
+		return p, nil
+	}
+
+	// The new program shares immutable helpers and resource bindings. Lower
+	// the fragment against the selected vertex's varying layout.
+	p := e.base
+	c := checker{user: len(e.src), pipeline: true, prog: &p, global: e.global, scope: e.global}
+	err := catch(func() {
+		if vertex != "" {
+			c.compileVertexEntry(findPipelineEntry(e.vertices, "vertex", vertex))
+		}
+		if fragment != "" {
+			c.compileFragmentEntry(findPipelineEntry(e.fragments, "fragment", fragment))
+		}
+		if compute != "" {
+			c.compileComputeEntry(findPipelineEntry(e.computes, "compute", compute))
+		}
+	})
+	if err != nil {
+		return nil, pipelineError(e.src, err)
+	}
+	if e.programs == nil {
+		e.programs = make(map[pipelineEntryNames]*shaderir.Program)
+	}
+	e.programs[names] = &p
+	return &p, nil
+}
+
+func findPipelineEntry(entries []*fnDecl, stage, name string) *fnDecl {
+	for _, f := range entries {
+		if f.name == name {
+			return f
+		}
+	}
+	fail(0, "pipeline module has no @%s entry point named %s", stage, name)
+	return nil
 }
 
 func compilePipelineModule(m *module, src string) *PipelineProgram {
@@ -139,7 +202,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 			}
 		case "":
 			switch t.k {
-			case kTexture2D, kTextureCube, kTexture2DArray, kTextureDepth2D, kTextureMultisampled2D:
+			case kTexture2D, kTexture3D, kTextureCube, kTexture2DArray, kTextureDepth2D, kTextureMultisampled2D:
 				kind = shaderir.BindingTexture
 			case kTextureStorage2D:
 				kind = shaderir.BindingStorageTexture
@@ -220,7 +283,19 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	c.recursion()
 
 	// 5. Compile @vertex, @fragment, and @compute entry points.
-	res := &PipelineProgram{IR: p, Source: src}
+	res := &PipelineProgram{IR: p}
+	p.SourceID = shaderir.CalcSourceID([]byte(src))
+	if len(vertFns) > 1 || len(fragFns) > 1 || len(compFns) > 1 {
+		entries := &pipelineEntries{
+			base:      *p,
+			global:    c.global,
+			src:       src,
+			vertices:  vertFns,
+			fragments: fragFns,
+			computes:  compFns,
+		}
+		res.SelectEntries = entries.selectEntries
+	}
 	for _, vf := range vertFns {
 		res.VertexEntries = append(res.VertexEntries, vf.name)
 	}
@@ -238,7 +313,6 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	}
 	if len(compFns) > 0 {
 		c.compileComputeEntry(compFns[0])
-		res.WorkgroupSize = p.ComputeFunc.WorkgroupSize
 	}
 	return res
 }
@@ -734,7 +808,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		switch texT.k {
 		case kTexture2D, kTexture2DArray, kTextureDepth2D:
 			want = vec(kF32, 2)
-		case kTextureCube:
+		case kTexture3D, kTextureCube:
 			want = vec(kF32, 3)
 		default:
 			fail(arg.at(), "%s does not support texture type %s", name, texT)
@@ -744,7 +818,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 	checkTexAndSampler := func(comp bool) (ty, shaderir.Expr, shaderir.Expr) {
 		tex := c.expr(x.args[0], out)
 		switch tex.t.k {
-		case kTexture2D, kTextureCube, kTexture2DArray, kTextureDepth2D:
+		case kTexture2D, kTexture3D, kTextureCube, kTexture2DArray, kTextureDepth2D:
 		default:
 			fail(x.args[0].at(), "%s first argument must be a sampled texture, not %s", name, tex.t)
 		}
@@ -759,8 +833,12 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		return tex.t, c.ir(tex), c.ir(samp)
 	}
 
-	offsetArg := func(arg expr) shaderir.Expr {
-		return c.ir(c.convert(c.expr(arg, out), vec(kI32, 2), arg.at()))
+	offsetArg := func(texT ty, arg expr) shaderir.Expr {
+		n := 2
+		if texT.k == kTexture3D {
+			n = 3
+		}
+		return c.ir(c.convert(c.expr(arg, out), vec(kI32, n), arg.at()))
 	}
 	f32Arg := func(arg expr) shaderir.Expr {
 		return c.ir(c.convert(c.expr(arg, out), tF32, arg.at()))
@@ -790,7 +868,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			if texT.k == kTextureCube {
 				fail(x.args[3].at(), "textureSample on texture_cube<f32> takes no offset")
 			}
-			args = append(args, offsetArg(x.args[3]))
+			args = append(args, offsetArg(texT, x.args[3]))
 		}
 		retT := sampledRet(texT)
 		return value{t: retT, e: builtinCall(shaderir.TextureSample, retT, args...)}, true
@@ -810,7 +888,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			// texture_depth_2d takes an integer level, as on main.
 			args = append(args, c.ir(c.concrete(c.expr(x.args[3], out), x.args[3].at())))
 			if len(x.args) == 5 {
-				args = append(args, offsetArg(x.args[4]))
+				args = append(args, offsetArg(texT, x.args[4]))
 			}
 		default:
 			args = append(args, f32Arg(x.args[3]))
@@ -818,7 +896,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 				if texT.k == kTextureCube {
 					fail(x.args[4].at(), "textureSampleLevel on texture_cube<f32> takes no offset")
 				}
-				args = append(args, offsetArg(x.args[4]))
+				args = append(args, offsetArg(texT, x.args[4]))
 			}
 		}
 		retT := sampledRet(texT)
@@ -844,7 +922,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 				if texT.k == kTextureCube {
 					fail(x.args[4].at(), "textureSampleBias on texture_cube<f32> takes no offset")
 				}
-				args = append(args, offsetArg(x.args[4]))
+				args = append(args, offsetArg(texT, x.args[4]))
 			}
 		}
 		return value{t: vec(kF32, 4), e: builtinCall(shaderir.TextureSampleBias, vec(kF32, 4), args...)}, true
@@ -858,7 +936,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		}
 		args := []shaderir.Expr{texIR, sampIR, checkCoord(texT, x.args[2])}
 		gradT := vec(kF32, 2)
-		if texT.k == kTextureCube {
+		if texT.k == kTextureCube || texT.k == kTexture3D {
 			gradT = vec(kF32, 3)
 		}
 		grad := func(arg expr) shaderir.Expr { return c.ir(c.convert(c.expr(arg, out), gradT, arg.at())) }
@@ -874,7 +952,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 				if texT.k == kTextureCube {
 					fail(x.args[5].at(), "textureSampleGrad on texture_cube<f32> takes no offset")
 				}
-				args = append(args, offsetArg(x.args[5]))
+				args = append(args, offsetArg(texT, x.args[5]))
 			}
 		}
 		return value{t: vec(kF32, 4), e: builtinCall(shaderir.TextureSampleGrad, vec(kF32, 4), args...)}, true
@@ -894,7 +972,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		ref := c.convert(c.expr(x.args[3], out), tF32, x.args[3].at())
 		args := []shaderir.Expr{c.ir(tex), c.ir(samp), c.ir(coord), c.ir(ref)}
 		if len(x.args) == 5 {
-			args = append(args, offsetArg(x.args[4]))
+			args = append(args, offsetArg(tex.t, x.args[4]))
 		}
 		fn := shaderir.TextureSampleCompare
 		if name == "textureSampleCompareLevel" {
@@ -921,6 +999,17 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			args = append(args, c.ir(coord), checkLayer(x.args[2]), checkLayer(x.args[3]))
 			return value{t: vec(kF32, 4), e: builtinCall(shaderir.TextureLoad, vec(kF32, 4), args...)}, true
 		}
+		if tex.t.k == kTexture3D {
+			if len(x.args) != 3 {
+				fail(x.at(), "textureLoad on texture_3d<f32> takes 3 arguments (texture, coords, level)")
+			}
+			coord := c.concrete(c.expr(x.args[1], out), x.args[1].at())
+			if coord.t.k != kVec || coord.t.n != 3 || !isInt(coord.t.elem) {
+				fail(x.args[1].at(), "textureLoad coordinates on texture_3d<f32> must be vec3<i32> or vec3<u32>, not %s", coord.t)
+			}
+			args = append(args, c.ir(coord), checkLayer(x.args[2]))
+			return value{t: vec(kF32, 4), e: builtinCall(shaderir.TextureLoad, vec(kF32, 4), args...)}, true
+		}
 		for i := 1; i < len(x.args); i++ {
 			a := x.args[i]
 			args = append(args, c.ir(c.concrete(c.expr(a, out), a.at())))
@@ -936,7 +1025,11 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		if len(x.args) == 2 {
 			args = append(args, checkLayer(x.args[1]))
 		}
-		return value{t: vec(kU32, 2), e: builtinCall(shaderir.TextureDimensions, vec(kU32, 2), args...)}, true
+		retT := vec(kU32, 2)
+		if tex.t.k == kTexture3D {
+			retT = vec(kU32, 3)
+		}
+		return value{t: retT, e: builtinCall(shaderir.TextureDimensions, retT, args...)}, true
 	case "textureStore":
 		if len(x.args) != 3 {
 			fail(x.at(), "textureStore takes 3 arguments (texture, coords, value)")

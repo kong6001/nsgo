@@ -5,6 +5,21 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Gallery · NSGo</title>
     <meta name="description" content="Every NSGo component, running in the browser as macOS, Windows, Linux, iOS, Android or the web." />
+    <link rel="canonical" href="__URL__" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="NSGo" />
+    <meta property="og:title" content="Gallery · NSGo" />
+    <meta property="og:description" content="Every NSGo component, running in the browser as macOS, Windows, Linux, iOS, Android or the web." />
+    <meta property="og:url" content="__URL__" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:image" content="__IMAGE__" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="NSGo: Write it once in Go. Native on every platform." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="__IMAGE__" />
+    <meta name="twitter:image:alt" content="NSGo: Write it once in Go. Native on every platform." />
     <link rel="icon" href="__ICON__" />
     <style>
       /* The site's colors (src/styles/global.css) for the page, and the loader's (gallery-loader.html) for the app's screen and the bars beside it. */
@@ -630,9 +645,20 @@
         var themeButton = document.getElementById('theme');
         var radios = document.querySelectorAll('#platforms input');
         var frame = null;
+        var settle = function () {};
+        var lastMessage = 0;
+        var watch = 0;
+
+        // The platforms and the app URL's debugging flags are constants: the URL an iframe
+        // loads is built from them, never from the page's own text.
+        var THEMES = ['light', 'dark'];
+        var PLATFORMS = ['macos', 'windows', 'linux', 'ios', 'android', 'web'];
+        var LANGS = ['en', 'en-GB', 'en-XA', 'zh-Hans', 'zh-Hant', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de', 'pt', 'pt-BR', 'ru', 'it', 'vi', 'id', 'tr', 'ar', 'he'];
+        var APPEARANCES = ['light', 'dark', 'system'];
 
         function known(value) {
-          return Object.prototype.hasOwnProperty.call(frames, value) ? value : null;
+          var i = PLATFORMS.indexOf(value);
+          return i >= 0 ? PLATFORMS[i] : null;
         }
 
         var platform = known(params.get('platform'));
@@ -643,8 +669,10 @@
         }
         platform = platform || 'web';
 
+        var currentTheme = THEMES[Math.max(0, THEMES.indexOf(root.dataset.theme))];
+
         function theme() {
-          return root.dataset.theme === 'dark' ? 'dark' : 'light';
+          return currentTheme;
         }
 
         // preference is the theme the page follows: the URL's, otherwise the site's stored light or dark, the system's when there is none.
@@ -661,21 +689,24 @@
 
         // setTheme shows the theme and tells the running app, which follows without a reload.
         function setTheme(next) {
-          root.dataset.theme = next;
-          root.style.colorScheme = next;
+          var i = THEMES.indexOf(next);
+          currentTheme = i >= 0 ? THEMES[i] : THEMES[0];
+          root.dataset.theme = currentTheme;
+          root.style.colorScheme = currentTheme;
           showTheme();
-          if (frame && frame.contentWindow) frame.contentWindow.postMessage({ type: 'nsgo-gallery-theme', theme: next }, location.origin);
+          if (frame && frame.contentWindow) frame.contentWindow.postMessage({ type: 'nsgo-gallery-theme', theme: currentTheme }, location.origin);
         }
 
-        // Every load passes on the URL's nsgo- flags, so a switch or a retry starts the app as the URL asks.
+        // Every load passes on the URL's debugging flags, so a switch or a retry starts the app as the URL asks. Every part comes from a constant list, so the address the frame loads holds nothing the page did not put there.
         function appURL() {
-          var query = new URLSearchParams({ embed: '1', theme: theme() });
-          if (platform !== 'web') query.set('nsgo-os', platform);
-          params.forEach(function (value, key) {
-            if (key.indexOf('nsgo-') !== 0 || key === 'nsgo-os') return;
-            query.append(key, value);
-          });
-          return 'app.html?' + query;
+          var parts = ['embed=1', 'theme=' + encodeURIComponent(theme())];
+          if (platform !== 'web') parts.push('nsgo-os=' + encodeURIComponent(platform));
+          if (params.has('nsgo-fps')) parts.push('nsgo-fps=1');
+          var lang = LANGS.indexOf(params.get('nsgo-lang'));
+          if (lang >= 0) parts.push('nsgo-lang=' + encodeURIComponent(LANGS[lang]));
+          var appearance = APPEARANCES.indexOf(params.get('nsgo-appearance'));
+          if (appearance >= 0) parts.push('nsgo-appearance=' + encodeURIComponent(APPEARANCES[appearance]));
+          return 'app.html?' + parts.join('&');
         }
 
         // fit scales a frame to the stage, never above its own size, so the app keeps its CSS size and with it its layout and media queries.
@@ -714,6 +745,8 @@
               return 'Compiling WebAssembly…';
             case 'start':
               return 'Starting the gallery…';
+            case 'paused':
+              return 'Paused. The download continues when you return.';
             default:
               return 'Preparing WebAssembly…';
           }
@@ -744,11 +777,51 @@
           next.allow = 'autoplay; clipboard-read; clipboard-write; fullscreen; picture-in-picture';
           next.setAttribute('data-nsgo-history', '');
           next.src = appURL();
+          var answered = false;
+          lastMessage = Date.now();
+          clearInterval(watch);
+          settle = function (ok) {
+            answered = ok;
+            clearInterval(watch);
+          };
+          // A hidden page is not a stalled load: the loader keeps its bytes
+          // and continues when the page is visible.
+          watch = setInterval(function () {
+            if (answered || frame !== next) return;
+            if (document.visibilityState === 'hidden') {
+              lastMessage = Date.now();
+              return;
+            }
+            if (Date.now() - lastMessage < 45000) return;
+            clearInterval(watch);
+            bootTitle.textContent = 'The gallery could not start';
+            meta.className = 'boot__meta boot__meta--error';
+            meta.textContent = 'The gallery did not load. Check the connection and try again.';
+            retry.hidden = false;
+          }, 5000);
+          next.addEventListener('error', function () {
+            settle(false);
+            bootTitle.textContent = 'The gallery could not start';
+            meta.className = 'boot__meta boot__meta--error';
+            meta.textContent = 'The gallery did not load. Check the connection and try again.';
+            retry.hidden = false;
+          });
           var depth = pushed(frame);
           if (frame) frame.remove();
           screen.appendChild(next);
           frame = next;
-          if (depth > 0) history.go(-depth);
+          if (depth > 0) {
+            // The removed app's entries are still on the history: stepping back
+            // over them replaces the address, so restore the chosen platform
+            // once the step is done.
+            window.addEventListener('popstate', function restore() {
+              window.removeEventListener('popstate', restore);
+              var url = new URL(location.href);
+              url.searchParams.set('platform', platform);
+              history.replaceState(history.state, '', url);
+            });
+            history.go(-depth);
+          }
         }
 
         // pushed is how many entries the app in f pushed (its history.state.nsgo, internal/platform/web/history.go). The browser keeps a removed frame's entries, and Back would stop at each without a visible change, so load goes back over them once the old app is gone and can no longer follow the back.
@@ -766,8 +839,9 @@
         }
 
         function choose(value) {
-          if (!known(value) || value === platform) return;
-          platform = value;
+          var next = known(value);
+          if (!next || next === platform) return;
+          platform = next;
           try {
             localStorage.setItem(storageKey, platform);
           } catch (error) {}
@@ -809,11 +883,19 @@
 
         retry.addEventListener('click', load);
 
+        // Returning to the page restarts the stall timer; the loader resumes
+        // on its own.
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState !== 'hidden') lastMessage = Date.now();
+        });
+
         // The loader in the frame reports its progress (gallery-loader.html, embedded); messages of a frame already replaced are dropped.
         window.addEventListener('message', function (event) {
           if (event.origin !== location.origin || !frame || event.source !== frame.contentWindow) return;
           var data = event.data;
           if (!data || data.type !== 'nsgo-gallery') return;
+          lastMessage = Date.now();
+          if (data.event === 'ready' || data.event === 'error') settle(true);
           if (data.event === 'progress') {
             showProgress(data.percent, progressText(data));
           } else if (data.event === 'ready') {

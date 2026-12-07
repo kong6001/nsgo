@@ -110,6 +110,7 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	cx.Effect(func() { latest = current.Get() })
 	searching := func() bool { return true }
 	lb := newListbox(cx, c.Items, searching, listQuery{controlled: c.Query, def: func() string { return c.DefaultQuery }})
+	lb.announce = true
 	anchor, field := new(core.Ref), new(core.Ref)
 	// typed: something was typed since the list opened, so the input shows
 	// the query, else one value's title. pending is what was typed while

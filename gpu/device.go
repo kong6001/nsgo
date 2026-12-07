@@ -11,6 +11,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
 
 var (
@@ -69,6 +70,44 @@ type Device struct {
 	retainedLayouts    []*BindGroupLayout
 	retainedBindGroups []*BindGroup
 	retainedPipelines  []*Pipeline
+
+	// onError receives the validation errors found while recording, such as a pipeline refused by SetPipeline: ViewProps.OnError for a view, LastError for a SoftwareRenderer. reportedMismatches holds the pipeline mismatches already reported, so a mistake repeated every frame is reported once.
+	onError            func(Error)
+	reportedMismatches map[pipelineMismatch]struct{}
+}
+
+// pipelineMismatch is a pipeline SetPipeline refused and why, the key that reports each refusal once.
+type pipelineMismatch struct {
+	pipeline driver.GPUID
+	detail   string
+}
+
+// pipelineRefusal is a SetPipeline an encoder refused, reported when its command buffer is submitted.
+type pipelineRefusal struct {
+	pipelineMismatch
+	label     string
+	passIndex int
+}
+
+// reportRefusals delivers each refusal not reported before as an ErrInvalidDescriptor error, numbering passes from passOffset as the submitted frame does.
+func (d *Device) reportRefusals(refusals []pipelineRefusal, passOffset int) {
+	if d.onError == nil {
+		return
+	}
+	for _, r := range refusals {
+		if _, ok := d.reportedMismatches[r.pipelineMismatch]; ok {
+			continue
+		}
+		if d.reportedMismatches == nil {
+			d.reportedMismatches = map[pipelineMismatch]struct{}{}
+		}
+		d.reportedMismatches[r.pipelineMismatch] = struct{}{}
+		name := "pipeline"
+		if r.label != "" {
+			name = fmt.Sprintf("pipeline %q", r.label)
+		}
+		d.onError(Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("render pass %d: %s does not fit the pass's attachments, so its draws are skipped: %s", passOffset+r.passIndex, name, r.detail)})
+	}
 }
 
 func newDevice(surf *core.GPUSurface, scope *core.Scope, gen uint32, w, h int, fmt TextureFormat, colorSpace ColorSpace, framesInFlight int, lim Limits, feat Features, compressed []TextureFormat) *Device {
@@ -417,6 +456,11 @@ func (d *Device) LastPassTimings() []PassTiming {
 // SupportsCompute reports whether the active device supports @compute shader dispatch and read/write storage buffers. Targets without compute support (such as WebGL 2 and OpenGL ES 3.0) return false.
 func (d *Device) SupportsCompute() bool {
 	return d != nil && d.features.Compute
+}
+
+// SupportsTexture3D reports whether the active device supports Dim3D (volume) textures.
+func (d *Device) SupportsTexture3D() bool {
+	return d != nil && d.features.Texture3D && d.limits.MaxTextureDimension3D > 0
 }
 
 // SurfaceFormat returns the swapchain's negotiated color texture format.
@@ -1112,8 +1156,35 @@ func (d *Device) CreateTexture(cx *core.Scope, desc TextureDesc) (*Texture, erro
 	if desc.Usage&TextureStorageBinding != 0 && !d.features.StorageTextures {
 		return nil, Error{Code: ErrUnsupported, Message: "storage textures are not supported on this device"}
 	}
-	if d.limits.MaxTextureDimension2D > 0 && (desc.Width > d.limits.MaxTextureDimension2D || desc.Height > d.limits.MaxTextureDimension2D) {
-		return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("texture %dx%d exceeds limit %d", desc.Width, desc.Height, d.limits.MaxTextureDimension2D)}
+	if desc.Dimension == Dim3D {
+		if !d.SupportsTexture3D() {
+			return nil, Error{Code: ErrUnsupported, Message: "3D textures are not supported on this device"}
+		}
+		if desc.Depth == 0 {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: "3D texture depth must be positive"}
+		}
+		if desc.Layers > 1 {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("3D texture cannot have multiple array layers, got %d", desc.Layers)}
+		}
+		if desc.Format.IsDepthStencil() {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: "3D textures do not support depth or stencil formats"}
+		}
+		if desc.Format.IsCompressed() {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: "3D textures do not support compressed formats"}
+		}
+		if desc.Usage&TextureStorageBinding != 0 {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: "3D storage textures are not supported"}
+		}
+		if desc.Width > d.limits.MaxTextureDimension3D || desc.Height > d.limits.MaxTextureDimension3D || desc.Depth > d.limits.MaxTextureDimension3D {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("3D texture %dx%dx%d exceeds limit %d", desc.Width, desc.Height, desc.Depth, d.limits.MaxTextureDimension3D)}
+		}
+	} else {
+		if desc.Depth > 1 {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("Depth %d is only valid for Dim3D textures", desc.Depth)}
+		}
+		if d.limits.MaxTextureDimension2D > 0 && (desc.Width > d.limits.MaxTextureDimension2D || desc.Height > d.limits.MaxTextureDimension2D) {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("texture %dx%d exceeds limit %d", desc.Width, desc.Height, d.limits.MaxTextureDimension2D)}
+		}
 	}
 	if desc.Format.IsCompressed() {
 		if !d.SupportsCompressedFormat(desc.Format) {
@@ -1153,13 +1224,18 @@ func (d *Device) CreateTexture(cx *core.Scope, desc TextureDesc) (*Texture, erro
 		if d.limits.MaxTextureArrayLayers > 0 && desc.Layers > d.limits.MaxTextureArrayLayers {
 			return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("texture array layers %d exceed limit %d", desc.Layers, d.limits.MaxTextureArrayLayers)}
 		}
+	case Dim3D:
 	default:
 		return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("unsupported texture dimension %d", desc.Dimension)}
 	}
 	if desc.MipLevels == 0 {
 		desc.MipLevels = 1
 	}
-	if maxMips := MaxMipLevels(desc.Width, desc.Height); desc.MipLevels > maxMips {
+	if desc.Dimension == Dim3D {
+		if maxMips := MaxMipLevels3D(desc.Width, desc.Height, desc.Depth); desc.MipLevels > maxMips {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("3D texture mip levels %d exceed maximum %d for %dx%dx%d", desc.MipLevels, maxMips, desc.Width, desc.Height, desc.Depth)}
+		}
+	} else if maxMips := MaxMipLevels(desc.Width, desc.Height); desc.MipLevels > maxMips {
 		return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("texture mip levels %d exceed maximum %d for %dx%d", desc.MipLevels, maxMips, desc.Width, desc.Height)}
 	}
 	if desc.SampleCount <= 0 {
@@ -1190,6 +1266,7 @@ func (d *Device) CreateTexture(cx *core.Scope, desc TextureDesc) (*Texture, erro
 		Dimension:   driver.GPUTextureDimension(desc.Dimension),
 		Width:       desc.Width,
 		Height:      desc.Height,
+		Depth:       desc.Depth,
 		Layers:      desc.Layers,
 		MipLevels:   desc.MipLevels,
 		SampleCount: desc.SampleCount,
@@ -1562,6 +1639,56 @@ func (d *Device) CreateBindGroupDesc(cx *core.Scope, desc BindGroupDesc) (*BindG
 	return bg, nil
 }
 
+func (m *ShaderModule) isAlternateEntry(name, first string) bool {
+	return m.selectEntries != nil && name != "" && name != first
+}
+
+func (m *ShaderModule) selectShaderIR(vertex, fragment, compute string) (*shaderir.Program, error) {
+	p, err := m.selectEntries(vertex, fragment, compute)
+	if err != nil {
+		return nil, Error{Code: ErrShaderCompile, Message: err.Error(), Cause: err}
+	}
+	return p, nil
+}
+
+func renderPipelineIR(vertex, fragment ShaderStage) (vs, fs *shaderir.Program, err error) {
+	vm, fm := vertex.Module, fragment.Module
+	vs = vm.ir
+	altVertex := vm.isAlternateEntry(vertex.EntryPoint, vs.VertexEntry)
+	altFragment := false
+	if fm != nil {
+		fs = fm.ir
+		altFragment = fm.isAlternateEntry(fragment.EntryPoint, fs.FragmentEntry)
+	}
+	if !altVertex && !altFragment {
+		return vs, fs, nil
+	}
+
+	// For a shared WGSL source the fragment must use the selected vertex's
+	// varying layout, even if the two stages name separately compiled modules.
+	if fm != nil && vm.selectEntries != nil && fm.selectEntries != nil && vm.source == fm.source {
+		v, f := vertex.EntryPoint, fragment.EntryPoint
+		if v == "" {
+			v = vs.VertexEntry
+		}
+		if f == "" {
+			f = fs.FragmentEntry
+		}
+		p, err := vm.selectShaderIR(v, f, "")
+		return p, p, err
+	}
+	if altVertex {
+		vs, err = vm.selectShaderIR(vertex.EntryPoint, "", "")
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if altFragment {
+		fs, err = fm.selectShaderIR("", fragment.EntryPoint, "")
+	}
+	return vs, fs, err
+}
+
 func (d *Device) preparePipelineDesc(desc PipelineDesc) (driver.GPUPipelineDesc, string, error) {
 	if !d.alive() {
 		return driver.GPUPipelineDesc{}, "", Error{Code: ErrDeviceLost, Message: "device is lost or disposed"}
@@ -1711,11 +1838,15 @@ func (d *Device) preparePipelineDesc(desc PipelineDesc) (driver.GPUPipelineDesc,
 		}
 	}
 
+	vs, fs, err := renderPipelineIR(desc.Vertex, desc.Fragment)
+	if err != nil {
+		return driver.GPUPipelineDesc{}, "", err
+	}
 	fragStage := driver.GPUShaderStage{}
 	if desc.Fragment.Module != nil {
 		fragStage = driver.GPUShaderStage{
 			Label:      debugLabel(desc.Fragment.Module.label),
-			IR:         desc.Fragment.Module.ir,
+			IR:         fs,
 			EntryPoint: desc.Fragment.EntryPoint,
 		}
 	}
@@ -1725,7 +1856,7 @@ func (d *Device) preparePipelineDesc(desc PipelineDesc) (driver.GPUPipelineDesc,
 		Label: lbl,
 		Vertex: driver.GPUShaderStage{
 			Label:      debugLabel(desc.Vertex.Module.label),
-			IR:         desc.Vertex.Module.ir,
+			IR:         vs,
 			EntryPoint: desc.Vertex.EntryPoint,
 		},
 		Fragment:      fragStage,
@@ -1946,6 +2077,7 @@ func (d *Device) restoreRetainedFrom(prev *Device) {
 			Dimension:   driver.GPUTextureDimension(t.desc.Dimension),
 			Width:       t.desc.Width,
 			Height:      t.desc.Height,
+			Depth:       t.desc.Depth,
 			Layers:      t.desc.Layers,
 			MipLevels:   t.desc.MipLevels,
 			SampleCount: t.desc.SampleCount,
@@ -1964,6 +2096,7 @@ func (d *Device) restoreRetainedFrom(prev *Device) {
 					ArrayLayer: w.dst.ArrayLayer,
 					OriginX:    w.dst.OriginX,
 					OriginY:    w.dst.OriginY,
+					OriginZ:    w.dst.OriginZ,
 				},
 				DataLayout: driver.GPUDataLayout{
 					Offset:       w.layout.Offset,
@@ -2153,7 +2286,16 @@ func (d *Device) CreateComputePipeline(cx *core.Scope, desc ComputePipelineDesc)
 	if desc.Compute.Module == nil || !desc.Compute.Module.HasComputeEntry(desc.Compute.EntryPoint) {
 		return nil, Error{Code: ErrInvalidDescriptor, Message: "compute pipeline requires a valid @compute shader stage"}
 	}
-	ws := desc.Compute.Module.WorkgroupSize()
+	mod := desc.Compute.Module
+	ir := mod.ir
+	if mod.isAlternateEntry(desc.Compute.EntryPoint, ir.ComputeEntry) {
+		var err error
+		ir, err = mod.selectShaderIR("", "", desc.Compute.EntryPoint)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ws := ir.ComputeFunc.WorkgroupSize
 	if d.limits.MaxComputeWorkgroupSizeX > 0 && ws[0] > d.limits.MaxComputeWorkgroupSizeX {
 		return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("workgroup_size.x %d exceeds limit %d", ws[0], d.limits.MaxComputeWorkgroupSizeX)}
 	}
@@ -2176,15 +2318,11 @@ func (d *Device) CreateComputePipeline(cx *core.Scope, desc ComputePipelineDesc)
 		}
 		layoutIDs[i] = l.id
 	}
-	entry := desc.Compute.EntryPoint
-	if entry == "" && desc.Compute.Module.ir != nil {
-		entry = desc.Compute.Module.ir.ComputeEntry
-	}
 	dd := driver.GPUComputePipelineDesc{
 		Label: desc.Label,
 		Compute: driver.GPUShaderStage{
-			IR:         desc.Compute.Module.ir,
-			EntryPoint: entry,
+			IR:         ir,
+			EntryPoint: ir.ComputeEntry,
 		},
 		Layouts: layoutIDs,
 	}
@@ -2228,7 +2366,7 @@ func (d *Device) WriteTexture(tex *Texture, dst TextureCopy, data []byte, layout
 		for i := range tex.shadowWrites {
 			w := &tex.shadowWrites[i]
 			if w.dst.MipLevel == dst.MipLevel && w.dst.ArrayLayer == dst.ArrayLayer &&
-				w.dst.OriginX == dst.OriginX && w.dst.OriginY == dst.OriginY &&
+				w.dst.OriginX == dst.OriginX && w.dst.OriginY == dst.OriginY && w.dst.OriginZ == dst.OriginZ &&
 				len(w.data) == len(cloned) {
 				w.layout = layout
 				w.data = slices.Clone(cloned)
@@ -2254,6 +2392,7 @@ func (d *Device) WriteTexture(tex *Texture, dst TextureCopy, data []byte, layout
 			ArrayLayer: dst.ArrayLayer,
 			OriginX:    dst.OriginX,
 			OriginY:    dst.OriginY,
+			OriginZ:    dst.OriginZ,
 		},
 		DataLayout: driver.GPUDataLayout{
 			Offset:       layout.Offset,
@@ -2263,7 +2402,7 @@ func (d *Device) WriteTexture(tex *Texture, dst TextureCopy, data []byte, layout
 	})
 }
 
-// WriteTextureRegion copies raw texel bytes into a specific mip level, array layer (or cubemap face), and optional sub-rectangle of dst.Texture. Width and Height default to the rest of the mip level from the origin. The source rows (layout.BytesPerRow apart, starting at layout.Offset) are repacked into tight rows of the sub-rectangle width, so only the sub-rectangle is written on every backend. Compressed formats are forwarded to WriteTexture unchanged.
+// WriteTextureRegion copies raw texel bytes into a specific mip level, array layer (or cubemap face), and optional sub-rectangle (or 3D sub-box for Dim3D) of dst.Texture. Width, Height, and Depth default to the rest of the mip level from the origin. The source rows (layout.BytesPerRow apart, slices layout.RowsPerImage rows apart, starting at layout.Offset) are repacked into tight rows of the sub-region width, so only the sub-region is written on every backend. Compressed formats are forwarded to WriteTexture unchanged.
 func (d *Device) WriteTextureRegion(dst TextureWrite, data []byte, layout DataLayout) {
 	tex := dst.Texture
 	if !d.alive() || tex == nil || !tex.Valid() || tex.dev != d || len(data) == 0 {
@@ -2272,14 +2411,18 @@ func (d *Device) WriteTextureRegion(dst TextureWrite, data []byte, layout DataLa
 	if dst.MipLevel >= tex.desc.MipLevels || dst.ArrayLayer >= tex.desc.Layers {
 		return
 	}
-	copyDst := TextureCopy{Texture: tex, MipLevel: dst.MipLevel, ArrayLayer: dst.ArrayLayer, OriginX: dst.OriginX, OriginY: dst.OriginY}
+	copyDst := TextureCopy{Texture: tex, MipLevel: dst.MipLevel, ArrayLayer: dst.ArrayLayer, OriginX: dst.OriginX, OriginY: dst.OriginY, OriginZ: dst.OriginZ}
 	bpp := driver.GPUTextureFormat(tex.desc.Format).BytesPerPixel()
 	if bpp == 0 {
 		d.WriteTexture(tex, copyDst, data, layout)
 		return
 	}
 	mw, mh := MipSize(tex.desc.Width, tex.desc.Height, dst.MipLevel)
-	if dst.OriginX >= mw || dst.OriginY >= mh {
+	md := uint32(1)
+	if tex.desc.Dimension == Dim3D {
+		mw, mh, md = MipSize3D(tex.desc.Width, tex.desc.Height, tex.desc.Depth, dst.MipLevel)
+	}
+	if dst.OriginX >= mw || dst.OriginY >= mh || dst.OriginZ >= md {
 		return
 	}
 	w := dst.Width
@@ -2290,6 +2433,13 @@ func (d *Device) WriteTextureRegion(dst TextureWrite, data []byte, layout DataLa
 	if h == 0 || dst.OriginY+h > mh {
 		h = mh - dst.OriginY
 	}
+	depth := uint32(1)
+	if tex.desc.Dimension == Dim3D {
+		depth = dst.Depth
+		if depth == 0 || dst.OriginZ+depth > md {
+			depth = md - dst.OriginZ
+		}
+	}
 	row := uint64(w) * uint64(bpp)
 	stride := uint64(layout.BytesPerRow)
 	if stride == 0 {
@@ -2299,17 +2449,47 @@ func (d *Device) WriteTextureRegion(dst TextureWrite, data []byte, layout DataLa
 		return
 	}
 	src := data[layout.Offset:]
-	rows := uint64(h)
-	if avail := (uint64(len(src)) - row) / stride; uint64(len(src)) < row {
+	if tex.desc.Dimension != Dim3D {
+		rows := uint64(h)
+		if uint64(len(src)) < row {
+			return
+		}
+		if avail := (uint64(len(src)) - row) / stride; avail+1 < rows {
+			rows = avail + 1
+		}
+		packed := make([]byte, 0, rows*row)
+		for y := uint64(0); y < rows; y++ {
+			packed = append(packed, src[y*stride:y*stride+row]...)
+		}
+		d.WriteTexture(tex, copyDst, packed, DataLayout{BytesPerRow: uint32(row), RowsPerImage: uint32(rows)})
 		return
-	} else if avail+1 < rows {
-		rows = avail + 1
 	}
-	packed := make([]byte, 0, rows*row)
-	for y := uint64(0); y < rows; y++ {
-		packed = append(packed, src[y*stride:y*stride+row]...)
+	sliceRows := uint64(layout.RowsPerImage)
+	if sliceRows == 0 {
+		sliceRows = uint64(h)
 	}
-	d.WriteTexture(tex, copyDst, packed, DataLayout{BytesPerRow: uint32(row), RowsPerImage: uint32(rows)})
+	if sliceRows < uint64(h) {
+		h = uint32(sliceRows)
+	}
+	sliceStride := stride * sliceRows
+	if sliceStride == 0 || uint64(len(src)) < row {
+		return
+	}
+	minSliceBytes := uint64(h-1)*stride + row
+	if uint64(len(src)) < minSliceBytes {
+		return
+	}
+	maxSlices := (uint64(len(src))-minSliceBytes)/sliceStride + 1
+	slicesToCopy := min(uint64(depth), maxSlices)
+	packed := make([]byte, 0, slicesToCopy*uint64(h)*row)
+	for z := range slicesToCopy {
+		zOff := z * sliceStride
+		for y := uint64(0); y < uint64(h); y++ {
+			off := zOff + y*stride
+			packed = append(packed, src[off:off+row]...)
+		}
+	}
+	d.WriteTexture(tex, copyDst, packed, DataLayout{BytesPerRow: uint32(row), RowsPerImage: h})
 }
 
 // WriteTextureMip uploads packed texel bytes for an entire mip level and array layer (or cubemap face 0..5). If bytesPerRow is 0, rows are assumed tightly packed.
@@ -2396,6 +2576,7 @@ type CommandBuffer struct {
 	copies   []driver.GPUCopyOp
 	passes   []driver.GPUPass
 	debugOps []driver.GPUDebugOp
+	refusals []pipelineRefusal
 }
 
 // Encoder records render passes and copy commands for one Device.Submit call.
@@ -2405,6 +2586,7 @@ type Encoder struct {
 	copies   []driver.GPUCopyOp
 	passes   []driver.GPUPass
 	debugOps []driver.GPUDebugOp
+	refusals []pipelineRefusal
 	finished bool
 }
 
@@ -2699,6 +2881,7 @@ func (e *Encoder) CopyBufferToTexture(src BufferCopy, dst TextureCopy, width, he
 			ArrayLayer: dst.ArrayLayer,
 			OriginX:    dst.OriginX,
 			OriginY:    dst.OriginY,
+			OriginZ:    dst.OriginZ,
 		},
 	})
 }
@@ -2724,6 +2907,7 @@ func (e *Encoder) CopyTextureToTexture(src, dst TextureCopy, width, height, laye
 			ArrayLayer: src.ArrayLayer,
 			OriginX:    src.OriginX,
 			OriginY:    src.OriginY,
+			OriginZ:    src.OriginZ,
 		},
 		DstTex: driver.GPUTextureCopy{
 			Texture:    dst.Texture.id,
@@ -2731,6 +2915,7 @@ func (e *Encoder) CopyTextureToTexture(src, dst TextureCopy, width, height, laye
 			ArrayLayer: dst.ArrayLayer,
 			OriginX:    dst.OriginX,
 			OriginY:    dst.OriginY,
+			OriginZ:    dst.OriginZ,
 		},
 	})
 }
@@ -2761,7 +2946,7 @@ func (e *Encoder) ResolveTexture(src, dst TextureCopy) {
 // Finish seals the encoder into an immutable CommandBuffer.
 func (e *Encoder) Finish() *CommandBuffer {
 	e.finished = true
-	return &CommandBuffer{dev: e.dev, epoch: e.epoch, copies: e.copies, passes: e.passes, debugOps: e.debugOps}
+	return &CommandBuffer{dev: e.dev, epoch: e.epoch, copies: e.copies, passes: e.passes, debugOps: e.debugOps, refusals: e.refusals}
 }
 
 // RenderPass records drawing state and draw calls for one render pass.
@@ -2854,7 +3039,7 @@ func (p *RenderPass) SetScissor(x, y, width, height int32) {
 	})
 }
 
-// SetPipeline binds the active render pipeline. Stale handles from a lost device or pipelines still compiling asynchronously are safely ignored, and subsequent draws are skipped until a valid ready pipeline is bound. A pipeline whose colour targets do not fit the pass's attachments — another number of targets, another format, a sample count the attachment does not have, or a depth format the pass's depth attachment does not have — is ignored the same way, since the backends would refuse its draws.
+// SetPipeline binds the active render pipeline. Stale handles from a lost device or pipelines still compiling asynchronously are safely ignored, and subsequent draws are skipped until a valid ready pipeline is bound. A pipeline whose colour targets do not fit the pass's attachments — another number of targets, another format, a sample count the attachment does not have, or a depth format the pass's depth attachment does not have — is ignored the same way, since the backends would refuse its draws, and Device.Submit reports it as an ErrInvalidDescriptor error naming the mismatch through ViewProps.OnError, or SoftwareRenderer.LastError, once per pipeline and mismatch.
 func (p *RenderPass) SetPipeline(pipe *Pipeline) {
 	if p.ended || p.invalid {
 		return
@@ -2864,10 +3049,11 @@ func (p *RenderPass) SetPipeline(pipe *Pipeline) {
 		p.pipe = nil
 		return
 	}
-	if !p.matchesPipeline(pipe) {
-		// The strictest backends refuse a draw whose pipeline does not fit the pass's attachments; skip it here too, and leave a marker naming the mismatch.
+	if detail := p.pipelineMismatch(pipe); detail != "" {
+		// The strictest backends refuse a draw whose pipeline does not fit the pass's attachments; skip it here too, report it when the command buffer is submitted, and leave a marker naming the mismatch.
 		p.pipeValid = false
-		p.enc.debugOps = append(p.enc.debugOps, driver.GPUDebugOp{Kind: driver.GPUDebugInsertMarker, Label: "pipeline targets do not match the render pass attachments", PassIndex: len(p.enc.passes)})
+		p.enc.refusals = append(p.enc.refusals, pipelineRefusal{pipeline: pipe.id, detail: detail, label: pipe.desc.Label, passIndex: len(p.enc.passes)})
+		p.enc.debugOps = append(p.enc.debugOps, driver.GPUDebugOp{Kind: driver.GPUDebugInsertMarker, Label: "pipeline does not fit the render pass attachments: " + detail, PassIndex: len(p.enc.passes)})
 		return
 	}
 	p.pipeValid = true
@@ -2880,11 +3066,11 @@ func (p *RenderPass) SetPipeline(pipe *Pipeline) {
 }
 
 // SetBindGroup binds group to @group(slot) with optional dynamic offsets.
-// matchesPipeline reports whether the pipeline's colour targets and depth format fit the pass's attachments: the same number of colour targets, the same formats and sample counts, and the same depth format where the pass has a depth attachment. A pipeline target left FormatUndefined takes the device's surface format, as CreatePipeline resolves it.
-func (p *RenderPass) matchesPipeline(pipe *Pipeline) bool {
+// pipelineMismatch describes how the pipeline's colour targets and depth format fail to fit the pass's attachments, or returns "" when they fit: the same number of colour targets, the same formats and sample counts, and the same depth format where the pass has a depth attachment. A pipeline target left FormatUndefined takes the device's surface format, as CreatePipeline resolves it.
+func (p *RenderPass) pipelineMismatch(pipe *Pipeline) string {
 	targets := pipe.desc.Targets
 	if len(targets) != len(p.colorFormats) {
-		return false
+		return fmt.Sprintf("the pipeline has %d colour targets and the pass %d colour attachments", len(targets), len(p.colorFormats))
 	}
 	for i, target := range targets {
 		format := target.Format
@@ -2892,17 +3078,20 @@ func (p *RenderPass) matchesPipeline(pipe *Pipeline) bool {
 			format = p.enc.dev.SurfaceFormat()
 		}
 		if format != p.colorFormats[i] {
-			return false
+			return fmt.Sprintf("colour target %d is %s and its attachment %s", i, format, p.colorFormats[i])
 		}
 		if n := p.colorSamples[i]; n > 0 && max(pipe.desc.SampleCount, 1) != n {
-			return false
+			return fmt.Sprintf("the pipeline's sample count is %d and colour attachment %d has %d", max(pipe.desc.SampleCount, 1), i, n)
 		}
 	}
 	// A pipeline that declares a depth format needs the pass to hold that attachment; one that declares none draws with the depth test off, whatever the pass has.
 	if pipe.desc.DepthStencil != nil && pipe.desc.DepthStencil.Format != FormatUndefined && pipe.desc.DepthStencil.Format != p.depthFormat {
-		return false
+		if p.depthFormat == FormatUndefined {
+			return fmt.Sprintf("the pipeline's depth format is %s and the pass has no depth attachment", pipe.desc.DepthStencil.Format)
+		}
+		return fmt.Sprintf("the pipeline's depth format is %s and the pass's depth attachment %s", pipe.desc.DepthStencil.Format, p.depthFormat)
 	}
-	return true
+	return ""
 }
 
 func (p *RenderPass) SetBindGroup(slot uint32, group *BindGroup, dynamicOffsets ...uint32) {
@@ -3126,6 +3315,7 @@ func (d *Device) Submit(cmds ...*CommandBuffer) {
 			continue
 		}
 		passOffset := len(frame.Passes)
+		d.reportRefusals(cb.refusals, passOffset)
 		appendFrameDebugOps(&frame, cb.debugOps, passOffset)
 		frame.Copies = append(frame.Copies, cb.copies...)
 		frame.Passes = append(frame.Passes, cb.passes...)
@@ -3181,6 +3371,7 @@ func (d *Device) ReadTexture(tex *Texture, region TextureRegion, fn func(rgba []
 			ArrayLayer: region.ArrayLayer,
 			X:          region.X,
 			Y:          region.Y,
+			Z:          region.Z,
 			Width:      region.Width,
 			Height:     region.Height,
 		},

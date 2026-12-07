@@ -118,6 +118,24 @@ func TestLinuxAutomationEndToEnd(t *testing.T) {
 	if len(list.Windows) != 1 || !list.Windows[0].Default || list.Windows[0].Width <= 0 {
 		t.Fatalf("windows: %+v", list.Windows)
 	}
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasSetCount bool
+	for _, tool := range tools.Tools {
+		if tool.Name == "set_count" && tool.Description == "Set the counter to a test value" {
+			hasSetCount = true
+			break
+		}
+	}
+	if !hasSetCount {
+		t.Fatal("nsgo mcp on Linux did not list set_count")
+	}
+	read("set_count", map[string]any{"count": 3})
+	show(`text:"Count: 3"`)
+	read(automation.Menu, map[string]any{"path": []string{"Actions", "Reset"}})
+	show(`text:"Count: 0"`)
 	if snapshot := read(automation.Snapshot, nil); !strings.Contains(snapshot, "id=add") {
 		t.Fatalf("snapshot:\n%s", snapshot)
 	}
@@ -138,14 +156,44 @@ func TestLinuxAutomationEndToEnd(t *testing.T) {
 	show(`text:"Answer: Yes"`)
 	show(`text:"Token in the environment: false"`)
 
+	rowY := func() float64 {
+		t.Helper()
+		var found automation.FindResult
+		if err := json.Unmarshal([]byte(read(automation.Find, map[string]any{"selector": "id:row-60"})), &found); err != nil {
+			t.Fatal(err)
+		}
+		if len(found.Elements) == 0 {
+			t.Fatal("id:row-60 not found")
+		}
+		return found.Elements[0].Bounds[1]
+	}
+	before := rowY()
+	read(automation.Scroll, map[string]any{"selector": "id:list", "by": 1500})
+	if moved := before - rowY(); moved < 1000 {
+		t.Fatalf("the list scrolled %g points of 1500", moved)
+	}
+	var logs automation.LogsResult
+	if err := json.Unmarshal([]byte(read(automation.Logs, map[string]any{"lines": 20})), &logs); err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+
+	// The window changes size while the test runs: a revealed menu bar
+	// shortens its content, so read the size the window has now.
+	var current automation.WindowsResult
+	if err := json.Unmarshal([]byte(read(automation.Windows, nil)), &current); err != nil {
+		t.Fatalf("windows before the screenshot: %v", err)
+	}
+	if len(current.Windows) != 1 {
+		t.Fatalf("windows before the screenshot: %+v", current.Windows)
+	}
 	screenshot := call(automation.Screenshot, nil)
 	shot, ok := screenshot[0].(*mcp.ImageContent)
 	if !ok || shot.MIMEType != "image/png" {
 		t.Fatalf("screenshot returned %T", screenshot[0])
 	}
 	size, err := png.DecodeConfig(bytes.NewReader(shot.Data))
-	if err != nil || size.Width < int(list.Windows[0].Width) || size.Height < int(list.Windows[0].Height) {
-		t.Fatalf("screenshot size %dx%d of window %+v: %v", size.Width, size.Height, list.Windows[0], err)
+	if err != nil || size.Width < int(current.Windows[0].Width) || size.Height < int(current.Windows[0].Height) {
+		t.Fatalf("screenshot size %dx%d of window %+v: %v", size.Width, size.Height, current.Windows[0], err)
 	}
 	if err := session.Close(); err != nil {
 		t.Fatal(err)

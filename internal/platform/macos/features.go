@@ -34,6 +34,7 @@ type canvasOps struct {
 	keepImage        func(*surface, string)
 	releaseImage     func(*surface, string)
 	releaseOffscreen func(uint64)
+	renderDrawing    func(*surface, uint32, *driver.RenderDrawingRequest)
 }
 
 type videoOps struct {
@@ -61,12 +62,19 @@ type nativeOps struct {
 	setSwitchInvalid func(driver.NativeComponent, bool)
 }
 
+type gpuOps struct {
+	newView  func(*view, driver.GPUViewConfig)
+	sizeView func(*view)
+	release  func(*surface, *view)
+}
+
 var (
 	shaders  atomic.Pointer[shaderOps]
 	canvases atomic.Pointer[canvasOps]
 	videos   atomic.Pointer[videoOps]
 	webViews atomic.Pointer[webViewOps]
 	natives  atomic.Pointer[nativeOps]
+	gpus     atomic.Pointer[gpuOps]
 )
 
 func (*surface) EnableShaders() {
@@ -103,8 +111,10 @@ func (*surface) EnableCanvas() {
 	}
 	canvases.Store(&canvasOps{
 		apply: func(s *surface, v *view, d *driver.Drawing) {
+			v.drawMu.Lock()
 			was := v.drawing
 			v.drawing = d
+			v.drawMu.Unlock()
 			v.played = v.played[:0] // drawn whole first
 			v.restretch(was)
 			cp := v.canvasState()
@@ -113,6 +123,7 @@ func (*surface) EnableCanvas() {
 				v.canvas = cp
 			}
 			cp.set(d)
+			was.Release()
 			s.animator.BindCanvas(v.id, d.Slots)
 			v.setCanvasNodes(d.Nodes)
 			v.redraw()
@@ -120,10 +131,15 @@ func (*surface) EnableCanvas() {
 		paint:          (*view).paintCanvas,
 		redrawAnimated: (*view).redrawAnimated,
 		releaseView: func(v *view) {
+			v.drawMu.Lock()
+			was := v.drawing
+			v.drawing = nil
+			v.drawMu.Unlock()
 			if cp := v.canvasState(); cp != nil {
 				cp.set(nil)
 				v.canvas = nil
 			}
+			was.Release()
 			v.releaseCanvasNodes()
 		},
 		releaseSurface: func(s *surface) {
@@ -136,6 +152,9 @@ func (*surface) EnableCanvas() {
 			apple.ReleaseCanvasImage(s, key)
 		},
 		releaseOffscreen: apple.ReleaseOffscreen,
+		renderDrawing: func(s *surface, count uint32, req *driver.RenderDrawingRequest) {
+			apple.RenderDrawingAsync(req, count, s.engine.Dispatch)
+		},
 	})
 }
 
@@ -287,4 +306,16 @@ func setSwitchInvalid(c driver.NativeComponent, invalid bool) {
 	if nh := natives.Load(); nh != nil {
 		nh.setSwitchInvalid(c, invalid)
 	}
+}
+
+// nsgo:allow-duplicate the two Apple backends install the same GPU table.
+func (*surface) EnableGPU() {
+	if gpus.Load() != nil {
+		return
+	}
+	gpus.Store(&gpuOps{
+		newView:  (*view).newGPU,
+		sizeView: (*view).sizeGPU,
+		release:  (*surface).releaseGPU,
+	})
 }

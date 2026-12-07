@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -578,5 +579,156 @@ func TestMenuIconsCarriedAndCloned(t *testing.T) {
 	}
 	if len(dockMenu) != 1 || dockMenu[0].Icon.SVG != svg {
 		t.Fatalf("dockMenu = %+v", dockMenu)
+	}
+}
+
+// The default title bar takes the opaque color along the top of the window's content: the topmost view spanning the root's top edge with a solid background, sent again only as it changes, and 0, the system's colors, when nothing opaque spans the edge (#2852).
+func TestWindowBackgroundFollowsTopOfContent(t *testing.T) {
+	var bg *Signal[Color]
+	var half, faded *Signal[bool]
+	h := newHost(t, Size{Width: 200, Height: 100}, func(cx *Scope) Node {
+		bg, half, faded = NewSignal(cx, RGB(0x202020)), NewSignal(cx, false), NewSignal(cx, false)
+		return View{Style: Style{FlexGrow: 1}, Children: []Node{
+			View{StyleFunc: func() Style {
+				s := Style{FlexGrow: 1, Background: bg.Get()}
+				if half.Get() {
+					s.Width = Pct(50)
+				}
+				if faded.Get() {
+					s.Opacity = Alpha(0.5)
+				}
+				return s
+			}, Children: []Node{View{Style: Style{Height: Pt(20), Background: RGB(0xff0000)}}}},
+		}}
+	})
+	backgrounds := func(b *driver.MountBatch) []Color {
+		var out []Color
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemWindow && it.Window.Action == driver.WindowSetBackground {
+				out = append(out, it.Window.Color)
+			}
+		}
+		return out
+	}
+	step := func(name string, change func(), want ...Color) {
+		t.Helper()
+		if change != nil {
+			change()
+		}
+		if got := backgrounds(h.commit()); !slices.Equal(got, want) {
+			t.Fatalf("%s: backgrounds = %v, want %v", name, got, want)
+		}
+	}
+	step("first", nil, RGB(0x202020))
+	step("unchanged", func() { h.tree.markLayout(h.tree.view) })
+	step("recolored", func() { bg.Set(RGB(0xfafafa)) }, RGB(0xfafafa))
+	step("see-through, the child's red shows", func() { bg.Set(RGBA(0xfafafa, 0.5)) }, RGB(0xff0000))
+	step("faded", func() { bg.Set(RGB(0x101010)); faded.Set(true) }, 0)
+	step("opaque again", func() { faded.Set(false) }, RGB(0x101010))
+	step("not spanning the edge", func() { half.Set(true) }, 0)
+}
+
+// Hoisted overlays and modals (such as toasts, dialogs and sheets) never override or clear the blended title bar color, and transparent pass-through siblings let the opaque color behind them show while translucent ones block it; a zero-width root reports 0 (#2852).
+func TestWindowBackgroundSkipsOverlaysAndTransparentSiblings(t *testing.T) {
+	var dialogOpen, modalOpen, absTint *Signal[bool]
+	h := newHost(t, Size{Width: 200, Height: 100}, func(cx *Scope) Node {
+		dialogOpen, modalOpen, absTint = NewSignal(cx, false), NewSignal(cx, false), NewSignal(cx, false)
+		return View{Style: Style{FlexGrow: 1}, Children: []Node{
+			View{Style: Style{FlexGrow: 1, Background: RGB(0x1e2030)}},
+			// A transparent absolute sibling spanning the top edge passes through until tinted.
+			View{StyleFunc: func() Style {
+				s := Style{Position: Absolute, Left: Pt(0), Top: Pt(0), Width: Pct(100), Height: Pt(40)}
+				if absTint.Get() {
+					s.Background = RGBA(0x000000, 0.5)
+				}
+				return s
+			}},
+			// A permanently mounted transparent top overlay, as ui.Toasts mounts.
+			Overlay{Style: Style{Position: Absolute, Left: Pt(0), Top: Pt(0), Width: Pct(100), Height: Pt(60)}},
+			// A covering translucent overlay, as ui.Dialog or ui.Sheet mounts.
+			Show{When: dialogOpen.Get, Then: func(*Scope) Node {
+				return Overlay{Style: Style{Position: Absolute, Left: Pt(0), Top: Pt(0), Width: Pct(100), Height: Pct(100), Background: RGBA(0x000000, 0.4)}}
+			}},
+			// A modal layer hoisted onto the root view.
+			Show{When: modalOpen.Get, Then: func(*Scope) Node {
+				return Modal{Style: Style{FlexGrow: 1, Background: RGB(0xffffff)}}
+			}},
+		}}
+	})
+	backgrounds := func(b *driver.MountBatch) []Color {
+		var out []Color
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemWindow && it.Window.Action == driver.WindowSetBackground {
+				out = append(out, it.Window.Color)
+			}
+		}
+		return out
+	}
+	step := func(name string, change func(), want ...Color) {
+		t.Helper()
+		if change != nil {
+			change()
+		}
+		if got := backgrounds(h.commit()); !slices.Equal(got, want) {
+			t.Fatalf("%s: backgrounds = %v, want %v", name, got, want)
+		}
+	}
+	step("with transparent overlay and absolute sibling", nil, RGB(0x1e2030))
+	step("opening translucent dialog overlay keeps background", func() { dialogOpen.Set(true) })
+	step("closing dialog overlay keeps background", func() { dialogOpen.Set(false) })
+	step("opening modal keeps background", func() { modalOpen.Set(true) })
+	step("closing modal keeps background", func() { modalOpen.Set(false) })
+	step("tinting absolute sibling clears blended color", func() { absTint.Set(true) }, 0)
+	step("clearing absolute sibling tint restores color", func() { absTint.Set(false) }, RGB(0x1e2030))
+
+	zero := newHost(t, Size{Width: 0, Height: 100}, func(*Scope) Node {
+		return View{Style: Style{FlexGrow: 1, Background: RGB(0x1e2030)}}
+	})
+	if got := backgrounds(zero.commit()); len(got) != 0 {
+		t.Fatalf("zero-width root: backgrounds = %v, want none", got)
+	}
+}
+
+func TestIdleTimeAnswersOnceAndReportsUnsupported(t *testing.T) {
+	h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node { return View{} })
+	h.tree.SetEnvironment(Environment{OS: OSMacOS, CanReadIdleTime: true})
+	if !Untracked(h.root, h.root.CanReadIdleTime) {
+		t.Fatal("CanReadIdleTime is false where the platform answers")
+	}
+	var got time.Duration
+	var available bool
+	calls := 0
+	done := func(d time.Duration, ok bool) {
+		got, available = d, ok
+		calls++
+	}
+	h.root.IdleTime(done)
+	var id uint32
+	for _, it := range h.commit().Items {
+		if it.Kind == driver.ItemIdleTime {
+			id = it.Count
+		}
+	}
+	if id == 0 || calls != 0 {
+		t.Fatalf("request id = %d, calls = %d", id, calls)
+	}
+	answer := driver.Event{Kind: driver.EventIdleTime, Count: id, Duration: 90 * time.Second, Finished: true}
+	h.tree.Dispatch(answer)
+	h.tree.Dispatch(answer)
+	if got != 90*time.Second || !available || calls != 1 {
+		t.Fatalf("got %v, available = %v, calls = %d", got, available, calls)
+	}
+	for _, env := range []Environment{{OS: OSLinux}, {OS: OSWindows, CanReadIdleTime: true, Simulated: true}} {
+		before := calls
+		h.tree.SetEnvironment(env)
+		h.root.IdleTime(done)
+		for _, it := range h.commit().Items {
+			if it.Kind == driver.ItemIdleTime {
+				t.Fatalf("environment %+v asked the platform", env)
+			}
+		}
+		if got != 0 || available || calls != before+1 || Untracked(h.root, h.root.CanReadIdleTime) {
+			t.Fatalf("unsupported environment %+v returned %v, available = %v, calls = %d", env, got, available, calls-before)
+		}
 	}
 }

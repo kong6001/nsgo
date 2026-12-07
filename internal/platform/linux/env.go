@@ -87,43 +87,47 @@ func (w *window) environment() driver.Environment {
 	}
 	front, followed := frontmostApp()
 	return driver.Environment{
-		LaunchedAtLogin:  w.opts.LaunchedAtLogin,
-		DeviceName:       deviceName,
-		DeviceModel:      deviceModel,
-		Dark:             dark,
-		FontScale:        fontScale,
-		ReduceMotion:     reduce,
-		IncreaseContrast: contrast,
-		ScreenColor:      w.screenColorAvailable(),
-		RTL:              systemDirection() == gtkTextDirRTL || rightToLeft(locale),
-		PixelRatio:       float32(scale),
-		Locale:           locale,
-		KeyCodeNames:     w.keyboardCodeNames(),
-		LocaleSettings:   localeSettings(),
-		Displays:         displays(),
-		DisplayID:        w.currentDisplayID(),
-		OS:               driver.OSLinux,
-		CanLockPointer:   w.canLockPointer(),
-		HasWebView:       true,
-		CanSendInput:     w.canSendWebInput(),
-		OSVersion:        osVersion(),
-		Idiom:            driver.IdiomDesktop,
-		TitleBar:         w.titleBarArea(),
-		Maximized:        w.win != 0 && gtkWindowIsMaximized(w.win) != 0,
-		FullScreen:       w.chrome.fullScreen,
-		Minimized:        minimized,
-		WindowFrame:      frame,
-		CanDockPanels:    w.canDockPanels(),
-		Lifecycle:        w.lifecycle(),
-		LowPowerMode:     lowPowerMode(),
-		Speak:            speakAvailable(),
-		ScanCode:         scanCameraAvailable(),
-		Camera:           scanCameraAvailable(),
-		Gamepads:         true,
-		Audio:            loadSound(),
-		DiscoverServices: true,
-		AudioSchedule:    loadSound(),
-		GPU:              loadGPU(),
+		LaunchedAtLogin:   w.opts.LaunchedAtLogin,
+		DeviceName:        deviceName,
+		DeviceModel:       deviceModel,
+		Dark:              dark,
+		FontScale:         fontScale,
+		ReduceMotion:      reduce,
+		IncreaseContrast:  contrast,
+		ScreenColor:       w.screenColorAvailable(),
+		RTL:               systemDirection() == gtkTextDirRTL || rightToLeft(locale),
+		PixelRatio:        float32(scale),
+		Locale:            locale,
+		KeyCodeNames:      w.keyboardCodeNames(),
+		LocaleSettings:    localeSettings(),
+		Displays:          displays(),
+		DisplayID:         w.currentDisplayID(),
+		OS:                driver.OSLinux,
+		CanLockPointer:    w.canLockPointer(),
+		CanRenderDrawings: true,
+		HasWebView:        true,
+		CanSendInput:      w.canSendWebInput(),
+		OSVersion:         osVersion(),
+		Idiom:             driver.IdiomDesktop,
+		TitleBar:          w.titleBarArea(),
+		Maximized:         w.win != 0 && gtkWindowIsMaximized(w.win) != 0,
+		FullScreen:        w.chrome.fullScreen,
+		Minimized:         minimized,
+		WindowFrame:       frame,
+		NativeWindow:      w.nativeWindow(),
+		CanDockPanels:     w.canDockPanels(),
+		Lifecycle:         w.lifecycle(),
+		LowPowerMode:      lowPowerMode(),
+		Battery:           battery(),
+		Speak:             speakAvailable(),
+		ScanCode:          scanCameraAvailable(),
+		Camera:            scanCameraAvailable(),
+		Gamepads:          true,
+		ClipboardFiles:    true,
+		Audio:             loadSound(),
+		DiscoverServices:  true,
+		AudioSchedule:     loadSound(),
+		GPU:               loadGPU(),
 
 		AudioPlaybackControls: loadSound(),
 		CanQuickLook:          w.canQuickLook(),
@@ -142,6 +146,7 @@ func (w *window) environment() driver.Environment {
 
 		// Only an X11 session says which window is in front.
 		CanReadFrontmostApp: followed,
+		CanReadIdleTime:     canReadIdleTime(),
 		CustomCursor:        true,
 
 		// A window or panel cleared of its background shows through only while the display composites (look.go).
@@ -218,7 +223,7 @@ func displays() []driver.DisplayInfo {
 	watchDisplays(model)
 	count := gListModelGetNItems(model)
 	out := make([]driver.DisplayInfo, 0, count)
-	for i := uint32(0); i < count; i++ {
+	for i := range count {
 		monitor := gListModelGetItem(model, i)
 		if monitor == 0 {
 			continue
@@ -589,6 +594,7 @@ func windowStateCallback(window, pspec, data uintptr) {
 		w.showMenuBar()
 	}
 	w.updateEnvironment()
+	w.updatePointerCursor()
 }
 
 // sessionLocale returns the user's locale as a BCP 47 tag, such as

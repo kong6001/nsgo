@@ -10,7 +10,9 @@ import (
 
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 )
 
@@ -135,6 +137,200 @@ func TestTitleBarLayoutOutlivesItsWindow(t *testing.T) {
 			window.Send(selRelease)
 			pool.Send(sel("drain"))
 			spin()
+		}
+	})
+}
+
+// A window excluded from capture keeps its contents from other processes, its sharing type none, and has AppKit's read-only sharing back once it is not; a window and a panel of their own report that they can be, and a view a host embeds cannot (#2826).
+func TestWindowExcludedFromCapture(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 160, 100), uint(styleTitled|styleClosable), uint(2), false)
+		window.Send(sel("setReleasedWhenClosed:"), false)
+		s := newSurface(Options{Width: 160, Height: 100}, false)
+		s.window, s.id = window, 1
+		window.Send(sel("setContentView:"), s.native)
+		defer apple.OnMain(func() {
+			delete(surfaces, s)
+			delete(views, s.native)
+			s.native.Send(selRelease)
+			window.Send(sel("close"))
+			window.Send(selRelease)
+		})
+		const sharingNone, sharingReadOnly = 0, 1
+		sharing := func() uint { return objc.Send[uint](window, sel("sharingType")) }
+		if got := sharing(); got != sharingReadOnly {
+			t.Fatalf("a new window has sharing type %d; want read-only", got)
+		}
+
+		s.command(&driver.WindowCommand{Action: driver.WindowSetExcludedFromCapture, On: true})
+		if got := sharing(); got != sharingNone || !s.excludedFromCapture {
+			t.Errorf("an excluded window has sharing type %d; want none", got)
+		}
+		s.command(&driver.WindowCommand{Action: driver.WindowSetExcludedFromCapture})
+		if got := sharing(); got == sharingNone {
+			// macOS 26 was seen to keep a window that has its window server window at none in a session without a display; the surface then still refuses Scope.Capture, as it is still excluded.
+			if !s.excludedFromCapture {
+				t.Error("a window the window server keeps out of captures says it is not excluded")
+			}
+			t.Log("the window server kept the window's sharing type at none")
+		} else if got != sharingReadOnly || s.excludedFromCapture {
+			t.Errorf("a window no longer excluded has sharing type %d; want read-only", got)
+		}
+
+		// A deferred window, which has no window server window yet, as one about to first show, takes both.
+		deferred := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 160, 100), uint(styleTitled|styleClosable), uint(2), true)
+		deferred.Send(sel("setReleasedWhenClosed:"), false)
+		defer apple.OnMain(func() { deferred.Send(selRelease) })
+		s.window = deferred
+		s.setExcludedFromCapture(true)
+		if got := objc.Send[uint](deferred, sel("sharingType")); got != sharingNone || !s.excludedFromCapture {
+			t.Errorf("an excluded deferred window has sharing type %d; want none", got)
+		}
+		s.setExcludedFromCapture(false)
+		if got := objc.Send[uint](deferred, sel("sharingType")); got != sharingReadOnly || s.excludedFromCapture {
+			t.Errorf("a deferred window no longer excluded has sharing type %d; want read-only", got)
+		}
+		s.window = window
+
+		if !s.environment().CanExcludeFromCapture {
+			t.Error("a window of its own says it cannot be excluded from capture")
+		}
+		s.kind = driver.SurfacePanel
+		if !s.environment().CanExcludeFromCapture {
+			t.Error("a panel says it cannot be excluded from capture")
+		}
+		s.kind = driver.SurfaceWindow
+		s.embedded = true
+		if s.environment().CanExcludeFromCapture {
+			t.Error("a view a host embeds says it can be excluded from capture")
+		}
+		s.embedded = false
+	})
+}
+
+// The default title bar blends with the content: given the color along its top, the window's background takes it and the bar turns transparent over it, the content staying below the bar with the title shown, and the bar reads in the appearance of that color. Without a color, with TitleBarSystem or behind a material, the bar is AppKit's opaque one over its window color (#2852).
+func TestDefaultTitleBarBlends(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 160, 100), uint(styleTitled|styleClosable|styleMiniaturizable|styleResizable), uint(2), false)
+		window.Send(sel("setReleasedWhenClosed:"), false)
+		s := newSurface(Options{Width: 160, Height: 100}, false)
+		s.window, s.id = window, 1
+		window.Send(sel("setContentView:"), s.native)
+		// Torn down on the main queue, after the layout applyTitleBar queues there (TestTransparentWindow).
+		defer apple.OnMain(func() {
+			delete(surfaces, s)
+			delete(views, s.native)
+			s.native.Send(selRelease)
+			window.Send(sel("close"))
+			window.Send(selRelease)
+		})
+		windowColor := objc.ID(apple.Class("NSColor")).Send(sel("windowBackgroundColor"))
+		check := func(name string, transparent bool, background objc.ID, look string) {
+			t.Helper()
+			if got := objc.Send[bool](window, sel("titlebarAppearsTransparent")); got != transparent {
+				t.Errorf("%s: titlebarAppearsTransparent = %t, want %t", name, got, transparent)
+			}
+			if mask := objc.Send[uint](window, selStyleMask); mask&maskFullSize != 0 {
+				t.Errorf("%s: style mask %#x has a full-size content view", name, mask)
+			}
+			if v := objc.Send[int](window, sel("titleVisibility")); v != titleVisible {
+				t.Errorf("%s: title visibility %d", name, v)
+			}
+			if !objc.Send[bool](window, sel("isOpaque")) || !objc.Send[bool](window.Send(sel("backgroundColor")), sel("isEqual:"), background) {
+				t.Errorf("%s: background %s, want %s", name, apple.GoString(window.Send(sel("backgroundColor")).Send(sel("description"))), apple.GoString(background.Send(sel("description"))))
+			}
+			got := ""
+			if a := window.Send(selStandardButton, 0).Send(selSuperview).Send(sel("appearance")); a != 0 {
+				got = apple.GoString(a.Send(sel("name")))
+			}
+			if got != look {
+				t.Errorf("%s: title bar appearance %q, want %q", name, got, look)
+			}
+		}
+		dark, light := driver.RGB(0x1e2030), driver.RGB(0xf6f6f6)
+		check("before a color", false, windowColor, "")
+		s.command(&driver.WindowCommand{Action: driver.WindowSetBackground, Color: dark})
+		check("dark content", true, nsColor(dark), "NSAppearanceNameDarkAqua")
+		s.command(&driver.WindowCommand{Action: driver.WindowSetBackground, Color: light})
+		check("light content", true, nsColor(light), "NSAppearanceNameAqua")
+		s.command(&driver.WindowCommand{Action: driver.WindowSetTitleBar, TitleBar: driver.TitleBarSystem})
+		check("system title bar", false, windowColor, "")
+		s.command(&driver.WindowCommand{Action: driver.WindowSetTitleBar, TitleBar: driver.TitleBarDefault})
+		check("default again", true, nsColor(light), "NSAppearanceNameAqua")
+		s.setMaterial(driver.WindowMaterialSidebar)
+		if objc.Send[bool](window, sel("titlebarAppearsTransparent")) || objc.Send[bool](window, sel("isOpaque")) {
+			t.Error("a window behind a material blends its title bar or is opaque")
+		}
+		s.setMaterial(driver.WindowMaterialNone)
+		check("material gone", true, nsColor(light), "NSAppearanceNameAqua")
+		s.command(&driver.WindowCommand{Action: driver.WindowSetBackground})
+		check("no color", false, windowColor, "")
+		s.command(&driver.WindowCommand{Action: driver.WindowSetBackground, Color: driver.RGBA(0x1e2030, 0.5)})
+		check("translucent color", false, windowColor, "")
+
+		// An embedded view never mutates its host window's titlebar transparency.
+		s.embedded = true
+		s.titleBar = driver.TitleBarHidden
+		s.applyTitleBarLook()
+		if objc.Send[bool](window, sel("titlebarAppearsTransparent")) {
+			t.Error("an embedded surface changed its host window's titlebar transparency")
+		}
+		s.embedded = false
+		s.titleBar = driver.TitleBarDefault
+	})
+}
+
+// Opening a window with TitleBarSystem keeps AppKit's opaque system title bar even once the core sends WindowSetBackground (#2852).
+func TestOpenWindowTitleBarSystemDoesNotBlend(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		owner := newSurface(Options{}, false)
+		owner.engine = engine.Start(owner, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+		defer owner.destroy()
+		title := t.Name()
+		owner.openSurface(driver.SurfaceConfig{
+			ID:       1,
+			Width:    200,
+			Height:   120,
+			Title:    title,
+			Hidden:   true,
+			TitleBar: driver.TitleBarSystem,
+		})
+		var win *surface
+		for s := range surfaces {
+			if s.id == 1 && s.window != 0 && apple.GoString(s.window.Send(sel("title"))) == title {
+				win = s
+				break
+			}
+		}
+		if win == nil {
+			t.Fatal("window did not open")
+		}
+		defer win.destroy()
+		if win.titleBar != driver.TitleBarSystem {
+			t.Fatalf("opened titleBar = %v, want TitleBarSystem", win.titleBar)
+		}
+		win.command(&driver.WindowCommand{Action: driver.WindowSetBackground, Color: driver.RGB(0x1e2030)})
+		if win.blendsTitleBar() {
+			t.Error("a window opened with TitleBarSystem reports blendsTitleBar")
+		}
+		if objc.Send[bool](win.window, sel("titlebarAppearsTransparent")) {
+			t.Error("a window opened with TitleBarSystem turned its title bar transparent")
+		}
+		windowColor := objc.ID(apple.Class("NSColor")).Send(sel("windowBackgroundColor"))
+		if !objc.Send[bool](win.window.Send(sel("backgroundColor")), sel("isEqual:"), windowColor) {
+			t.Error("a window opened with TitleBarSystem replaced AppKit's window background color")
 		}
 	})
 }

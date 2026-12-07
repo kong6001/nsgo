@@ -33,7 +33,7 @@ cx.RequestPermission(core.PermissionCamera, func(s core.PermissionStatus) {
 
 ## 用途说明
 
-在 macOS 和 iOS 上，请求权限需要应用的 Info.plist 写明用途，由 `nsgo.yaml` 的 `apple.info` 提供；缺少时请求回答不可用并在日志中写出所需的键，因为系统会在询问时终止应用。应用[文案](localization.md)中与之同键的文案（例如 `locales/en.yaml` 中的 `NSCameraUsageDescription: Scans the codes you point it at.`）会翻译这段用途说明，系统随后用用户的语言询问；没有翻译它的语言使用源语言的文案。
+在 macOS、iOS 和 watchOS 上，请求权限需要应用的 Info.plist 写明用途，由 `nsgo.yaml` 的 `apple.info` 提供；缺少时请求回答不可用并在日志中写出所需的键，因为系统会在询问时终止应用。应用[文案](localization.md)中与之同键的文案（例如 `locales/en.yaml` 中的 `NSCameraUsageDescription: Scans the codes you point it at.`）会翻译这段用途说明，系统随后用用户的语言询问；没有翻译它的语言使用源语言的文案。
 
 ```yaml
 apple:
@@ -80,7 +80,7 @@ cx.RequestPermission(core.PermissionLocalNetwork, func(s core.PermissionStatus) 
 
 ## 打开设置
 
-`cx.OpenPermissionSettings` 打开授予某项权限的页面，并回答是否打开：macOS 上是“隐私与安全性”中该权限的面板（包括自动化、通讯录、照片和定位服务，macOS 15 起还有本地网络）或“通知”，iOS 上是“设置”中本应用的页面（通知从 iOS 16 起直接打开通知设置页），Android 上是“设置”中本应用的页面，Windows 上是麦克风、相机或通知的页面。
+`cx.OpenPermissionSettings` 打开授予某项权限的页面，并回答是否打开：macOS 上是“隐私与安全性”中该权限的面板（包括自动化、通讯录、照片和定位服务，macOS 15 起还有本地网络）或“通知”，iOS 上是“设置”中本应用的页面（通知从 iOS 16 起直接打开通知设置页），Android 上是“设置”中本应用的页面，Windows 上是麦克风、相机或通知的页面，小程序中对麦克风、相机和蓝牙会打开小程序设置页（`openSetting`）。
 
 对于 `PermissionLocation` 和 `PermissionBackgroundLocation`，macOS 打开“定位服务”；`PermissionMotion` 打开“运动与健身”，但 macOS 尚不提供运动采样。iOS 和 Android 对这三项权限都打开本应用的设置页面。打开设置不会请求或授予权限。
 
@@ -106,7 +106,8 @@ stop := desktop.GuidePermission(cx, core.PermissionAccessibility, desktop.GuideO
 | Linux | 沙盒外不受限；通知反映通知服务是否响应；在 Flatpak 和 Snap 中通过桌面 Portal 读取和请求相机，通过 Portal 与 PipeWire 读取和请求麦克风 |
 | Web | 麦克风和相机（在 Firefox 中为未知）、通知、位置（不含后台位置）以及移动浏览器上的运动 |
 | Android | 在 `android.permissions` 中声明了的麦克风、相机、日历、蓝牙和媒体资料库；本地网络不受限 |
-| Apple Watch、小程序 | 通知、定位和运动走各自服务；其余系统保管的权限目前为未知 |
+| Apple Watch | 麦克风、日历、提醒事项、蓝牙、通知、定位和运动；通讯录和本地网络为未知；相机、照片、媒体资料库及仅限 Mac 的权限为不可用 |
+| 小程序 | 在微信、QQ、抖音和支付宝小程序中通过 `getSetting`、`authorize`（宿主提供时）与 `openSetting` 检查、请求麦克风、相机和蓝牙权限并打开设置页；其余权限为不可用 |
 
 定位和运动权限在有对应传感器的平台上都能读取和请求，`PermissionNotifications` 与[通知](notifications.md)一致。在移动 Safari 上，请在点按处理函数中请求 `PermissionMotion`。
 
@@ -119,6 +120,8 @@ app.PermissionAnswers[core.PermissionMicrophone] = core.PermissionDenied
 app.Press("id:record")
 app.Find("text:The microphone is off")
 ```
+
+在 `nsgo test -target` 下由平台回答，有提示框的平台会弹出提示框，直到测试自己回答这项权限：一旦 `app.PermissionAnswers` 中有它的答案、通知有 `app.NotificationAnswer`，或者 `app.GrantPermission` 打开了它，模型就从下一步起像无界面测试时一样回答它的请求，并保存应用显示的通知，平台不再显示它们。这样在无人值守的机器上（例如 CI runner）测试不会卡在提示框上。
 
 ## 下一步
 

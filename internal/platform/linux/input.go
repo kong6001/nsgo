@@ -4,6 +4,7 @@ package linux
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -94,19 +95,24 @@ func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) 
 	w.hideMenuBar()
 	w.currentEvent = gtkEventControllerGetCurrentEvent(gesture)
 	defer func() { w.currentEvent = 0 }()
+	at := driver.Point{X: driver.Points(x), Y: driver.Points(y)}
+	button := gtkGestureSingleGetCurrentButton(gesture)
+	device := gtkGestureGetDevice(gesture)
+	if w.beginWindowResize(button, device, at) {
+		w.lastPointer, w.pressConsumed, w.pressedDown, w.panning, w.windowMove, w.dragOut.from = at, true, false, nil, nil, nil
+		return
+	}
 	// Presses on a field, a page or a video's controls are theirs, even
 	// where they bubble up here.
 	if w.nativeAt(gtkWidgetPick(w.surface, x, y, gtkPickDefault)) {
-		w.pressConsumed, w.pressedDown = true, false
+		w.pressConsumed, w.pressedDown, w.dragOut.from = true, false, nil
 		return
 	}
 	if w.embedded && w.focusedView() == nil {
 		// A host's widget takes the keys once pressed. A focused control in it already has them, and grabbing the surface would blur it.
 		gtkWidgetGrabFocus(w.surface)
 	}
-	w.pointerDown(driver.Point{X: driver.Points(x), Y: driver.Points(y)},
-		gtkGestureSingleGetCurrentButton(gesture), gtkGestureGetDevice(gesture),
-		gtkEventControllerGetCurrentEventState(gesture), int(n))
+	w.pointerDown(at, button, device, gtkEventControllerGetCurrentEventState(gesture), int(n))
 }
 
 // onEntry reports whether surface point at is on the field v, the topmost field there.
@@ -118,10 +124,20 @@ func (w *window) onEntry(v *view, at driver.Point) bool {
 // pointerDown follows a press of button at surface point at, the clicks'
 // press in a row, with modifiers state.
 func (w *window) pointerDown(at driver.Point, button uint32, device uintptr, state uint32, clicks int) {
-	// Test input enters here without GTK's legacy controller. A press after a key must still report pointer input and hide focus rings.
-	w.engine.InputModality(driver.ModalityPointer)
 	w.shieldScroll.reset()
 	w.lastPointer, w.pressConsumed, w.pressedDown, w.windowMove = at, false, false, nil
+	// Only this press may drag files out: panDown notes its view, and a press that returns before it (a braked touch, a scroll bar, a text selection) leaves none.
+	w.dragOut.from = nil
+	// On X11 the released GTK 4 gives a touch's events the core pointer as their device, whose source is the mouse, so a touch is also known by its event's type.
+	touch := button == 1 && (isTouch(device) || w.currentEvent != 0 && gdkEventGetEventType(w.currentEvent) == gdkTouchBegin)
+	if !touch && w.beginWindowResize(button, device, at) {
+		w.touching = nil
+		w.pressConsumed = true
+		w.panning = nil
+		return
+	}
+	// Test input enters here without GTK's legacy controller. A press after a key must still report pointer input and hide focus rings.
+	w.engine.InputModality(driver.ModalityPointer)
 	if button == 1 && !isTouch(device) {
 		root := w.view(w.root)
 		var target *view
@@ -141,8 +157,6 @@ func (w *window) pointerDown(at driver.Point, button uint32, device uintptr, sta
 		clicks -= w.clickSkip
 	}
 	w.down = driver.Event{Modifiers: modifiers(state), Count: uint32(max(clicks, 1)), Page: at}
-	// On X11 the released GTK 4 gives a touch's events the core pointer as their device, whose source is the mouse, so a touch is also known by its event's type.
-	touch := button == 1 && (isTouch(device) || w.currentEvent != 0 && gdkEventGetEventType(w.currentEvent) == gdkTouchBegin)
 	braked := false
 	if touch {
 		braked = w.touchDown(at)
@@ -224,7 +238,7 @@ func clickReleasedCallback(gesture uintptr, n int32, x, y float64, data uintptr)
 
 // pointerUp follows the release of a press at surface point at.
 func (w *window) pointerUp(at driver.Point) {
-	w.windowMove = nil
+	w.windowMove, w.dragOut.from = nil, nil // a press released short of GTK's drag threshold drags nothing later
 	w.selectUp()
 	w.touch(w.fingers.Up(at))
 	w.cancelLongPress()
@@ -259,9 +273,13 @@ func leaveCallback(controller uintptr, data uintptr) {
 		return
 	}
 	w.pointerIn = false
-	if w.cursorText != nil {
-		w.setCursor(w.cursorText)
+	if old := w.cursorEdge; old != nil {
+		w.cursorEdge = nil
+		w.setCursor(old)
+	}
+	if old := w.cursorText; old != nil {
 		w.cursorText = nil
+		w.setCursor(old)
 	}
 	w.hoverViews()
 	if w.barDrag == nil {
@@ -662,9 +680,14 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 	if w.keyDown(keycode, keyval, state, repeat) {
 		// Alt released after a key it took does not toggle the menu bar.
 		w.chrome.altAlone = false
+		w.keyMatcher.Reset()
 		return 1
 	}
-	if w.selectKey(keyval, state) || w.shortcut(keyval, state, repeat) || w.controlKey(keyval, state, repeat) {
+	if w.keyMatcher.Pending(time.Now()) && w.shortcut(keyval, state, repeat) {
+		w.chrome.altAlone = false
+		return 1
+	}
+	if w.selectKey(keyval, state) || w.shortcut(keyval, state, repeat) || w.canvasPartKey(keyval, state, repeat) || w.controlKey(keyval, state, repeat) {
 		w.chrome.altAlone = false
 		return 1
 	}
@@ -678,10 +701,12 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 		return 0 // the page's keys, Escape among them, and the field's
 	}
 	if keyval == gdkEscape {
-		if w.focus != nil {
+		// Escape goes back from a field too, which still has the focus as the engine routes the back, then leaves it.
+		focus := w.focus
+		w.back()
+		if focus != nil && w.focus == focus {
 			w.focusEntry(nil)
 		}
-		w.back()
 		return 1
 	}
 	return 0
@@ -722,6 +747,7 @@ func (w *window) setupInputs() {
 	gSignalConnect(drag, "drag-update", cbDragUpdate, w.handle)
 	gSignalConnect(drag, "drag-end", cbDragEnd, w.handle)
 	gtkWidgetAddController(w.surface, drag)
+	w.setupFileDrag()
 
 	zoom := gtkGestureZoomNew()
 	gSignalConnect(zoom, "scale-changed", cbZoomChanged, w.handle)
@@ -766,11 +792,19 @@ func (w *window) hitEvent(p driver.Point, kind driver.EventKind) *view {
 	return hit(root, p, func(v *view) bool { return v.events.Has(kind) })
 }
 
-// panDown starts following a drag at p if a view there follows pans.
+// panDown starts following a drag at p if a view there follows pans, or notes the view a drag there would drag files out of.
 func (w *window) panDown(p driver.Point) {
-	w.panning = nil
-	v := w.hitEvent(p, driver.EventPan)
+	w.panning, w.dragOut.from = nil, nil
+	root := w.view(w.root)
+	if root == nil {
+		return
+	}
+	v := hit(root, p, func(v *view) bool { return v.events.Has(driver.EventPan) || v.dragsFiles() })
 	if v == nil {
+		return
+	}
+	if v.dragsFiles() {
+		w.dragOut.from = v // the surface's drag source takes it past GTK's drag threshold
 		return
 	}
 	w.panning = &pan{v: v, start: p, last: p, lastTime: time.Now(), activation: v.props.PanActivation}
@@ -914,6 +948,113 @@ type windowMove struct {
 // windowMoveSlop is how far a press on a window drag region travels before it moves the window, in points, as GTK's drag threshold.
 const windowMoveSlop = 8
 
+const (
+	// windowResizeBorder is the hit width of an undecorated hidden-title-bar
+	// window's edge resize handles in points; windowResizeCorner widens the
+	// corner grab zone along the perpendicular axis once on an edge.
+	windowResizeBorder driver.Points = 6
+	windowResizeCorner driver.Points = 14
+)
+
+// GdkSurfaceEdge values from <gdk/gdksurface.h>.
+const (
+	gdkSurfaceEdgeNorthWest int32 = 0
+	gdkSurfaceEdgeNorth     int32 = 1
+	gdkSurfaceEdgeNorthEast int32 = 2
+	gdkSurfaceEdgeWest      int32 = 3
+	gdkSurfaceEdgeEast      int32 = 4
+	gdkSurfaceEdgeSouthWest int32 = 5
+	gdkSurfaceEdgeSouth     int32 = 6
+	gdkSurfaceEdgeSouthEast int32 = 7
+)
+
+// windowResizeEdge reports which border or corner of a size-sized window at
+// falls on, along with the CSS cursor name for that resize direction.
+func windowResizeEdge(at driver.Point, size driver.Size) (edge int32, cursor string, ok bool) {
+	if size.Width <= 0 || size.Height <= 0 {
+		return 0, "", false
+	}
+	if at.X < 0 || at.Y < 0 || at.X > size.Width || at.Y > size.Height {
+		return 0, "", false
+	}
+	border := min(windowResizeBorder, size.Width/4, size.Height/4)
+	if border <= 0 {
+		return 0, "", false
+	}
+	corner := max(border, min(windowResizeCorner, size.Width/3, size.Height/3))
+	left := at.X < border
+	right := at.X >= size.Width-border
+	top := at.Y < border
+	bottom := at.Y >= size.Height-border
+	if !left && !right && !top && !bottom {
+		return 0, "", false
+	}
+	if top || bottom {
+		left = at.X < corner
+		right = at.X >= size.Width-corner
+	}
+	if left || right {
+		top = at.Y < corner
+		bottom = at.Y >= size.Height-corner
+	}
+	switch {
+	case top && left:
+		return gdkSurfaceEdgeNorthWest, "nw-resize", true
+	case top && right:
+		return gdkSurfaceEdgeNorthEast, "ne-resize", true
+	case bottom && left:
+		return gdkSurfaceEdgeSouthWest, "sw-resize", true
+	case bottom && right:
+		return gdkSurfaceEdgeSouthEast, "se-resize", true
+	case top:
+		return gdkSurfaceEdgeNorth, "n-resize", true
+	case bottom:
+		return gdkSurfaceEdgeSouth, "s-resize", true
+	case left:
+		return gdkSurfaceEdgeWest, "w-resize", true
+	case right:
+		return gdkSurfaceEdgeEast, "e-resize", true
+	default:
+		return 0, "", false
+	}
+}
+
+// resizeEdge reports the resize handle under surface point at for an
+// undecorated hidden-title-bar window that can currently be resized.
+func (w *window) resizeEdge(at driver.Point) (edge int32, cursor string, ok bool) {
+	if !w.hidden() || !w.ownWindow() || w.transparent || windowFixedSize(w.chrome.constraints) || w.surface == 0 || w.win == 0 {
+		return 0, "", false
+	}
+	if gtkWindowIsMaximized(w.win) != 0 || gtkWindowIsFullscreen(w.win) != 0 {
+		return 0, "", false
+	}
+	size := driver.Size{
+		Width:  driver.Points(gtkWidgetGetWidth(w.surface)),
+		Height: driver.Points(gtkWidgetGetHeight(w.surface)),
+	}
+	return windowResizeEdge(at, size)
+}
+
+// beginWindowResize hands a left-button mouse press on an undecorated
+// hidden-title-bar window's edge or corner to the window manager to resize the
+// window.
+func (w *window) beginWindowResize(button uint32, device uintptr, at driver.Point) bool {
+	if button != 1 || device == 0 || isTouch(device) ||
+		w.currentEvent != 0 && gdkEventGetEventType(w.currentEvent) == gdkTouchBegin {
+		return false
+	}
+	edge, _, ok := w.resizeEdge(at)
+	if !ok {
+		return false
+	}
+	surface := gtkNativeGetSurface(gtkWidgetGetNative(w.surface))
+	if surface == 0 {
+		return false
+	}
+	gdkToplevelBeginResize(surface, edge, device, 1, float64(at.X), float64(at.Y), 0)
+	return true
+}
+
 // beginWindowDrag takes a press of button that is in a window drag region and not on a nearer control: the second press of a double click does what the desktop's title bars do, and another press of the first button moves the window once it is dragged.
 func (w *window) beginWindowDrag(button uint32, device uintptr, at driver.Point) bool {
 	root := w.view(w.root)
@@ -925,7 +1066,7 @@ func (w *window) beginWindowDrag(button uint32, device uintptr, at driver.Point)
 		return false
 	}
 	if control := hit(root, at, func(v *view) bool {
-		return v.events.Has(driver.EventPress) || v.events.Has(driver.EventPan) || v.kind == driver.KindInput || v.kind == driver.KindWeb
+		return v.events.Has(driver.EventPress) || v.events.Has(driver.EventPan) || v.dragsFiles() || v.kind == driver.KindInput || v.kind == driver.KindWeb
 	}); control != nil && control != drag && descendant(control, drag) {
 		return false
 	}
@@ -1094,6 +1235,7 @@ func (w *window) keyUp(keycode, keyval, state uint32) {
 
 // releaseKeys reports every key held whose down was reported as coming up, with no modifiers, and forgets every key held, as the window loses the keyboard: their releases go to another window, and a key pressed again on return is a new press, not a repeat.
 func (w *window) releaseKeys() {
+	w.keyMatcher.Reset()
 	w.chrome.altAlone = false
 	for keycode, k := range w.held {
 		if k.reported && w.engine != nil {
@@ -1177,6 +1319,7 @@ func (w *window) countMouseClicks(btn driver.MouseButton, at driver.Point) uint3
 
 // mouseButtonDown reports btn going down at surface point at with modifiers mods.
 func (w *window) mouseButtonDown(btn driver.MouseButton, at driver.Point, mods driver.Modifiers) bool {
+	w.keyMatcher.Reset()
 	if btn == driver.MouseButtonNone || w.engine == nil {
 		return false
 	}
@@ -1302,7 +1445,7 @@ func (w *window) shortcut(keyval, state uint32, repeat bool) bool {
 	} else if v := w.controlFocus; v != nil && !v.deleted {
 		focus = driver.FocusKeyUse(v.kind, v.props.Role, v.events.Pressable())
 	}
-	if id, consumed := driver.FindKey(w.keys, names, focus, repeat); consumed {
+	if id, consumed := w.keyMatcher.Match(names, focus, repeat, time.Now()); consumed {
 		if id != 0 {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 		}
@@ -1311,12 +1454,7 @@ func (w *window) shortcut(keyval, state uint32, repeat bool) bool {
 	if editing && state&(gdkControl|gdkAlt|gdkSuper|gdkMeta) == 0 {
 		return false // a field's or a page's own keys
 	}
-	for _, key := range names {
-		if w.menuShortcut(key) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(names, w.menuShortcut)
 }
 
 func keyReleasedCallback(controller uintptr, keyval, keycode, state uint32, data uintptr) {
@@ -1526,8 +1664,12 @@ func shieldCallback(controller, event, data uintptr) int32 {
 
 func (w *window) shield(event uintptr) bool {
 	typ := gdkEventGetEventType(event)
-	if typ == gdkButtonPress || typ == gdkTouchBegin {
+	if typ == gdkTouchBegin {
 		w.engine.InputModality(driver.ModalityPointer)
+		w.shieldScroll.reset()
+		return false
+	}
+	if typ == gdkButtonPress {
 		w.shieldScroll.reset()
 	}
 	if typ != gdkMotionNotify && typ != gdkButtonPress && typ != gdkButtonRelease && typ != gdkScrollEvent && typ != gdkTouchpadHold {
@@ -1535,7 +1677,20 @@ func (w *window) shield(event uintptr) bool {
 	}
 	at, ok := w.eventPoint(event)
 	if !ok {
+		if typ == gdkButtonPress {
+			w.engine.InputModality(driver.ModalityPointer)
+		}
 		return false
+	}
+	if typ == gdkButtonPress && !w.shielding &&
+		w.beginWindowResize(gdkButtonEventGetButton(event), gdkEventGetDevice(event), at) {
+		w.chrome.altAlone = false
+		w.hideMenuBar()
+		w.lastPointer, w.pressConsumed, w.pressedDown, w.panning, w.windowMove, w.dragOut.from = at, true, false, nil, nil, nil
+		return true
+	}
+	if typ == gdkButtonPress {
+		w.engine.InputModality(driver.ModalityPointer)
 	}
 	// Report mouse button downs and ups for all five buttons directly from GDK button events so simultaneous multi-button holds are not dropped by GtkGestureSingle.
 	if (typ == gdkButtonPress || typ == gdkButtonRelease) && !isTouch(gdkEventGetDevice(event)) {

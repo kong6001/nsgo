@@ -11,8 +11,10 @@ import (
 type labelRelations struct {
 	forRef            *Ref
 	by                []*Ref
+	describedBy       []*Ref
 	target            *node
 	name              string
+	description       string
 	ids               *[]NodeID
 	disabled, invalid bool
 	registered        bool
@@ -23,11 +25,27 @@ func (t *Tree) setLabels(n *node, target *Ref, by []*Ref) {
 		if target == nil && len(by) == 0 {
 			return
 		}
-		n.labels = new(labelRelations)
+		n.ownExtra().labels = new(labelRelations)
 	}
 	l := n.labels
 	l.forRef, l.by = target, slices.Clone(by)
-	if !l.registered {
+	t.registerLabels(n)
+}
+
+// setDescribedBy describes n by the visible elements of refs, as setLabels names it.
+func (t *Tree) setDescribedBy(n *node, refs []*Ref) {
+	if n.labels == nil {
+		if len(refs) == 0 {
+			return
+		}
+		n.ownExtra().labels = new(labelRelations)
+	}
+	n.labels.describedBy = slices.Clone(refs)
+	t.registerLabels(n)
+}
+
+func (t *Tree) registerLabels(n *node) {
+	if l := n.labels; !l.registered {
 		l.registered = true
 		t.labels = append(t.labels, n)
 	}
@@ -74,7 +92,7 @@ func (n *node) labelTarget() *node {
 
 // labelProps applies state projection without changing the element's props.
 func (n *node) labelProps() driver.ViewProps {
-	p := n.props
+	p := *n.props
 	if n.input != nil && n.input.config.Disabled {
 		p.Disabled = true
 	}
@@ -97,6 +115,7 @@ func (t *Tree) updateLabels() bool {
 	live := t.labels[:0]
 	by := map[*node][]*node{}
 	targets := map[*node]*node{}
+	described := map[*node][]*node{}
 	involved := map[*node]bool{}
 	for _, n := range t.labels {
 		if n.deleted {
@@ -110,6 +129,11 @@ func (t *Tree) updateLabels() bool {
 		for _, r := range n.labels.by {
 			if source := t.labelRef(n, r); source != nil && !slices.Contains(by[n], source) {
 				by[n] = append(by[n], source)
+			}
+		}
+		for _, r := range n.labels.describedBy {
+			if source := t.labelRef(n, r); source != nil && !slices.Contains(described[n], source) {
+				described[n] = append(described[n], source)
 			}
 		}
 		if target := t.labelRef(n, n.labels.forRef); target != nil {
@@ -206,7 +230,7 @@ func (t *Tree) updateLabels() bool {
 	changed := false
 	for n := range involved {
 		if n.labels == nil {
-			n.labels = new(labelRelations)
+			n.ownExtra().labels = new(labelRelations)
 		}
 		l := n.labels
 		var ids []NodeID
@@ -235,6 +259,13 @@ func (t *Tree) updateLabels() bool {
 				l.ids = &ids
 			}
 		}
+		var notes []string
+		for _, s := range described[n] {
+			if text := name(s, map[*node]bool{n: true}); text != "" {
+				notes = append(notes, text)
+			}
+		}
+		description := strings.Join(notes, " ")
 		disabled, invalid := false, false
 		seen := map[*node]bool{n: true}
 		for target := targets[n]; target != nil && !seen[target]; target = targets[target] {
@@ -246,15 +277,15 @@ func (t *Tree) updateLabels() bool {
 			}
 			invalid = invalid || target.props.Invalid
 		}
-		if l.name != text || l.target != targets[n] || l.disabled != disabled || l.invalid != invalid || idsChanged {
-			l.name, l.target, l.disabled, l.invalid = text, targets[n], disabled, invalid
+		if l.name != text || l.description != description || l.target != targets[n] || l.disabled != disabled || l.invalid != invalid || idsChanged {
+			l.name, l.description, l.target, l.disabled, l.invalid = text, description, targets[n], disabled, invalid
 			if t.restyle(n) {
 				t.markLayout(n)
 			}
 			t.restyleGroup(n)
 			changed = true
 		}
-		if l.target != nil || l.ids != nil {
+		if l.target != nil || l.ids != nil || l.description != "" {
 			t.labelled = append(t.labelled, n)
 		}
 	}

@@ -22,6 +22,7 @@ type fakeLocalCapture struct {
 	rate        int
 	channels    int
 	openErr     error
+	device      string
 	onSamples   func([]int16)
 	onInterrupt func(bool)
 	onError     func(error)
@@ -52,6 +53,9 @@ func withLocalRecorder(t *testing.T, h localRecorderHooks) string {
 	dir := filepath.Join(t.TempDir(), "recordings")
 	prevDir := driver.RecordingsDir()
 	driver.SetRecordingsDir(dir)
+	if h.hasDevice == nil {
+		h.hasDevice = func(string) bool { return true }
+	}
 	if h.authorize == nil {
 		h.authorize = func() error { return nil }
 	}
@@ -78,8 +82,8 @@ func withLocalRecorder(t *testing.T, h localRecorderHooks) string {
 	return dir
 }
 
-func fakeOpener(fc *fakeLocalCapture) func(int, int, func([]int16), func(bool), func(error)) (*captureSession, error) {
-	return func(rate, channels int, onSamples func([]int16), onInterrupt func(bool), onError func(error)) (*captureSession, error) {
+func fakeOpener(fc *fakeLocalCapture) func(string, int, int, func([]int16), func(bool), func(error)) (*captureSession, error) {
+	return func(device string, rate, channels int, onSamples func([]int16), onInterrupt func(bool), onError func(error)) (*captureSession, error) {
 		if fc.openErr != nil {
 			return nil, fc.openErr
 		}
@@ -96,6 +100,7 @@ func fakeOpener(fc *fakeLocalCapture) func(int, int, func([]int16), func(bool), 
 		}
 		fc.stopped.Store(false)
 		fc.mu.Lock()
+		fc.device = device
 		fc.onSamples = onSamples
 		fc.onInterrupt = onInterrupt
 		fc.onError = onError
@@ -106,6 +111,45 @@ func fakeOpener(fc *fakeLocalCapture) func(int, int, func([]int16), func(bool), 
 			stop:     func() { fc.stopped.Store(true) },
 			resume:   func() { fc.resumed.Add(1) },
 		}, nil
+	}
+}
+
+// TestLocalRecordWAVOpensTheChosenDevice checks that RecordOptions.Device reaches the platform's capture, empty for the default.
+func TestLocalRecordWAVOpensTheChosenDevice(t *testing.T) {
+	fc := &fakeLocalCapture{}
+	withLocalRecorder(t, localRecorderHooks{open: fakeOpener(fc)})
+	for _, device := range []string{"headset-uid", ""} {
+		r, err := RecordWAV("take-"+device+".wav", RecordOptions{Device: device})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Stop()
+		fc.mu.Lock()
+		got := fc.device
+		fc.mu.Unlock()
+		if got != device {
+			t.Errorf("opened device %q, want %q", got, device)
+		}
+	}
+}
+
+// TestLocalRecordWAVRefusesUnknownDeviceBeforeAsking checks that an input the system does not list fails with ErrNoDevice without the permission prompt or a file.
+func TestLocalRecordWAVRefusesUnknownDeviceBeforeAsking(t *testing.T) {
+	fc := &fakeLocalCapture{}
+	asked := false
+	dir := withLocalRecorder(t, localRecorderHooks{
+		hasDevice: func(id string) bool { return id == "headset-uid" },
+		authorize: func() error { asked = true; return nil },
+		open:      fakeOpener(fc),
+	})
+	if _, err := RecordWAV("take.wav", RecordOptions{Device: "unplugged-uid"}); !errors.Is(err, ErrNoDevice) {
+		t.Fatalf("RecordWAV = %v, want ErrNoDevice", err)
+	}
+	if asked {
+		t.Error("RecordWAV asked for the microphone before refusing the device")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("RecordWAV left %d files", len(entries))
 	}
 }
 

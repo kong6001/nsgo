@@ -21,31 +21,10 @@ import (
 	androidruntime "github.com/nsgo-dev/nsgo/internal/platform/android/runtime"
 )
 
-const noticesName = "THIRD_PARTY_NOTICES.txt"
-
-type licensePolicy struct {
-	Unknown  string   `yaml:"unknown"`
-	Copyleft string   `yaml:"copyleft"`
-	Allow    []string `yaml:"allow"`
-}
-
-func (policy licensePolicy) validate() error {
-	for _, rule := range []struct{ name, value string }{
-		{"unknown", policy.Unknown}, {"copyleft", policy.Copyleft},
-	} {
-		switch rule.value {
-		case "", "error", "warn":
-		default:
-			return fmt.Errorf("licenses.%s is %q; use error or warn", rule.name, rule.value)
-		}
-	}
-	for _, module := range policy.Allow {
-		if module == "" || len(strings.Fields(module)) != 1 || strings.TrimSpace(module) != module {
-			return fmt.Errorf("licenses.allow needs exact module paths, got %q", module)
-		}
-	}
-	return nil
-}
+const (
+	noticesName       = "THIRD_PARTY_NOTICES.txt"
+	noticesSourceName = "zz_nsgo_notices.go"
+)
 
 type licenseModule struct {
 	Path, Version, Dir string
@@ -58,10 +37,29 @@ type licensePackage struct {
 	DepOnly, Standard     bool
 	Module                *licenseModule
 	EmbedFiles            []string
+	Error                 *struct{ Err string }
+}
+
+type licenseDocument struct {
+	filename string
+	data     []byte
+}
+
+type licenseFile struct {
+	path    string
+	primary bool
+}
+
+type licenseClassification struct {
+	types    []string
+	copyleft []string
+	unknown  []string
+	docs     []licenseDocument
 }
 
 type licenseSource struct {
 	name, label, root string
+	fallbackDir       string // Go distribution documents installed beside libexec
 	firstParty        bool
 	dirs              map[string]bool
 	files             map[string]bool // explicit native license paths; true for primary texts
@@ -69,8 +67,8 @@ type licenseSource struct {
 
 var licenseClassifier = sync.OnceValues(assets.DefaultClassifier)
 
-// licenseNoticesFile collects the notices of what the build for NSGo's target links, with the native libraries its packages declare for the target (nativeTarget), and returns the file that gives them to core when the app links it.
-func (p *project) licenseNoticesFile(ctx context.Context, target string, env, tags, flags []string, overlay string) (string, error) {
+// collectLicenseNotices sets the notices for the packages and native libraries the target links and reports whether the app also links core.
+func (p *project) collectLicenseNotices(ctx context.Context, target string, env, tags, flags []string, overlay string) (bool, error) {
 	sources := map[string]*licenseSource{}
 	p.nativeLibraries = map[string][]nativeLibrary{}
 	p.nativeLinuxDeps = map[string][]nativeLinuxDeps{}
@@ -88,72 +86,62 @@ func (p *project) licenseNoticesFile(ctx context.Context, target string, env, ta
 		}
 		core, err := p.listLicenseSources(ctx, archTarget, targetEnv, tags, flags, overlay, sources)
 		if err != nil {
-			return "", err
+			return false, err
 		}
 		hasCore = hasCore || core
 	}
 	notices, err := p.renderLicenseNotices(ctx, sources, env)
 	if err != nil {
-		return "", err
+		return false, err
 	}
 	p.thirdPartyNotices = notices
-	if !hasCore {
-		return "", nil
-	}
-	source := fmt.Sprintf("// Written by nsgo: the app's third-party notices.\n\npackage main\n\nimport %q\n\nfunc init() { core.SetBundledThirdPartyNotices(%q) }\n",
-		nsgoModule+"/core", notices)
-	return p.cacheFile("notices", ".go", source)
+	return hasCore, nil
 }
 
-func (p *project) listLicenseSources(ctx context.Context, target string, env, tags, flags []string, overlay string, sources map[string]*licenseSource) (bool, error) {
-	args := append([]string{"list", "-deps", "-json=ImportPath,Dir,Root,DepOnly,Standard,Module,EmbedFiles"}, flags...)
-	if p.testBinary {
-		args = append(args, "-test")
-	}
+// listLicensePackages runs go list -deps with goCmd in dir using fullEnv, tags, flags and overlay over pkgs, returning the decoded packages.
+func listLicensePackages(ctx context.Context, goCmd, dir string, fullEnv, tags, flags []string, overlay string, pkgs []string) ([]licensePackage, error) {
+	args := append([]string{"list", "-deps", "-json=ImportPath,Dir,Root,DepOnly,Standard,Module,EmbedFiles,Error"}, flags...)
 	args = append(args, tagsArgs(tags)...)
 	if overlay != "" {
 		args = append(args, "-overlay", overlay)
 	}
-	cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
-	cmd.Dir = p.Dir
-	cmd.Env = append(os.Environ(), env...)
+	cmd := exec.CommandContext(ctx, goCmd, append(args, pkgs...)...)
+	cmd.Dir = dir
+	cmd.Env = fullEnv
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return false, fmt.Errorf("list linked packages for license notices: %w\n%s", err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("list linked packages for license notices: %w\n%s", err, strings.TrimSpace(stderr.String()))
 	}
-
-	var hasCore bool
+	var listed []licensePackage
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
 		var pkg licensePackage
 		if err := dec.Decode(&pkg); err != nil {
 			if errors.Is(err, io.EOF) {
-				return hasCore, nil
+				return listed, nil
 			}
-			return false, fmt.Errorf("decode linked packages for license notices: %w", err)
+			return nil, fmt.Errorf("decode linked packages for license notices: %w", err)
 		}
+		listed = append(listed, pkg)
+	}
+}
+
+func (p *project) listLicenseSources(ctx context.Context, target string, env, tags, flags []string, overlay string, sources map[string]*licenseSource) (bool, error) {
+	listFlags := slices.Clone(flags)
+	if p.testBinary {
+		listFlags = append(listFlags, "-test")
+	}
+	pkgs, err := listLicensePackages(ctx, "go", p.Dir, append(os.Environ(), env...), tags, listFlags, overlay, []string{"."})
+	if err != nil {
+		return false, err
+	}
+
+	var hasCore bool
+	for _, pkg := range pkgs {
 		if pkg.Standard && pkg.Root != "" {
-			if sources["Go"] == nil {
-				label := "Go runtime and standard library"
-				if version, err := os.ReadFile(filepath.Join(pkg.Root, "VERSION")); err == nil {
-					line, _, _ := strings.Cut(string(version), "\n")
-					label += " (" + line + ")"
-				}
-				root := pkg.Root
-				// Homebrew installs Go's LICENSE beside libexec, its GOROOT.
-				if filepath.Base(root) == "libexec" {
-					parent := filepath.Dir(root)
-					if data, err := os.ReadFile(filepath.Join(parent, "LICENSE")); err == nil && bytes.Contains(data, []byte("The Go Authors")) {
-						root = parent
-					}
-				}
-				sources["Go"] = &licenseSource{name: "Go", label: label, root: root, dirs: map[string]bool{root: true, pkg.Root: true}}
-			}
-			if strings.HasPrefix(pkg.ImportPath, "vendor/") {
-				sources["Go"].addDirs(pkg.Dir)
-			}
+			addGoLicensePackage(sources, pkg)
 			continue
 		}
 		if pkg.Module == nil {
@@ -167,10 +155,70 @@ func (p *project) listLicenseSources(ctx context.Context, target string, env, ta
 			return false, err
 		}
 	}
+	return hasCore, nil
+}
+
+func addGoLicensePackage(sources map[string]*licenseSource, pkg licensePackage) {
+	source := sources["Go"]
+	if source == nil {
+		root := pkg.Root
+		label := "Go runtime and standard library"
+		if version, err := os.ReadFile(filepath.Join(root, "VERSION")); err == nil {
+			line, _, _ := strings.Cut(string(version), "\n")
+			label += " (" + line + ")"
+		}
+		source = &licenseSource{name: "Go", label: label, root: root, dirs: map[string]bool{root: true}}
+		// Homebrew can install distribution documents beside libexec. Accept
+		// that fallback without changing the root of vendored package paths.
+		if filepath.Base(root) == "libexec" {
+			parent := filepath.Dir(root)
+			if data, err := os.ReadFile(filepath.Join(parent, "LICENSE")); err == nil && bytes.Contains(data, []byte("The Go Authors")) {
+				source.fallbackDir = parent
+			}
+		}
+		sources["Go"] = source
+	}
+	if strings.HasPrefix(pkg.ImportPath, "vendor/") {
+		source.addDirs(pkg.Dir)
+	}
 }
 
 func addLicensePackage(sources map[string]*licenseSource, pkg licensePackage) {
+	addLicensePackageWith(sources, pkg, true)
+}
+
+func addLicensePackageWith(sources map[string]*licenseSource, pkg licensePackage, rootFirstParty bool) {
 	module := pkg.Module
+	if module.Main {
+		if copyDir, rec, ok := findEnclosingCopy(module.Dir, pkg.Dir); ok {
+			relPath, err := filepath.Rel(module.Dir, copyDir)
+			if err == nil && filepath.IsLocal(relPath) && relPath != "." {
+				copyImport := module.Path + "/" + filepath.ToSlash(relPath)
+				source := sources[copyImport]
+				if source == nil {
+					label := fmt.Sprintf("%s, copied from %s %s", copyImport, rec.Module, rec.ModuleVersion)
+					source = &licenseSource{
+						name:       copyImport,
+						label:      label,
+						root:       copyDir,
+						firstParty: true,
+						dirs:       map[string]bool{copyDir: true},
+					}
+					sources[copyImport] = source
+				}
+				source.addDirs(pkg.Dir)
+				for _, file := range pkg.EmbedFiles {
+					source.addDirs(filepath.Join(pkg.Dir, filepath.Dir(file)))
+				}
+				for _, f := range rec.Files {
+					if _, include := isLicenseDocument(filepath.Base(f)); include {
+						source.addDirs(filepath.Join(copyDir, filepath.Dir(filepath.FromSlash(f))))
+					}
+				}
+				return
+			}
+		}
+	}
 	source := sources[module.Path]
 	if source == nil {
 		label, root := moduleLabel(module), module.Dir
@@ -195,7 +243,7 @@ func addLicensePackage(sources map[string]*licenseSource, pkg licensePackage) {
 		source = &licenseSource{name: module.Path, label: label, root: root, dirs: map[string]bool{root: true}}
 		sources[module.Path] = source
 	}
-	source.firstParty = source.firstParty || !pkg.DepOnly || module.Main
+	source.firstParty = source.firstParty || module.Main || (rootFirstParty && !pkg.DepOnly)
 	source.addDirs(pkg.Dir)
 	for _, file := range pkg.EmbedFiles {
 		source.addDirs(filepath.Join(pkg.Dir, filepath.Dir(file)))
@@ -220,9 +268,47 @@ func (source *licenseSource) addDirs(dir string) {
 	}
 }
 
-func (p *project) renderLicenseNotices(ctx context.Context, sources map[string]*licenseSource, env []string) (string, error) {
+// classifyLicenseSource reads and classifies every license document of source with the build's classifier.
+func classifyLicenseSource(source *licenseSource) (licenseClassification, error) {
 	classifier, err := licenseClassifier()
 	if err != nil {
+		return licenseClassification{}, err
+	}
+	files, err := source.licenseFiles()
+	if err != nil {
+		return licenseClassification{}, fmt.Errorf("read licenses for %s: %w", source.name, err)
+	}
+	types := map[string]bool{}
+	var result licenseClassification
+	for _, filename := range slices.Sorted(maps.Keys(files)) {
+		file := files[filename]
+		data, err := os.ReadFile(file.path)
+		if err != nil {
+			return licenseClassification{}, fmt.Errorf("read license for %s: %w", source.name, err)
+		}
+		known := false
+		for _, match := range classifier.Match(data).Matches {
+			if match.MatchType == "License" {
+				types[match.Name] = true
+				known = true
+			}
+		}
+		if file.primary && !known {
+			result.unknown = append(result.unknown, filename)
+		}
+		result.docs = append(result.docs, licenseDocument{filename: filename, data: data})
+	}
+	result.types = slices.Sorted(maps.Keys(types))
+	for _, id := range result.types {
+		if copyleftLicense(id) {
+			result.copyleft = append(result.copyleft, id)
+		}
+	}
+	return result, nil
+}
+
+func (p *project) renderLicenseNotices(ctx context.Context, sources map[string]*licenseSource, env []string) (string, error) {
+	if _, err := licenseClassifier(); err != nil {
 		return "", err
 	}
 	var out strings.Builder
@@ -232,7 +318,7 @@ func (p *project) renderLicenseNotices(ctx context.Context, sources map[string]*
 		case "GOOS=android":
 			if sources[nsgoModule] != nil {
 				out.WriteString("NSGo's license below covers its own Android Java classes.\n")
-				if !p.Build.embed {
+				if !p.buildEmbed {
 					notices, err := androidReviewNotices(androidruntime.ClassesJar)
 					if err != nil {
 						return "", err
@@ -252,58 +338,32 @@ func (p *project) renderLicenseNotices(ctx context.Context, sources map[string]*
 		source := sources[name]
 		var section strings.Builder
 		section.WriteString("\n" + source.label + "\n" + strings.Repeat("-", len(source.label)) + "\n")
-		types := map[string]bool{}
-		var unknown []string
-		var documents int
-		files, err := source.licenseFiles()
+		classified, err := classifyLicenseSource(source)
 		if err != nil {
-			return "", fmt.Errorf("read licenses for %s: %w", source.name, err)
+			return "", err
 		}
-		for _, path := range slices.Sorted(maps.Keys(files)) {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return "", fmt.Errorf("read license for %s: %w", source.name, err)
-			}
-			rel, _ := filepath.Rel(source.root, path)
-			filename := filepath.ToSlash(rel)
-			known := false
-			for _, match := range classifier.Match(data).Matches {
-				if match.MatchType == "License" {
-					types[match.Name] = true
-					known = true
-				}
-			}
-			if files[path] && !known {
-				unknown = append(unknown, filename)
-			}
-			fmt.Fprintf(&section, "\n%s\n\n", filename)
-			section.Write(data)
-			documents++
-			if !bytes.HasSuffix(data, []byte("\n")) {
+		for _, doc := range classified.docs {
+			fmt.Fprintf(&section, "\n%s\n\n", doc.filename)
+			section.Write(doc.data)
+			if !bytes.HasSuffix(doc.data, []byte("\n")) {
 				section.WriteByte('\n')
 			}
 		}
-		if source.firstParty && documents == 0 {
+		if source.firstParty && len(classified.docs) == 0 {
 			continue
 		}
-		if !source.firstParty && (len(types) == 0 || len(unknown) > 0) {
+		if !source.firstParty && (len(classified.types) == 0 || len(classified.unknown) > 0) {
 			reason := "has no recognized license text"
-			if len(unknown) > 0 {
-				reason = "has unrecognized license text in " + strings.Join(unknown, ", ")
+			if len(classified.unknown) > 0 {
+				reason = "has unrecognized license text in " + strings.Join(classified.unknown, ", ")
 			}
-			if err := p.Licenses.report(ctx, source.name, "unknown", reason); err != nil {
+			if err := reportLicense(ctx, p.Licenses, source.name, "unknown", reason); err != nil {
 				violations = append(violations, err)
 			}
 			section.WriteString("License identification incomplete.\n")
 		}
-		var copyleft []string
-		for _, id := range slices.Sorted(maps.Keys(types)) {
-			if copyleftLicense(id) {
-				copyleft = append(copyleft, id)
-			}
-		}
-		if len(copyleft) > 0 && !source.firstParty {
-			if err := p.Licenses.report(ctx, source.name, "copyleft", "has copyleft license text ("+strings.Join(copyleft, ", ")+")"); err != nil {
+		if len(classified.copyleft) > 0 && !source.firstParty {
+			if err := reportLicense(ctx, p.Licenses, source.name, "copyleft", "has copyleft license text ("+strings.Join(classified.copyleft, ", ")+")"); err != nil {
 				violations = append(violations, err)
 			}
 		}
@@ -313,21 +373,35 @@ func (p *project) renderLicenseNotices(ctx context.Context, sources map[string]*
 }
 
 // licenseFiles merges discovered notices and explicit native-license paths.
-func (source *licenseSource) licenseFiles() (map[string]bool, error) {
-	files := maps.Clone(source.files)
-	if files == nil {
-		files = map[string]bool{}
-	}
-	for _, dir := range slices.Sorted(maps.Keys(source.dirs)) {
+func (source *licenseSource) licenseFiles() (map[string]licenseFile, error) {
+	files := make(map[string]licenseFile, len(source.files))
+	addDir := func(dir, rel string) error {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, entry := range entries {
 			primary, include := isLicenseDocument(entry.Name())
 			if !entry.IsDir() && include {
-				files[filepath.Join(dir, entry.Name())] = primary
+				name := filepath.ToSlash(filepath.Join(rel, entry.Name()))
+				files[name] = licenseFile{path: filepath.Join(dir, entry.Name()), primary: primary}
 			}
+		}
+		return nil
+	}
+	if source.fallbackDir != "" {
+		if err := addDir(source.fallbackDir, "."); err != nil {
+			return nil, err
+		}
+	}
+	for path, primary := range source.files {
+		rel, _ := filepath.Rel(source.root, path)
+		files[filepath.ToSlash(rel)] = licenseFile{path: path, primary: primary}
+	}
+	for _, dir := range slices.Sorted(maps.Keys(source.dirs)) {
+		rel, _ := filepath.Rel(source.root, dir)
+		if err := addDir(dir, rel); err != nil {
+			return nil, err
 		}
 	}
 	return files, nil
@@ -355,7 +429,7 @@ func copyleftLicense(id string) bool {
 	return false
 }
 
-func (policy licensePolicy) report(ctx context.Context, module, kind, reason string) error {
+func reportLicense(ctx context.Context, policy licensePolicy, module, kind, reason string) error {
 	if slices.Contains(policy.Allow, module) {
 		return nil
 	}

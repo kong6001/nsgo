@@ -24,6 +24,8 @@ cx.ShowAlert(core.AlertConfig{
 })
 ```
 
+A test answers an alert as a user does; see [Testing](testing.md).
+
 `SetClipboard` writes text and `SetClipboardImage` an image. `ReadClipboard`, `ReadClipboardImage` and `ReadClipboardFiles` answer asynchronously, and `HasClipboardText` and `HasClipboardImage` read what the clipboard holds without a paste notice. `core.FileFromURL` opens the URLs `ReadClipboardFiles` and `View.OnFileDrop` give as a `core.File`: `file:` URLs, and on the web `blob:` URLs.
 
 tvOS has no public pasteboard. Clipboard writes are ignored, reads return no content, and presence checks return false.
@@ -31,6 +33,16 @@ tvOS has no public pasteboard. Clipboard writes are ignored, reads return no con
 ```go
 cx.ReadClipboard(func(text string) { pasted.Set(text) })
 cx.SetClipboard("Hello")
+```
+
+On macOS, Windows and Linux, `WriteClipboardFiles` puts files on the clipboard as a file manager's copy does, so pasting into Finder, Explorer or a Linux file manager copies them, and `ReadClipboardFiles` answers their `file:` URLs. It takes absolute paths and an optional callback that receives the write error; other platforms report `CodeUnavailable`.
+
+```go
+cx.WriteClipboardFiles([]string{exported}, func(err error) {
+	if err != nil {
+		status.Set(err.Error())
+	}
+})
 ```
 
 On macOS and Windows, `ReadClipboardItems` gives a snapshot of all available byte representations up to 48 MiB. Each item carries ordered `ClipboardRepresentation` values with a native `Type` and its raw `Data`, including presence-only formats with empty data. `ClipboardFormats` lists native format names without copying their payloads. To restore a snapshot, pass it to `WriteClipboardItems` together with an optional callback that receives the write error. An empty slice clears the clipboard. Compare values from `ClipboardChangeCount` for equality to detect a new copy, including when the copied text is identical.
@@ -120,39 +132,80 @@ cx.PickImages(core.PickOptions{Limit: 1, MaxDimension: 2048}, func(files []core.
 
 `cx.PickFiles` picks files of any type, `cx.PickDirectories` picks folders as an `fs.FS`, and `cx.SaveFile` saves a file or bytes through the system's save dialog. Both pickers take a `Title`, a `Button` label and a `Start` folder, and `PickFilesOptions.TypesName` names the type menu, so an app can show them in its own language; these are hints, which macOS, Windows and Linux follow, iOS only for `Start`, and Android and the web not at all. `cx.PickScreenColor` picks a color anywhere on the screen where `cx.Env().CanPickScreenColor()` is true: macOS, Windows, Linux with the desktop Screenshot portal, and browsers with `EyeDropper`.
 
+Set `core.PickDirectoriesOptions.Persist` to keep read access to a picked folder across app restarts: each returned `core.Directory` carries an opaque serializable `Token` on Android (a persisted SAF tree permission), iOS and macOS (a security-scoped bookmark), and Windows and Linux (the folder's path). Save that token (for example in `cx.Storage()`) and call `cx.OpenDirectory(token, done)` on a later launch to reopen the folder — persisting `dir.Token` again if the platform refreshed a stale bookmark — and `cx.ReleaseDirectory(token, done)` when the user removes the folder so persisted grants and security scopes are freed. Platforms without persistent folder grants (such as the web) leave `Token` empty and answer `OpenDirectory` and `ReleaseDirectory` with `core.CodeUnavailable`.
+
+Call `dir.MediaURI(name)` to get a read-only URI for a file inside a `core.Directory` that `core.Video` can stream directly without copying it into app storage: a `content://` document URI on Android, or a `file://` URL on macOS, iOS, Windows and Linux. Directories without a direct playback URI (such as on the web) return `core.ErrNoMediaURI`. For pathless directories (Android), call `MediaURI` off the engine's goroutine as you do `Open` and `ReadDir`.
+
 Set `core.SaveOptions.Start` to an existing absolute folder to open the save dialog there on macOS, Windows, Linux and iOS. With an empty or unusable hint, or on other targets, the system chooses the folder.
 
 Set `core.SaveOptions.Accept` to validate the chosen destination before writing. It runs on the engine's goroutine. Returning an error leaves the destination untouched. On macOS, Windows and in the in-process GTK chooser on Linux, the dialog shows the reason and lets the user choose another path. Cancelling after a refusal reports `saved == false`, the refused path and the error. On Android and in the Linux desktop portal, a refusal completes the save with that result. Android lets the user choose a folder and supplies a tree URI with the requested file name as its `name` query parameter. It creates the document after approval and reports the new document's URI on success. The platform abandons the write if the check does not answer within five seconds. iOS and HarmonyOS report an error for saves requiring a check. The web has no destination path and uses its ordinary save flow.
 
-In headless tests, `App.PickFiles`, `App.PickDirectories` and `App.SaveFile` receive `nsgotest.FilePick`, `nsgotest.DirectoryPick` and `nsgotest.FileSave` records. The same records are in `app.FilePicks`, `app.DirectoryPicks` and `app.Saves`.
+In headless tests, `App.PickFiles`, `App.PickDirectories` and `App.SaveFile` receive `nsgotest.FilePick`, `nsgotest.DirectoryPick` and `nsgotest.FileSave` records. The same records are in `app.FilePicks`, `app.DirectoryPicks` and `app.Saves`. Persisted picks are stored in `app.PersistedDirectories`, answered by `app.OpenDirectory` and cleared by `app.ReleaseDirectory` (recording tokens in `app.ReleasedDirectories`).
+
+### Saving photos
+
+Use `mobile.SavePhoto(cx, mobile.PhotoSaveOptions{Name: "photo.jpg", Path: path}, done)` to add an encoded image to the device's photo library on iOS and Android. Supply `Data` instead of `Path` for bytes; `MIME` defaults to the name's extension. The callback `func(saved bool, path string, err error)` runs on the engine goroutine after the library finishes, with a PHAsset local identifier on iOS or a MediaStore URI on Android when available. iOS preserves the image's original format, including GIF animation.
+
+On iOS, put `NSPhotoLibraryAddUsageDescription` in `apple.info`; the service asks only for permission to add photos. Android 28 requires `android.permission.WRITE_EXTERNAL_STORAGE` in `android.permissions` and asks for it when saving. Android 29 and later need no storage permission. Access denial and write failures report an error. Other platforms report that photo library saving is unavailable; use `cx.SaveFile` for a desktop save dialog. In headless tests, `App.SaveFile` receives `FileSave{Photo: true}` and returning a non-absolute identifier or URI answers as a saved photo.
 
 ### Bundled assets
 
 Put files under the app's `resources/` directory and use `cx.ReadAsset("asset:maps/level.bin", done)` to read them from Go. The callback receives `([]byte, error)` on the engine's goroutine after the read and is dropped if its owner goes away or runs again. Use `errors.Is(err, core.ErrAssetNotFound)` to identify missing files. The read loads the entire file into memory.
 
+Packages skip dotfiles and dot-directories under `resources/`. A symbolic link encountered while packaging, including a linked `resources/` directory, is an error and cannot be allowed. Files with credential-like names (`*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`, `id_ed25519*`, `service-account*.json`, `credentials.json`) or a PEM private-key header fail packaging. Keep secrets outside packaged directories; files that ship on the web can be downloaded by anyone.
+
+For safe files you intend to ship, list exact paths relative to `nsgo.yaml`, with forward slashes and no globs:
+
+```yaml
+build:
+  allow_resources:
+    - resources/.well-known/
+    - resources/certs/public-ca.pem
+```
+
+Listing a dot-directory, with or without a trailing slash, lets ordinary files inside it ship; each nested dotfile, dot-directory, or credential-like file still needs its own entry. Use `mobile.exclude_resources` with paths relative to `resources/` to leave files out of the base mobile package; `build.allow_resources` does not override those exclusions.
+
 ## Pull PCM audio
 
-Use `audio.NewOutput(cx, audio.OutputConfig{SampleRate: 48000, Channels: 2, Render: render})` to play interleaved Float32 PCM your app decodes or synthesizes. `Start` begins pulling samples, `Pause` stops the pulls and the owning scope closes the output as it goes. macOS, iOS, Android, Windows, Linux and the web support this stream. Other targets return `audio.ErrUnsupported`.
+Use `audio.NewOutput(cx, audio.OutputConfig{SampleRate: 48000, Channels: 2, Render: render})` to play interleaved Float32 PCM your app decodes or synthesizes. `Start` begins pulling samples, `Pause` stops the pulls and the owning scope closes the output as it goes. macOS, iOS, Android, Windows, Linux, the web and mini games support this stream. Other targets return `audio.ErrUnsupported`.
 
 `Render` returns the number of frames it filled. It runs on the audio thread and must avoid blocking, allocation and graph access. A short fill plays silence for the remainder and increments `Underruns`. `Position` returns the monotonic frame count and the host time at that frame. Use `Flush` to discard pending frames and `Latency` to read the buffer latency. Route changes and interruptions pause output and call `OnInterrupt` on the engine. The app can resume it with `Start`.
 
+## Choosing a microphone
+
+`microphone.Devices()` lists the inputs the app can record from, such as the built-in microphone, a headset or a USB interface, each with an `ID`, a `Name` and whether it is the system's `Default`. Put an `ID` in `microphone.RecordOptions.Device`, or pass it to `microphone.CaptureFrom(id, rate, samples)`, to record from that input while the system's default stays as it is; an empty ID records from the default. An ID no input has, such as a headset's that was unplugged, fails with `microphone.ErrNoDevice`.
+
+```go
+stop := microphone.WatchDevices(func() {
+	inputs := microphone.Devices()
+	cx.Post(func() { setInputs(inputs) })
+})
+cx.Cleanup(stop)
+```
+
+`WatchDevices` calls its function on a goroutine of the package's whenever an input connects or disconnects or the default changes. Listing needs no permission; recording still asks for the microphone. macOS lists its inputs; other targets list none yet and record from the default alone. In a headless test, `nsgotest.Microphone.Devices` sets what the app lists and `RecordWAV` records from, `SetDevices` changes it, and each `Recorded` names the device it came from; `CaptureFrom` is not faked and still checks an ID against the system's real inputs.
+
 ## Storage
 
-`cx.Storage()` is the app's key-value storage, kept on the device and shared by every graph of the app. Reads are synchronous and read inside a computation subscribe it to changes; `SetItem` returns a `core.StorageFullError` past the quota (`core.StorageQuota`, 5 MiB by default). It is a plain file any program of the user's can read, so keep tokens and passwords in [secrets](#secrets) instead.
+`cx.Storage()` is the app's string key-value store. The first use loads the entries; subsequent reads are served from memory, and reads in a computation subscribe it to changes. `Storage.Err()` reports a failed load (for example, in a sandboxed iframe); that store will refuse all mutations. `SetItem` returns `*core.StorageFullError` above the app's quota (`core.StorageQuota`, 5 MiB by default), or an error if the browser refuses the write. A failed set keeps the previous value.
 
 `cx.Store()` returns the underlying store, for a host that creates another root with `core.RootOptions.Storage`, such as one running a plugin on a goroutine of its own: both roots then share the app's entries and what is kept on the device. It is the whole store, not the partition `cx.ProvideStorage` gives code the app did not write.
 
-A host supplying its own persistence calls `core.NewStore(backend)` with a `core.StorageBackend`: `Load() (map[string]string, error)` loads once, and `Write(core.StorageChange)` receives changes in order. Switch on `change.Op` (`core.StorageSet`, `core.StorageRemove`, `core.StorageClear`) and use `change.Key` and `change.Value`. Pass `nil` for storage held only in memory.
+A host supplying its own persistence calls `core.NewStore(backend)` with a `core.StorageBackend`: `Load() (map[string]string, error)` loads once, and `Write(core.StorageChange)` receives changes in order. Optionally implement `core.StorageBackendWithErrors` to run `WriteErr(core.StorageChange) error` instead of `Write`, returning success only once the change is kept. Switch on `change.Op` (`core.StorageSet`, `core.StorageRemove`, `core.StorageClear`) and use `change.Key` and `change.Value`. Pass `nil` for storage held only in memory.
 
 ```go
 store := cx.Storage()
 if tab, ok := store.GetItem("tab"); ok {
 	selected.Set(tab)
 }
-store.SetItem("tab", "library")
+if err := store.SetItem("tab", "library"); err != nil {
+	log.Printf("settings could not be saved: %v", err)
+}
 ```
 
-`store.Keys()` lists the keys, `RemoveItem` deletes one and `Clear` empties the storage. `cx.DataDir()` and `cx.CacheDir()` give the app's folders for files the key-value storage is too small for; `cx.LogsDir()` gives the platform's directory for log files, and a `Scope.ProvideStorage` gives a subtree a partition of its own.
+`store.Keys()` lists the keys, `RemoveItem` deletes one and `Clear` empties the storage. Call `store.Err()` immediately after either of those two mutators to check for a persistence failure. A clear that removes keys individually stops if a removal fails. `cx.DataDir()` and `cx.CacheDir()` give the app's folders for files the key-value storage is too small for; `cx.LogsDir()` gives the platform's directory for log files, and `Scope.ProvideStorage` gives a subtree a partition of its own.
+
+On the web, the default backend is `localStorage`. For larger saves, set [`web.storage: indexeddb`](building.md#web-storage). IndexedDB writes return only after the transaction commits; save before navigation rather than relying on a page-close handler. Neither backend encrypts its data: keep tokens and passwords in [secrets](#secrets) on targets that support them.
 
 An iOS App Clip and its full app share these data and storage locations when `app_clip` and explicit `apple.app_group` are configured; their caches stay separate. Enabling the group does not migrate existing sandbox data. [App Clip storage](building.md#app-clips) covers configuration and signing.
 
@@ -286,7 +339,7 @@ go func() {
 }()
 ```
 
-`cx.Post` runs its function on the graph's goroutine, where signals may be set. On Android the manifest asks for the internet permission, and image downloads cache themselves on disk.
+`cx.Post` runs its function on the graph's goroutine, where signals may be set, and skips it if the scope has since been disposed. A worker can read `cx.Disposed()`, but a false result does not keep the scope alive. On Android the manifest asks for the internet permission, and image downloads cache themselves on disk.
 
 `core.NewResource` does the same for a value loaded from a source. Its fetcher runs on a goroutine of its own and loads again when the source changes:
 
@@ -379,6 +432,37 @@ iOS uses a system background URLSession that continues transfers while the app i
 
 Register `OnDownloadUpdate` again when the app starts to see active tasks and saved results. Use `p.Task.Forget()` after handling a final result. Android can stop the service, for example when its foreground transfer time expires. The app then receives `DownloadInterrupted`. On Windows, Linux, tvOS, watchOS and the web, `Download` returns `ErrDownloadUnavailable`.
 
+## Android dataSync keep-alive
+
+Apps that run their own Go transfer engine (such as resumable `net/http` downloads, chunked uploads or sync queues) can keep Android's Go process alive across backgrounding and Activity destruction with `mobile.StartDataSync`. Enable `android.data_sync: true` in `nsgo.yaml` to declare `DataSyncService` (`foregroundServiceType="dataSync"`) together with `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC` and `POST_NOTIFICATIONS`.
+
+```go
+ds, err := mobile.StartDataSync(mobile.DataSyncOptions{
+	Notification: mobile.DataSyncNotification{
+		Title:         "Syncing files",
+		Body:          "Preparing transfer...",
+		Indeterminate: true,
+	},
+	OnTimeout: func() {
+		flushTransferCheckpoints()
+	},
+})
+if err != nil {
+	// mobile.ErrDataSyncNotAllowed when started outside an eligible foreground state;
+	// mobile.ErrDataSyncUnavailable when android.data_sync is not enabled.
+	return err
+}
+defer ds.Stop()
+ds.Update(mobile.DataSyncNotification{
+	Title:   "Syncing files",
+	Body:    "archive.zip",
+	Current: sentBytes,
+	Total:   totalBytes,
+})
+```
+
+Sessions are reference-counted: concurrent transfers can each call `mobile.StartDataSync` and share one foreground service and progress notification until the last handle calls `Stop()`. Set `Total > 0` for determinate progress, `Indeterminate: true` (or `Total < 0`) for an indeterminate progress bar, or `Total == 0` with `Indeterminate: false` for text only. On Android 15 (API 35+), `OnTimeout` runs when Android's `dataSync` foreground quota expires so the app can flush checkpoints before the service stops. To hold a `PARTIAL_WAKE_LOCK` during screen-off transfers, add `WAKE_LOCK` to `android.permissions` and set `WakeLock: true`. `mobile.DataSyncSupported()` checks whether the Android service is declared; on non-Android platforms `mobile.StartDataSync` returns a safe no-op handle with a nil error.
+
 ## Speech and the lifecycle
 
 `cx.StartSpeech` recognizes speech with the system's recognizer where `cx.Env().CanRecognizeSpeech()` says it exists (macOS, iOS, Android, Windows and browsers exposing `SpeechRecognition` or `webkitSpeechRecognition`), and answers with the transcript as it changes. On Apple platforms declare `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` in `apple.info`; on Android add `RECORD_AUDIO` to `android.permissions`. In a headless test, `app.Speech` holds a `nsgotest.SpeechSession` while recognition is active. Use `app.HearSpeech` and `app.EndSpeech` to deliver results.
@@ -396,7 +480,7 @@ if err == nil {
 }
 ```
 
-`cx.Env().Lifecycle()` says whether the app is active, inactive or in the background: on desktops the window `cx` is in, so a minimized window's content can pause while another window shows, and in the app's own scope all its windows together. `desktop.Minimized(cx)` says whether that window is minimized, and `desktop.FrontmostApp(cx)` which application is in front on the desktop, the app itself included, and whether its window is in full screen, as a desktop pet or a time tracker follows it; `desktop.CanReadFrontmostApp(cx)` says whether it is followed, on macOS, Windows, X11 and supported Wayland compositors. `cx.OnQuit` cleans up as it quits, however it does, with 200 ms for its work. `desktop.OnQuitRequest` can cancel or defer a desktop Quit menu item or `desktop.RequestQuit(cx)`. On Windows and Linux it also runs after `OnClosing` when closing a window would end the app. `desktop.RequestRestart(cx)` asks the same handlers before restarting; `desktop.Restart(cx)` remains immediate. Updater relaunches on Linux and Windows also ask, so saving can cancel or defer them. When the system reports logout, restart or shutdown, `q.Forced()` is true and the app proceeds through `OnQuit`. Check `Forced()` before asking the user for a decision. `cx.SetAppearance` forces light or dark, `cx.SetLocale` chooses the language, `cx.OnKey` binds a keyboard shortcut, which rests while what its owner shows is hidden or under a dialog unless `core.KeyOptions{OverModals: true}` keeps it, which takes its key before the application menu does unless `YieldsToMenu` leaves it to an enabled menu item taking the same shortcut where the focus is (while a text field or web view has the focus, a `MenuNotEditing` item leaves the binding its key and keeps the key from later items with the same shortcut, and Linux's menu takes no key pressed without Control, Alt or a logo key, so the binding keeps such a key there), which works in the window `cx` is in unless `AllSurfaces` binds it in every window and panel of the app, those opened later too, for an app-wide shortcut, which rests in all of them while what its owner shows is hidden in the window it is bound in, and which leaves a focused control the keys it uses, a button its Return and Space and a slider, tab bar or radio group its arrows, unless bound with `core.KeyAlways` or `core.KeyNotEditing`; `cx.OnOpenFiles` hears documents opened on macOS, Windows, Linux and iOS. iOS imports regular files into app-owned temporary storage; move them to `cx.DataDir()` to retain them. On macOS, closing the window that supplied the application menu restores the most recent surviving window's menu, or the default when none remains.
+`cx.Env().Lifecycle()` says whether the app is active, inactive or in the background: on desktops the window `cx` is in, so a minimized window's content can pause while another window shows, and in the app's own scope all its windows together. `desktop.Minimized(cx)` says whether that window is minimized, and `desktop.FrontmostApp(cx)` which application is in front on the desktop, the app itself included, and whether its window is in full screen, as a desktop pet or a time tracker follows it; `desktop.CanReadFrontmostApp(cx)` says whether it is followed, on macOS, Windows, X11 and supported Wayland compositors. `cx.OnQuit` cleans up as it quits, however it does, with 200 ms for its work. `desktop.OnQuitRequest` can cancel or defer a desktop Quit menu item or `desktop.RequestQuit(cx)`. On macOS, Windows and Linux it also runs after `OnClosing` when closing a window would end the app. `desktop.RequestRestart(cx)` asks the same handlers before restarting; `desktop.Restart(cx)` remains immediate. Updater relaunches on Linux and Windows also ask, so saving can cancel or defer them. When the system reports logout, restart or shutdown, `q.Forced()` is true and the app proceeds through `OnQuit`. Check `Forced()` before asking the user for a decision. `cx.SetAppearance` forces light or dark, `cx.SetLocale` chooses the language, `cx.OnKey` binds a keyboard shortcut, which rests while what its owner shows is hidden or under a dialog unless `core.KeyOptions{OverModals: true}` keeps it, which takes its key before the application menu does unless `YieldsToMenu` leaves it to an enabled menu item taking the same shortcut where the focus is (while a text field or web view has the focus, a `MenuNotEditing` item leaves the binding its key and keeps the key from later items with the same shortcut, and Linux's menu takes no key pressed without Control, Alt or a logo key, so the binding keeps such a key there), which works in the window `cx` is in unless `AllSurfaces` binds it in every window and panel of the app, those opened later too, for an app-wide shortcut, which rests in all of them while what its owner shows is hidden in the window it is bound in, and which leaves a focused control the keys it uses, a button its Return and Space and a slider, tab bar or radio group its arrows, unless bound with `core.KeyAlways` or `core.KeyNotEditing`; `cx.OnOpenFiles` hears documents opened on macOS, Windows, Linux and iOS. iOS imports regular files into app-owned temporary storage; move them to `cx.DataDir()` to retain them. On macOS, closing the window that supplied the application menu restores the most recent surviving window's menu, or the default when none remains.
 
 On Wayland, frontmost-app tracking requires version 2 or later of the compositor's wlr foreign-toplevel protocol; other compositors report `CanReadFrontmostApp` false. Its ID is the Wayland application ID, its name comes from the desktop entry when available, and its PID is 0. Packaged Windows apps use their AUMID instead of a frame-host path. macOS follows AppKit's fullscreen presentation state rather than inferring it from window size.
 
@@ -404,8 +488,11 @@ An editing role in the application menu takes the focused editor before its `OnS
 
 On iOS, give `cx.OnKeyWith` a `core.KeyOptions.Title` function to offer the shortcut in the system's keyboard menu while the binding can fire. `Group` names its menu on iPadOS 26 and later. The functions can read the app's catalog so the shortcut titles follow the language. Use `app.KeyCommands()` in tests to inspect the current list.
 
+`cx.OnKey` and `cx.OnKeyWith` also accept ordered multi-stroke shortcuts separated by spaces, such as `"ctrl+k ctrl+c"` or `"g g"`. For dynamic keymaps built from slices of strokes, `cx.OnKeySequence` and `cx.OnKeySequenceWith` take `[]string` and return an idempotent function that removes the binding before the owner disposes. `KeyWhen` and `YieldsToMenu` apply to the first stroke, and `cx.KeyLabel` formats each stroke separated by a space (`⌃K ⌃C`, `Ctrl+K Ctrl+C`). At each stroke the newest active binding wins: a complete binding runs once and clears any pending sequence, while a longer sequence consumes the stroke and waits up to `core.KeySequenceTimeout` (1.5 s) for the next stroke. Pressing Escape (unless expected by a pending sequence) or an unmatched key cancels and consumes the stroke without dispatching; pointer presses, focus changes, window focus loss, and hiding, covering with a modal, removing or disposing the owner clear pending state.
+
 ```go
 cx.OnKey("mod+k", func() { palette.Set(true) })
+stop := cx.OnKeySequence([]string{"ctrl+k", "ctrl+c"}, commentLine)
 cx.SetLocale("de")
 cx.OnQuit(func(ctx context.Context) { saveDraft(ctx) })
 ```
@@ -416,11 +503,15 @@ cx.OnQuit(func(ctx context.Context) { saveDraft(ctx) })
 
 `desktop.CursorPoint(cx, func(p core.Point, available bool) { ... })` reads the pointer even outside the app's windows on macOS, Windows and X11. It takes one sample per call. The point is in the same screen coordinates as `desktop.Monitors(cx)` and `Window.ShowAt`. On Wayland and other unsupported targets, or if the scope lacks `core.AccessCursorPoint`, `available` is false.
 
+`desktop.IdleTime(cx, func(idle time.Duration, available bool) { ... })` reads how long ago the user last pressed a key or moved or clicked the pointer, in any app, so an app can tell whether the user is at the computer rather than only whether it is in use (`Lifecycle`): a chat client shows a banner while they are there and sends a notification to their phone once they are away. `desktop.WatchIdle(cx, 5*time.Minute, func(idle bool) { ... })` calls back once as the user goes idle for that long and once as they come back, sampling on a coarse timer, and returns its `stop`. Both work on macOS and Windows, and on Linux under GNOME, X11 with the XScreenSaver extension, and KDE Plasma. `desktop.CanReadIdleTime(cx)` is false, and `available` too, on other Wayland compositors, phones, the web and mini programs, or where the scope lacks `core.AccessIdleTime`. In tests, `app.SetIdleTime(d)` makes the user's last input `d` ago, and the idle time grows as `app.Advance` moves the clock.
+
 `desktop.SetWindowConstraints` limits content size and controls resizing, minimizing and maximizing; set `WindowOptions.Constraints` when opening a window or use `nsgo.WindowConstraints` for the main window. Linux applies nonfixed maximums on X11 and removes forbidden minimize/maximize buttons from GTK's native titlebar on X11 and Wayland. Wayland currently supports fixed sizes only for an upper bound.
 
 `desktop.SetWindowLevel` floats a window above the others, and `desktop.SetWindowWorkspaces(cx, desktop.WindowWorkspacesAll)` or `WindowOptions.Workspaces` keeps it on every workspace, as a desktop pet, a HUD or a timer is: on macOS on every Space and over other apps' full screen spaces, out of Cmd-`, and on Linux on every virtual desktop of an X11 window manager. Windows and Wayland leave it on the one it opened on, and `desktop.CanSetWindowWorkspaces` says whether it takes effect: true on macOS and under an X11 window manager that supports `_NET_WM_DESKTOP`. A main window goes on every workspace by calling `desktop.SetWindowWorkspaces` from its content. In tests, `nsgotest.App.Window` lists the requests, and `nsgotest.Environment` sets `CanSetWindowWorkspaces`.
 
 `desktop.RegisterHotKey` binds a global shortcut, which works while any app is frontmost, on macOS, on Linux and in a Windows app run with `nsgo.Run(App)`. Its handle's `State` says whether the system took it: `HotKeyPending` until it answers, then `HotKeyRegistered`, `HotKeyTaken` when another registration holds the combination, or `HotKeyUnsupported` for a key or a platform without global shortcuts, so a shortcut recorder can ask for another combination. On macOS a combination counts as taken only when the app holds it already or another app registered it exclusively. On Wayland the compositor asks the user to bind the shortcut: it is registered once they have, and taken when they or the compositor leave it out. In tests, `nsgotest.HotKeyTaken` and `nsgotest.HotKeyUnsupported` make combinations answer so.
+
+A window's default title bar, `desktop.TitleBarDefault`, blends with the app: it takes the opaque color along the top of the content, the root view's background or the first view that fills the window's top edge with one, and its title and buttons read on that color. On macOS the title bar turns transparent over a window background of that color, the content staying below it; Windows 11 draws the caption in it, and Windows 10 picks the light or dark caption closest to it; Linux paints GTK's header bar in it. The title, dragging, double-click zoom, Windows 11's snap layouts and the menus stay the system's, and the color follows the content as it or the appearance changes. Content without an opaque color at its top, or under a window material, keeps the system's title bar. `desktop.SetTitleBar(cx, desktop.TitleBarSystem, 0)` keeps the system's opaque title bar whatever the content shows. In tests, `nsgotest.App.WindowBackground` is the color the title bar takes.
 
 With `desktop.TitleBarHidden`, Windows and Linux offer the application menu as a popup on Alt pressed and released alone or F10. Alt with a top-level label’s first letter or digit opens that submenu or chooses that command, in the label’s script. App bindings keep their keys; Shift+F10 remains the context-menu key, and other Alt chords stay with the system. Escape closes the popup and restores keyboard focus.
 
@@ -454,7 +545,7 @@ On macOS and Windows, an image in a painted window can set `Image.HitTestAlpha` 
 
 In a painted macOS window, `Video.HitTestAlpha` (TSX `hitTestAlpha`) applies the same threshold to decoded video frames. It works with `Controls` off and an untransformed video track, such as HEVC with alpha for a desktop pet. Zero, an unavailable frame, and the other desktop hosts use the video view's bounds.
 
-`desktop.NewTray` can draw a live icon with `TrayOptions.View` on macOS and Windows. Windows fits the view's transparent rendering to the notification area's icon size and updates it when the view changes or an image finishes loading; use `TrayOptions.OnClick`, `Panel` and `Menu` for its actions. Linux currently shows PNG icons; drawing its tray view remains a goal.
+`desktop.NewTray` can draw a live icon with `TrayOptions.View` on macOS, Windows and Linux. Windows fits the view's transparent rendering to the notification area's icon size, and Linux draws it at the icon sizes of StatusNotifierItem hosts such as KDE Plasma and GNOME's AppIndicator extension; both update it when the view changes or an image finishes loading. Use `TrayOptions.OnClick`, `Panel` and `Menu` for its actions.
 
 `desktop.OpenPanel` opens a panel such a shortcut or a tray icon shows: a borderless window above the others. Like `desktop.OpenWindow`, `desktop.NewTray`, `mobile.OpenOverlay`, `audio.NewPlayer`, `audio.LoadSound` and `core.NewHolder`, it belongs directly to the `cx` you pass rather than the running handler's owner, so passing the app's scope from a button's `OnPress` keeps the window, panel or player alive after that button's scope goes; reactive primitives (`Effect`, `Cleanup`, `AfterFunc`, `OnKey`) instead belong to the running owner, which `cx.Run` switches. A popup card draws itself on a panel with `Transparent`, which has no background, frame or shadow of its own, so the card's rounded corners and `BoxShadow` are all that shows, with room for the shadow inside the panel; `FitContent` sizes the panel to its content, up to `Width` and `Height`, before it first shows and as the content changes. `desktop.Transparent` says whether the panel draws nothing of its own now, as it does for a transparent window, where `desktop.CanMakeWindowsTransparent` only says whether a window could be: where it is false, as on Linux without a compositor, give the content a background.
 
@@ -465,7 +556,32 @@ lookup := desktop.OpenPanel(cx, desktop.PanelOptions{Width: 380, Height: 520, Tr
 desktop.RegisterHotKey(cx, "alt+space", lookup.Toggle)
 ```
 
+On macOS, a view of a transparent panel or window whose backdrop blur names a material, `View.IOS.BackdropMaterial` other than `core.BackdropUltraThin`, frosts the desktop and the windows behind it, within the view's corner radius, as a recorder's controls or a launcher's card do; outside its corners nothing shows. Such a material shows the desktop even over what the app draws behind it in that window, so give a view over the app's own drawing a blur by its radius alone, which keeps blurring that drawing. The material's corners all take the top-left radius. A blur by its radius alone, and Windows and Linux, blur only what the app draws behind the view.
+
+```go
+desktop.OpenPanel(cx, desktop.PanelOptions{Width: 320, Height: 64, Transparent: true}, func(cx *core.Scope) core.Node {
+	return core.View{
+		Style: core.Style{CornerRadius: 16, BackdropFilters: []core.Filter{core.Blur(30)}},
+		IOS:   core.IOSViewProps{BackdropMaterial: core.BackdropThin},
+	}
+})
+```
+
 `desktop.NewTray` shows `TrayOptions.Title` beside its image or drawn view on macOS. For a custom popup, read `tray.ClickBounds()` inside `OnClick` or `Menu` and pass the available rectangle to `panel.ShowAt(bounds, core.PlaceBottom)`. It uses the same screen points as `Env.Displays` and includes the title. Bounds are unavailable before the first click, after removal, on Linux, and when the Windows shell cannot supply them. Each click replaces the previous bounds, so an unavailable result never reuses an old rectangle. Setting `TrayOptions.Panel` keeps the built-in click-to-toggle behavior instead.
+
+macOS hides a menu bar icon it has no room for, behind a MacBook's notch or past a crowded menu bar, without telling the app. `tray.Visible()` reports whether the user can see the icon and is tracked, so a view or an effect that reads it follows it: an app whose icon is its only indicator, such as a recorder's elapsed time, can show a control of its own while it is false. On macOS it follows the status item's window, so it is also false while the menu bar is out of sight, as under another app's full screen or while a menu bar set to hide automatically is hidden; an app that shows its control then can wait a moment before showing it. On Linux it is `false` while no StatusNotifierWatcher took the icon, as on GNOME without the AppIndicator extension, and on Windows while the shell has no notification area yet, before Explorer starts. Otherwise Windows and Linux report `true`, as they say nothing of an icon the notification area's overflow or a tray host hides. It is `false` after removal.
+
+```go
+tray := desktop.NewTray(app, desktop.TrayOptions{Title: "0:42"})
+controls := desktop.OpenPanel(app, desktop.PanelOptions{Width: 160, Height: 44, NoActivate: true}, recordingControls)
+app.Effect(func() {
+	if tray.Visible() {
+		controls.Hide()
+	} else {
+		controls.Show()
+	}
+})
+```
 
 `PanelOptions.Dock` keeps a panel centered along a display's usable edge through `Show`, `Focus`, `Toggle` and content resizing. Set `Edge` to `core.PlaceTop`, `PlaceBottom`, `PlaceLeft` or `PlaceRight`, `Display` to an `Env.Displays` ID (empty for the primary display), and `Margin` to the distance from that edge in points. A docked panel cannot use `ShowAt` or `MoveTo`; `SetWindowFrame` changes only its size. A tray icon shows it at its dock rather than under the icon.
 
@@ -516,6 +632,18 @@ loop = func(time.Time) {
 cx.RequestAnimationFrame(loop)
 ```
 
+## Battery
+
+`cx.Env().Battery()` reads the device's charge from 0 to 1 (or `-1` where the platform reports no level) and its state: `core.BatteryUnplugged`, `BatteryCharging` or `BatteryFull`, or `BatteryUnknown` where the target reports none. A view that reads it follows each change, and `cx.OnBatteryChange(func(b core.Battery) { … })` hears them without one. macOS, iOS, watchOS, Windows, Linux and Android report the battery, and the web where the browser exposes `navigator.getBattery`; tvOS, HarmonyOS and mini programs report unknown. In tests set `Battery` on `core.Environment`.
+
+```go
+battery := cx.Env().Battery()
+if battery.State == core.BatteryUnplugged && battery.Level >= 0 && battery.Level <= 0.2 {
+	// Offer to wait for a charger.
+}
+cx.OnBatteryChange(func(b core.Battery) { log.Printf("battery %v %v", b.Level, b.State) })
+```
+
 ## Keeping the display awake
 
 `cx.KeepAwake("Playing video", core.KeepAwakeOptions{Display: true})` holds the display on until the returned release function runs or the current scope is disposed. On Android the hold applies while the app is visible. On the web it works in a secure context with Screen Wake Lock support, and the page requests the lock again when it becomes visible. Safari can require a press or key before granting the first request. Computer-only holds have no effect on these two platforms.
@@ -536,11 +664,11 @@ Use `audio.SetSoundLimits(cx, audio.SoundLimits{MaxSounds: 200, MaxDuration: 20 
 
 ## Displays
 
-`cx.Env().Display()` returns the window's current `core.DisplayInfo` and updates bindings when the window moves to another display or display settings change. `cx.Env().Displays()` lists the displays the platform reports. `RefreshRate` and `MaxRefreshRate` are in Hz, with zero for an unavailable rate. `HDR` and `HDRSupported` report active and capable HDR output, with `HDRHeadroom` (peak relative to SDR white), `SDRWhiteLevel` (nits) and `MaxLuminance` (nits) where available on macOS, iOS, Windows and Wayland Linux. iOS reports the panel's maximum. HarmonyOS reports the window's display, its current rate and its highest supported rate. The web reports the current screen and marks its frame callback measurement with `RefreshRateEstimated`. In tests, set `Displays` and `DisplayID` through `nsgotest.Environment`.
+`cx.Env().Display()` returns the window's current `core.DisplayInfo` and updates bindings when the window moves to another display or display settings change. `cx.Env().Displays()` lists the displays the platform reports. `RefreshRate` and `MaxRefreshRate` are in Hz, with zero for an unavailable rate. `HDR` and `HDRSupported` report active and capable HDR output, with `HDRHeadroom` (peak relative to SDR white), `SDRWhiteLevel` (nits) and `MaxLuminance` (nits) where available on macOS, iOS, Windows and Wayland Linux. iOS reports the panel's maximum. On macOS, a change of `HDRHeadroom` alone, as during a brightness ramp, updates the environment at most four times a second and ends with the value the display settles at. HarmonyOS reports the window's display, its current rate and its highest supported rate. The web reports the current screen and marks its frame callback measurement with `RefreshRateEstimated`. In tests, set `Displays` and `DisplayID` through `nsgotest.Environment`.
 
 ## Speaking text
 
-`cx.Speak` reads text aloud in the system's voice for a language where `cx.Env().CanSpeak()` says the platform speaks: macOS, iOS, tvOS, Android, Windows, the web and Linux with speech-dispatcher. One utterance speaks at a time: another `Speak` cuts the one speaking, and so do `cx.StopSpeaking` and the end of the scope that spoke it. `done` hears once how it ended: finished, stopped, or failed with a `core.SpeakError`, such as `core.SpeakLanguageUnavailable` when no voice installed speaks the language.
+`cx.Speak` reads text aloud in the system's voice for a language where `cx.Env().CanSpeak()` says the platform speaks: macOS, iOS, tvOS, watchOS, Android, Windows, the web and Linux with speech-dispatcher. One utterance speaks at a time: another `Speak` cuts the one speaking, and so do `cx.StopSpeaking` and the end of the scope that spoke it. `done` hears once how it ended: finished, stopped, or failed with a `core.SpeakError`, such as `core.SpeakLanguageUnavailable` when no voice installed speaks the language.
 
 ```go
 cx.Speak("Guten Morgen", core.Voice{Lang: "de-DE", Rate: 0.8}, func(stopped bool, err error) {
@@ -550,6 +678,8 @@ cx.Speak("Guten Morgen", core.Voice{Lang: "de-DE", Rate: 0.8}, func(stopped bool
 
 `Rate` and `Pitch` run from 0.5 to 2, 1 being the voice's own. `cx.Voices("ja", ...)` lists the voices installed for a language, so the app can ask the user to install one it lacks or let them pick one, whose `ID` goes in `core.Voice`. Browsers speak only after the user has pressed something on the page, and fail with `core.SpeakNotAllowed` before. A TSX package's Go components speak only with the `text_to_speech` capability.
 
+On mini programs, core WeChat (`wx`), QQ (`qq`), consumer Alipay (`my`) and Douyin (`tt`) provide no built-in client text-to-speech API, so `cx.Env().CanSpeak()` is false by default. On WeChat, an app that enables WeChat's official `WechatSI` plugin (`wx069ba97219f66d99`) in the WeChat MP console and sets `miniprogram.wechat_speech_plugin` (such as `"0.3.5"`) in `nsgo.yaml` gets `zh-CN` and `en-US` speech through `WechatSI` and `InnerAudioContext` (`Rate` from 0.5 to 2; `Pitch` is ignored); `CanSpeak()` becomes true only when the plugin is loaded at runtime.
+
 ## Looping audio
 
 Set `audio.Voice.Loop` to repeat a sound playback until `Stop` or `Close`. For streamed music, set `audio.PlayerOptions.LoopStart` and call `SetLoop(true)`. The first pass includes the intro. Later passes start at the offset. A zero offset repeats the full track.
@@ -558,7 +688,7 @@ On macOS 14 and iOS 17 or later, a finite track uses the native queue to prepare
 
 ## Biometrics
 
-`cx.BiometricAvailability` reports whether Face ID, Touch ID or a device fingerprint is enrolled; Android does not say which kind is enrolled, so there it reports a fingerprint when one is enrolled and otherwise face when the device has face hardware. `cx.AuthenticateBiometric` asks the system to confirm the user with a reason, which must not be empty, and reports success, failure, cancellation or unavailability. It does not choose a passcode fallback for the app.
+`cx.BiometricAvailability` reports whether Face ID, Touch ID, a device fingerprint or Windows Hello (`core.BiometricWindowsHello`) is enrolled without showing a prompt. Android does not say which kind is enrolled, so there it reports a fingerprint when one is enrolled and otherwise face when the device has face hardware; Windows does not distinguish which factor is configured and reports `core.BiometricWindowsHello` when Windows Hello is ready. `cx.AuthenticateBiometric` asks the system to confirm the user with a reason, which must not be empty, and reports success, failure, cancellation or unavailability. On macOS, iOS, Android and HarmonyOS it never falls back to a device passcode; on Windows it shows a Windows Hello prompt parented to the requesting window and accepts whichever Windows Hello method the user configured (face, fingerprint, or Windows Hello PIN).
 
 ```go
 cx.BiometricAvailability(func(kind core.BiometricKind) {
@@ -611,7 +741,7 @@ Mini programs use `cx.SignInMiniProgram(core.MiniProgramSignInOptions{}, done)` 
 
 `cx.Env().CanSignInMiniProgram()` reports the host API's availability. Other targets answer `core.MiniProgramSignInUnavailable`; code without `core.AccessMiniProgramSignIn` gets `AccessDenied`. Douyin asks silently by default: an unsigned host returns `MiniProgramSignInNotSignedIn`, and `MiniProgramSignInOptions{Prompt: true}` permits its host-account login window. Closing that window returns `MiniProgramSignInCancelled`. An anonymous device code never counts as a signed-in user. Tests set `nsgotest.Environment(core.Environment{MiniProgramSignIn: true})` and `app.MiniProgramSignIn`; `app.MiniProgramSignIns` records requests. TSX does not run in mini programs.
 
-An app whose web views should be signed in as the user already is elsewhere, such as in their own browser, writes the cookies of that sign-in with `cx.SetWebCookies`, HttpOnly ones included, which page scripts cannot set, then loads the pages: done runs once the store holds them. The store is the persistent one every web view of the app shares, so cookies with an `Expires` outlive the app; Incognito views do not see them, except on Android, which keeps one store per app. HarmonyOS, the web, tvOS and watchOS answer `Unavailable`.
+An app whose web views should be signed in as the user already is elsewhere, such as in their own browser, writes the cookies of that sign-in with `cx.SetWebCookies`, HttpOnly ones included, which page scripts cannot set, then loads the pages: done runs once the store holds them. The store is the persistent one every web view of the app shares, so cookies with an `Expires` outlive the app; Incognito views do not see them, except on Android, which keeps one store per app. On Linux, libsoup refuses cookies whose domain is on the Public Suffix List (including its private section), failing the call before any cookie is written. The web, tvOS and watchOS answer `Unavailable`.
 
 ```go
 cx.SetWebCookies([]core.WebCookie{
@@ -625,7 +755,7 @@ cx.SetWebCookies([]core.WebCookie{
 
 To remove one cookie, write it again with the same name, domain and path and `Expires` in the past; a zero expiry makes a session cookie. Wait for the callback before loading a page that should observe the removal.
 
-The other way round, `cx.WebCookies` lists the store's cookies, HttpOnly ones and their domain, path, expiry and flags included, which `document.cookie` cannot read, whether or not a page of the site is showing: a `core.WebCookieFilter` picks those a request to a `URL` would send, or those of a `Domain` and every host under it, and the zero filter all of them. An app calling the site from Go with the user's sign-in, or showing where the user is signed in, reads them this way. `cx.ClearWebsiteData` signs the user out of every site: it removes the store's cookies, local and session storage, IndexedDB, service workers and caches, and done runs once they are gone. Android's `CookieManager` answers only the names and values a URL would send, so there only a `URL` filter lists, filling `Domain` with its host and leaving the other fields empty, and a `Domain` filter or the zero one answers `Unavailable`; clearing there leaves the HTTP cache. HarmonyOS, the web, tvOS and watchOS answer `Unavailable` to both.
+The other way round, `cx.WebCookies` lists the store's cookies, HttpOnly ones and their domain, path, expiry and flags included, which `document.cookie` cannot read, whether or not a page of the site is showing: a `core.WebCookieFilter` picks those a request to a `URL` would send, or those of a `Domain` and every host under it, and the zero filter all of them. An app calling the site from Go with the user's sign-in, or showing where the user is signed in, reads them this way. `cx.ClearWebsiteData` signs the user out of every site: it removes the store's cookies, local and session storage, IndexedDB, service workers and caches, and done runs once they are gone. Android's `CookieManager` (and HarmonyOS prior to API 23) answers only the names and values a URL would send, so there only a `URL` filter lists, filling `Domain` with its host and leaving the other fields empty, and a `Domain` filter or the zero one answers `Unavailable`; clearing on Android leaves the HTTP cache. The web, tvOS and watchOS answer `Unavailable` to both.
 
 ```go
 cx.WebCookies(core.WebCookieFilter{Domain: "example.com"}, func(cookies []core.WebCookie, err error) {
@@ -675,7 +805,7 @@ apple:
 
 Show the prices the store gives, `DisplayPrice`, never prices of the app's own: the store prices each storefront itself. A purchase answers once, with the transaction or an error: `core.PurchaseCancelled` when the user closes the sheet, `core.PurchasePending` while it waits for approval, as Ask to Buy does, and otherwise `core.PurchaseFailed`, with the store's words, or `PurchasesUnavailable` elsewhere. Send the transaction's `Signed`, the store's JWS, to the app's server to verify, deliver what it bought, then finish it; the store hands an unfinished transaction to the app again at every launch.
 
-`cx.ManageSubscriptions` opens Apple's subscription management UI (the system sheet on iOS, the App Store subscriptions page on macOS and tvOS). `cx.RequestRefund` starts a refund request for a transaction and answers `core.RefundSuccess` or `core.RefundCancelled`.
+`cx.ManageSubscriptions` opens Apple's subscription management UI (the system sheet on iOS, the App Store subscriptions page on macOS and tvOS). `cx.RequestRefund` starts a refund request for a transaction on iOS and macOS and answers `core.RefundSuccess` or `core.RefundCancelled` (tvOS answers `core.PurchaseFailed`).
 
 ```go
 cx.OnPurchaseUpdate(func(t core.Transaction) { // renewals, approved purchases, other devices', refunds, and unfinished ones at launch
@@ -701,7 +831,7 @@ cx.Purchase("com.example.pro.monthly", core.PurchaseOptions{AccountToken: userUU
 
 `FinishTransaction` returns `PurchaseNotFound` for an already finished transaction, including one returned by `CurrentEntitlements`; a finished non-consumable remains owned.
 
-Register `OnPurchaseUpdate` as the app starts: updates that come before any handler wait for the first. `cx.CurrentEntitlements` answers what the user owns now, to unlock it at launch, and a Restore Purchases button calls `cx.SyncPurchases`, which may ask the user to sign in. `AccountToken` is a UUID of the app's own that the transaction and the App Store's server notifications carry. macOS sells only in a Mac App Store build, and an App Clip sells nothing; Android, watchOS, Windows, Linux, the web and mini programs answer `PurchasesUnavailable` for now. Test purchases with `nsgotest`, whose `Products`, `PurchaseAnswer`, `UpdatePurchase` and `UnfinishedTransactions` stand in for the store. `app.PurchaseRequests` records store operations as `nsgotest.PurchaseRequest` values. In TSX, the `Purchases` module needs the `purchases` capability: `purchase` resolves with `{ status: "purchased", transaction }`, `"pending"` or `"cancelled"`, and `on("update", listener)` hears updates.
+Register `OnPurchaseUpdate` as the app starts: updates that come before any handler wait for the first. `cx.CurrentEntitlements` answers what the user owns now, to unlock it at launch, and a Restore Purchases button calls `cx.SyncPurchases`, which may ask the user to sign in. `AccountToken` is a UUID of the app's own that the transaction and the App Store's server notifications carry. macOS sells only in a Mac App Store build, and an App Clip sells nothing; Android, watchOS, Windows, Linux, the web and mini programs answer `PurchasesUnavailable` for now. Test purchases with `nsgotest`, whose `Products`, `PurchaseAnswer`, `ManageSubscriptionsError`, `RefundStatus`, `RefundError`, `UpdatePurchase` and `UnfinishedTransactions` stand in for the store. `app.PurchaseRequests` records store operations as `nsgotest.PurchaseRequest` values. In TSX, the `Purchases` module needs the `purchases` capability: `purchase` resolves with `{ status: "purchased", transaction }`, `"pending"` or `"cancelled"`, `manageSubscriptions()` opens subscription management, `requestRefund(transactionId)` resolves with `"success"` or `"cancelled"`, and `on("update", listener)` hears updates.
 
 ## Interface orientation
 
@@ -863,9 +993,73 @@ if cx.Env().CanUseGameServices() {
 }
 ```
 
-`gameservices.ReportAchievement` clamps progress to `0..100` (`100` unlocks the achievement). `gameservices.LoadScores` reads ranked `gameservices.ScoreEntry` rows for `Global` or `Friends` over `AllTime`, `Week` or `Today`, and `gameservices.ShowAchievements` and `gameservices.ShowLeaderboard` open the platform's native overlays. macOS, iOS and tvOS reach GameKit via purego; Android will reach Play Games Services through a Java runtime hook that is not in the runtime yet, so it reports `CanUseGameServices() == false` for now; Windows, Linux, the web, watchOS and mini programs report `CanUseGameServices() == false` and answer `gameservices.ErrUnsupported`.
+`gameservices.ReportAchievement` clamps progress to `0..100` (`100` unlocks the achievement). `gameservices.LoadScores` reads ranked `gameservices.ScoreEntry` rows for `Global` or `Friends` over `AllTime`, `Week` or `Today`, and `gameservices.ShowAchievements` and `gameservices.ShowLeaderboard` open the platform's native overlays. macOS, iOS and tvOS reach GameKit via purego; Android reaches Google Play Games Services v2 via reflection when `com.google.android.gms:play-services-games-v2` is packaged in the app (setting `CanUseGameServices() == true`, with partial achievement progress using incremental 100-step achievements and `LoadScores` capped at Play Games' 25-row page size), and reports `CanUseGameServices() == false` with `gameservices.ErrUnavailable` when the SDK is absent; Windows, Linux, the web, watchOS and mini programs report `CanUseGameServices() == false` and answer `gameservices.ErrUnsupported`.
+
+On Android, add `com.google.android.gms:play-services-games-v2` to the app or Gradle host and declare the Play Games project ID in `AndroidManifest.xml`:
+
+```xml
+<meta-data
+    android:name="com.google.android.gms.games.APP_ID"
+    android:value="@string/game_services_project_id" />
+```
+
+If code shrinking is enabled, keep `com.google.android.gms.games.**` and `com.google.android.gms.tasks.**` so reflection reaches the Play Games Services v2 clients.
 
 In tests, enable game services with `nsgotest.Environment(core.Environment{CanUseGameServices: true})` and drive each app's isolated fake with `App.SetGameServicesPlayer`, `App.SetGameServicesFriends`, `App.SeedLeaderboardScores`, `App.SetGameServicesError`, `App.GameServicesAchievements`, `App.GameServicesScores`, `App.GameServicesShownAchievements` and `App.GameServicesShownLeaderboards`.
+
+## Mini program and mini game host APIs
+
+Package `miniprogram` reaches what WeChat's and Douyin's mini programs and mini games grow and earn with: the launch query, sharing, hosted data and the friend ranking, ads, virtual payments, subscribe messages and the game club button. Each call answers `miniprogram.ErrUnsupported`, which wraps `errors.ErrUnsupported`, unless `cx.Env().HasMiniProgramAPI` is true for its API: on every other target, on QQ and Alipay, and where the platform has no such API for that kind of app. Answers run on the engine goroutine.
+
+```go
+if l, err := miniprogram.LaunchOptions(cx); err == nil {
+	level.Set(l.Query["level"]) // "3" for a card shared with Query "level=3"
+}
+miniprogram.OnShow(cx, func(l miniprogram.Launch) { level.Set(l.Query["level"]) })
+miniprogram.OnShareRequest(cx, func() miniprogram.ShareCard {
+	return miniprogram.ShareCard{Title: "Beat level " + level.Get(), Query: "level=" + level.Get()}
+})
+
+ad := miniprogram.NewRewardedAd(cx, "adunit-0123456789")
+ad.OnClose(func(completed bool) {
+	if completed {
+		coins.Set(coins.Get() + 10)
+	}
+})
+ad.Show(func(err error) { /* errors.Is(err, miniprogram.ErrUnsupported) off the platforms */ })
+```
+
+| API | WeChat mini game | WeChat mini program | Douyin mini game | Douyin mini program |
+| --- | --- | --- | --- | --- |
+| `LaunchOptions`, `OnShow`, `OnShareRequest`, `ShowShareMenu` | yes | yes | yes | yes |
+| `Share` | yes | — | yes | — |
+| `ShareTicketInfo` | yes | yes | — | — |
+| `SetCloudStorage` | yes | — | yes | — |
+| `ShowRanking` | with `friend_ranking` | — | with `friend_ranking` | — |
+| `NewRewardedAd`, `NewInterstitialAd` | yes | yes | yes | — |
+| `NewBannerAd` | yes | — | yes | — |
+| `RequestPayment`, `RequestSubscribeMessage` | yes | yes | yes | — |
+| `NewGameClubButton` | yes | — | — | — |
+
+The share menu shares the card `OnShareRequest`'s function returns, again whenever the signals it reads change; without one it shares the app with the platform's title and picture. A mini program's card opens the app with the card's `Query`. The menu's share item stays as the platform has it until the app asks: where the platform leaves it off (WeChat, and Douyin's mini programs below base library 2.91.0) it shows once the app calls `ShowShareMenu` or `OnShareRequest`, and hides again when `OnShareRequest`'s scope ends unless `ShowShareMenu` asked; Douyin's mini programs show it on every page from 2.91.0. `Share` opens the share sheet from the game's own button; WeChat reports no result, so its `done` gets nil once the sheet is asked for. `ShowShareMenu(cx, true, …)` puts a WeChat group's share ticket in what a card shared to a group launches with, which `ShareTicketInfo` turns into data for the app's server to decrypt, and which ranks that group in `ShowRanking`.
+
+A friend ranking needs `nsgo.yaml`'s `minigame.friend_ranking`, which adds NSGo's open data context to the game ([building](building.md#mini-programs)). `SetCloudStorage` writes the user's score as JSON whose `wxgame` (WeChat) or `ttgame` (Douyin) object holds `score` and `update_time`, or as a plain number; `ShowRanking` has the context draw the friends' scores under that key, highest first, and an image whose source is `miniprogram.RankingImage` shows them at the ranking's size:
+
+```go
+miniprogram.SetCloudStorage(cx, map[string]string{"best": fmt.Sprintf(`{"wxgame":{"score":%d,"update_time":%d}}`, best, time.Now().Unix())}, nil)
+miniprogram.ShowRanking(cx, miniprogram.Ranking{Key: "best", Width: 300, Height: 400})
+core.Image{Source: miniprogram.RankingImage, Style: core.Style{Width: core.Pt(300), Height: core.Pt(400)}}
+```
+
+`miniprogram.Current()` tells what the app runs as, on every target: `Kind` is `miniprogram.MiniGame`, `miniprogram.MiniProgram` or `miniprogram.None`, and `Platform` the host app (`miniprogram.WeChat`, `Douyin`, `QQ` or `Alipay`). It holds for the whole run, so branch on it to leave out what a platform's review refuses, such as WeChat's links to outside the app:
+
+```go
+if miniprogram.Current().Kind == miniprogram.None {
+	children = append(children, ui.Button{Text: "Privacy policy", OnPress: func() { cx.OpenURL(policyURL, nil) }})
+}
+```
+
+Mini programs have no open data context, so they rank friends only through their own server. `RequestPayment` passes the platform's own fields, which the app's server signs, and answers `core.PurchaseCancelled`, `core.PurchaseFailed` or `core.PurchasesUnavailable` as in-app purchases do; confirm each order on the server before delivering it. The ads, the game club button and the ranking are drawn by the host over the app, which a screenshot of the app does not show.
 
 ## Next
 

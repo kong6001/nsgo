@@ -96,15 +96,16 @@ func (ps *previewSession) project() (*project, error) {
 	}
 	sum := sha256.Sum256([]byte(ps.source))
 	p := &project{
-		Dir: ps.host, resourceDir: filepath.Join(config.Dir, resourcesDir),
-		Name: "Component Previews", ID: fmt.Sprintf("dev.nsgo.preview.p%x", sum[:8]),
+		Dir: ps.host, Name: "Component Previews", ID: fmt.Sprintf("dev.nsgo.preview.p%x", sum[:8]),
 		Version: "0.0.0", Appearance: config.Appearance, I18n: config.I18n,
+		resourceDir: filepath.Join(config.Dir, resourcesDir),
 	}
 	p.Dev.Target, p.Dev.HotReload = config.Dev.Target, config.Dev.HotReload
 	if p.Dev.Target == "" {
 		p.Dev.Target = "native"
 	}
 	p.Build.Tags = append(slices.Clone(config.Build.Tags), previewTag)
+	p.Build.AllowResources = config.Build.AllowResources
 	p.Mobile = config.Mobile
 	if config.Theme != "" {
 		p.Theme = config.resolve(config.Theme)

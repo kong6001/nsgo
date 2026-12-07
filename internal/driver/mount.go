@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"image"
 	"strconv"
@@ -167,7 +166,8 @@ const (
 	// ViewProps were sent before, and nothing else: a label following app
 	// state changes alone, so the rest is not sent again.
 	ItemAccessibilityLabel
-	// ItemAccessibilityFocus moves the screen reader's focus to ID.
+	// ItemAccessibilityFocus moves the screen reader's focus to ID, or to
+	// the CanvasNode whose ID matches Value when Value is non-empty.
 	ItemAccessibilityFocus
 	// ItemScreen configures a screen's system header (Screen) on the
 	// platforms that report header heights, before the screen is
@@ -205,7 +205,8 @@ const (
 	ItemQuit
 	// ItemBackPreview answers EventBackStarted with the screen a back now
 	// pops (ID), for the platform to move it with the gesture; 0 when back
-	// goes elsewhere first or nothing pops.
+	// goes elsewhere first or nothing pops. With Uncovered, ID is a view of
+	// the app's own stack and Uncovered the one it uncovers.
 	ItemBackPreview
 	// ItemHistory is how many entries back can go through (Count): the
 	// screens above each stack's first and the modals shown. The web
@@ -420,6 +421,22 @@ const (
 	ItemNowPlaying
 	// ItemCapture requests a PNG of ID, or of the surface for zero. EventFiles answers Count with the bytes.
 	ItemCapture
+	// ItemOpenDirectory reopens a persisted directory grant named by Value
+	// (Directory.Token). EventFiles answers Count with Data (a Directory)
+	// or Text explaining why reopening failed.
+	ItemOpenDirectory
+	// ItemReleaseDirectory releases a persisted directory grant named by
+	// Value (Directory.Token). EventFiles answers Count with Text empty on
+	// success or the reason for failure.
+	ItemReleaseDirectory
+	// ItemRenderDrawing plays RenderDrawing into an offscreen bitmap. EventFiles answers Count with *image.RGBA in Data.
+	ItemRenderDrawing
+	// ItemSavePhoto is ItemSaveFile targeting the photo library on Android's pipe.
+	ItemSavePhoto
+	// ItemSetClipboardFiles replaces the clipboard with the local files at Data ([]string, absolute paths), as a file manager's copy does. When Count is nonzero, EventClipboard reports the outcome in a ClipboardResult. Sent only where Environment.ClipboardFiles is set.
+	ItemSetClipboardFiles
+	// ItemIdleTime asks for the time since the user's last input in any app and receives EventIdleTime with the same Count.
+	ItemIdleTime
 )
 
 // EditAction is an editing action of an input's touch edit menu (ItemEditMenu, EventEditAction).
@@ -493,6 +510,7 @@ const (
 	BiometricNone = iota
 	BiometricFace
 	BiometricFingerprint
+	BiometricWindowsHello
 )
 
 // Biometric results, as reported by an authentication request.
@@ -580,6 +598,17 @@ type MountItem struct {
 	// Transition, when set, moves an ItemFrame's view from where it shows
 	// to Frame, as a batch's LayoutAnimation Update does, which wins.
 	Transition *LayoutTransition
+	// Uncovered is ItemBackPreview's: the view its ID uncovers, which an
+	// app's own back preview names (core.BackOptions.Preview), or 0 for a
+	// screen of a stack.
+	Uncovered NodeID
+	// Scrim is ItemBackPreview's view over Uncovered that fades out with
+	// the gesture, or 0.
+	Scrim NodeID
+	// BackTaken is ItemHistory's: whether the app takes back now, rather
+	// than leave it to the system. Android hands back to the system while
+	// it does not, which shows its predictive back to the home screen.
+	BackTaken bool
 	// Point and Animated are ItemScrollTo's.
 	Point    Point
 	Animated bool
@@ -687,6 +716,8 @@ type MountItem struct {
 	OffscreenID uint64
 	// Bytes is ItemImageCacheLimit's memory budget in bytes.
 	Bytes int64
+	// RenderDrawing is ItemRenderDrawing's request.
+	RenderDrawing *RenderDrawingRequest
 }
 
 // QuickLookRequest is an ItemQuickLook's files, regular files the core checked, and the index of the one shown first, within them.
@@ -964,6 +995,22 @@ type ScreenConfig struct {
 	Animation ScreenAnimation
 }
 
+// Equal reports whether a and b describe the same screen header configuration.
+func (a ScreenConfig) Equal(b ScreenConfig) bool {
+	return a.Title == b.Title && a.HeaderHidden == b.HeaderHidden &&
+		a.HeaderTransparent == b.HeaderTransparent && a.LargeTitle == b.LargeTitle &&
+		a.TitleFont.Equal(b.TitleFont) && a.LargeTitleFont.Equal(b.LargeTitleFont) &&
+		a.RightWithLargeTitle == b.RightWithLargeTitle && a.CanGoBack == b.CanGoBack &&
+		a.BackHidden == b.BackHidden && a.BackTitle == b.BackTitle &&
+		a.OwnBackTitle == b.OwnBackTitle && a.NoPopOnSwipe == b.NoPopOnSwipe &&
+		a.NoPopOnBack == b.NoPopOnBack && a.Background == b.Background &&
+		a.TitleColor == b.TitleColor && a.TintColor == b.TintColor &&
+		a.Left == b.Left && a.Right == b.Right && a.TitleView == b.TitleView &&
+		a.TitleFills == b.TitleFills && a.Header == b.Header &&
+		a.RightSystemItem == b.RightSystemItem && a.RightSymbols == b.RightSymbols &&
+		a.HeaderHeight == b.HeaderHeight && a.Animation == b.Animation
+}
+
 // HeaderSystemItem is a button iOS draws in a navigation bar in UIKit's
 // own look, its symbol or label.
 type HeaderSystemItem uint8
@@ -1047,6 +1094,22 @@ type InputConfig struct {
 	PasteBehavior PasteBehavior
 }
 
+// Equal reports whether a and b describe the same input configuration.
+func (a InputConfig) Equal(b InputConfig) bool {
+	return a.Style.Equal(b.Style) && a.Placeholder == b.Placeholder &&
+		a.Masked == b.Masked && a.Readonly == b.Readonly && a.Disabled == b.Disabled &&
+		a.KeyboardType == b.KeyboardType && a.Content == b.Content &&
+		a.Padding == b.Padding && a.Accessory == b.Accessory &&
+		a.AccessoryID == b.AccessoryID && a.Multiline == b.Multiline &&
+		a.MaxLength == b.MaxLength && a.SubmitBehavior == b.SubmitBehavior &&
+		a.ReturnKey == b.ReturnKey && a.AutoCapitalize == b.AutoCapitalize &&
+		a.NoAutoCorrect == b.NoAutoCorrect && a.AutoComplete == b.AutoComplete &&
+		a.KeyboardAppearance == b.KeyboardAppearance && a.PlaceholderColor == b.PlaceholderColor &&
+		a.SelectionColor == b.SelectionColor && a.CaretColor == b.CaretColor &&
+		a.AccentColor == b.AccentColor && a.HideCaret == b.HideCaret &&
+		a.HideIndicator == b.HideIndicator && a.PasteBehavior == b.PasteBehavior
+}
+
 // KeyboardType picks a software keyboard.
 type KeyboardType uint8
 
@@ -1093,6 +1156,8 @@ type ViewProps struct {
 	Invalid    bool
 	Expandable bool
 	Expanded   bool
+	// Position is where the view is among the rows or items around it.
+	Position AccessibilityPosition
 	// Value is a range's or a textual element's value.
 	Value AccessibilityValue
 	// Accessible makes the view one element, or none.
@@ -1140,6 +1205,36 @@ type ViewProps struct {
 	// Ripple is Android's press ripple, nil for none. It is shared and
 	// never changed, as Actions is.
 	Ripple *Ripple
+	// DragFiles are the absolute paths of the local files a drag on the view carries out of the app, on the desktops (core.DesktopViewProps.DragFiles), nil for none; the view's events then hold EventDragFilesEnd. The list is shared and never changed, as Actions is; read it with DragFileList. DragFilesMove lets the destination move them rather than copy them.
+	DragFiles     *[]string
+	DragFilesMove bool
+}
+
+// AccessibilityPosition is where a view is among others for assistive
+// technology, each 0 for none, as virtualized rows and items say what
+// is not rendered.
+type AccessibilityPosition struct {
+	// RowIndex is a row's place among its table's rows, from 1
+	// (aria-rowindex); RowCount a table's or grid's rows, rendered or not
+	// (aria-rowcount).
+	RowIndex, RowCount int
+	// PosInSet is an item's place among its siblings, from 1, and SetSize
+	// their number (aria-posinset, aria-setsize): a tree item's or a tree
+	// grid row's among those at its level under the same parent.
+	PosInSet, SetSize int
+}
+
+// DragFileList returns the files a drag on the view carries out, or nil.
+func (p *ViewProps) DragFileList() []string {
+	if p.DragFiles == nil {
+		return nil
+	}
+	return *p.DragFiles
+}
+
+// DragsFiles reports whether a drag on a view with events and props p starts a drag of files out of the app now: it offers files and is enabled. A backend starts it once the press moves past its drag distance, so a press that moves less stays a press.
+func DragsFiles(events EventMask, p *ViewProps) bool {
+	return events.Has(EventDragFilesEnd) && p.DragFiles != nil && len(*p.DragFiles) > 0 && !p.Disabled
 }
 
 // HelpText is what a platform with one place for what is read after the
@@ -1237,6 +1332,11 @@ const (
 	RoleStatus
 	// RoleSearchField is a text field used to filter or find content, ARIA's searchbox.
 	RoleSearchField
+	// RoleTreeGrid is a RoleGrid whose rows nest, expanding and
+	// collapsing at their Level, ARIA's treegrid.
+	RoleTreeGrid
+	// RoleRowHeader is a row's cell that names it, ARIA's rowheader.
+	RoleRowHeader
 )
 
 // ScrollConfig configures a scroll view.
@@ -1333,6 +1433,10 @@ type ImageSource struct {
 	// Variants, for a source whose variants are not asset: files (a TSX
 	// bundle's data: URLs), are the URIs of the scales past 1x by scale.
 	Variants map[float32]string
+	// sourceCheck, when non-nil, validates HTTP redirect hops and local file
+	// re-checks in imageload. Core sets it for restricted scopes via
+	// SetImageSourceCheck.
+	sourceCheck func(url string) error
 }
 
 // Density returns the pixels a point of the image s names has: an
@@ -1369,7 +1473,7 @@ func (s ImageSource) Key() string {
 		return fmt.Sprintf("pixels:%p:%d", s.Pixels, s.Version)
 	}
 	if len(s.Data) > 0 {
-		return fmt.Sprintf("data:%x", sha256.Sum256(s.Data))
+		return fmt.Sprintf("data:%x", Sum256(s.Data))
 	}
 	return s.URI
 }
@@ -1377,7 +1481,8 @@ func (s ImageSource) Key() string {
 // Same reports whether s and o load the same image: inline data must be the same bytes, not equal ones, pixels the same buffer at the same Version, and offscreen canvases the same ID and Version.
 func (s ImageSource) Same(o ImageSource) bool {
 	return s.URI == o.URI && s.Size == o.Size && s.Scales == o.Scales && len(s.Data) == len(o.Data) &&
-		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Pixels == o.Pixels && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version
+		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Pixels == o.Pixels && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version &&
+		(s.sourceCheck != nil) == (o.sourceCheck != nil)
 }
 
 // Empty reports whether s names no image.

@@ -1,7 +1,12 @@
 package nsgotest
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,6 +16,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
 type settlingSurface struct {
@@ -308,4 +314,312 @@ func currentGoroutineForTest() uint64 {
 	fields := strings.Fields(string(buf[:runtime.Stack(buf[:], false)]))
 	id, _ := strconv.ParseUint(fields[1], 10, 64)
 	return id
+}
+
+type recordingSurface struct {
+	noSurface
+	presses []driver.Point
+	drags   [][]driver.Point
+}
+
+func (s *recordingSurface) Press(at driver.Point, _ time.Duration, _ driver.Modifiers) error {
+	s.presses = append(s.presses, at)
+	return nil
+}
+
+func (s *recordingSurface) Drag(path []driver.Point) error {
+	s.drags = append(s.drags, slices.Clone(path))
+	return nil
+}
+
+func (s *recordingSurface) Sync() {}
+
+type pinchRecordingSurface struct {
+	recordingSurface
+	pinchAt     driver.Point
+	pinchScales []float32
+}
+
+func (s *pinchRecordingSurface) Pinch(at driver.Point, scales []float32) error {
+	s.pinchAt = at
+	s.pinchScales = slices.Clone(scales)
+	return nil
+}
+
+type skipCaptureTB struct {
+	testing.TB
+	skipped string
+}
+
+func (s *skipCaptureTB) Helper() {}
+func (s *skipCaptureTB) Skipf(format string, args ...any) {
+	s.skipped = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+func TestTargetDoublePressPanAndPinch(t *testing.T) {
+	stage := func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Padding: core.All(40)}, Children: []core.Node{
+			core.View{
+				TestID:  "stage",
+				Style:   core.Style{Width: core.Pt(80), Height: core.Pt(60)},
+				OnPress: func(core.PressEvent) {},
+				OnPan:   func(core.PanEvent) {},
+				OnPinch: func(core.GestureEvent) {},
+			},
+		}}
+	}
+
+	t.Run("supported pinch host", func(t *testing.T) {
+		a := Start(t, stage, Size(240, 200))
+		surf := &pinchRecordingSurface{}
+		a.target = &target{a: a, surface: surf}
+		defer func() { a.target = nil }()
+
+		a.DoublePress("id:stage")
+		wantCenter := driver.Point{X: 80, Y: 70}
+		if len(surf.presses) != 2 || surf.presses[0] != wantCenter || surf.presses[1] != wantCenter {
+			t.Fatalf("DoublePress presses = %v, want two presses at %v", surf.presses, wantCenter)
+		}
+
+		a.Pan("id:stage", core.Point{X: 15, Y: 10}, core.Point{X: 30, Y: 20})
+		wantDrag := []driver.Point{wantCenter, {X: 95, Y: 80}, {X: 110, Y: 90}}
+		if len(surf.drags) != 1 || !slices.Equal(surf.drags[0], wantDrag) {
+			t.Fatalf("Pan drags = %v, want [%v]", surf.drags, wantDrag)
+		}
+
+		a.Pinch("id:stage", 1, 1.5, 2)
+		if surf.pinchAt != wantCenter || !slices.Equal(surf.pinchScales, []float32{1, 1.5, 2}) {
+			t.Fatalf("Pinch at=%v scales=%v, want at=%v scales=[1 1.5 2]", surf.pinchAt, surf.pinchScales, wantCenter)
+		}
+	})
+
+	t.Run("unsupported pinch host runs prior steps then skips at pinch", func(t *testing.T) {
+		a := Start(t, stage, Size(240, 200))
+		t.Setenv("NSGO_TEST_TARGET", "watchos_simulator")
+		surf := &recordingSurface{}
+		capTB := &skipCaptureTB{TB: t}
+		a.t = capTB
+		a.target = &target{a: a, surface: surf}
+		defer func() { a.target = nil; a.t = t }()
+
+		reachedAfterPinch := false
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.DoublePress("id:stage")
+			a.Pan("id:stage", core.Point{X: 20, Y: 0})
+			a.Pinch("id:stage", 1.5, 2)
+			reachedAfterPinch = true
+		}()
+		<-done
+
+		if len(surf.presses) != 2 || len(surf.drags) != 1 {
+			t.Fatalf("prior steps did not run before pinch skip: presses=%d drags=%d", len(surf.presses), len(surf.drags))
+		}
+		if reachedAfterPinch {
+			t.Fatal("execution continued past unsupported Pinch step")
+		}
+		if !strings.Contains(capTB.skipped, "pinch(id:stage, [1.5 2])") || !strings.Contains(capTB.skipped, "watchos_simulator") {
+			t.Fatalf("skip reason = %q, want step name and target", capTB.skipped)
+		}
+	})
+}
+
+// Reproduces the target-mode sprite animation race: the engine commits pooled
+// canvas drawings at frame rate, the platform immediately releases each
+// superseded drawing, and target.drain applies queued batches concurrently on
+// the test goroutine.
+func TestTargetObserveRetainsPooledCanvasDrawingsUnderConcurrentDrain(t *testing.T) {
+	clock := core.NewManualClock(time.Unix(0, 0))
+	root := core.NewRoot(core.RootOptions{Post: func(func()) {}, Clock: clock})
+	defer root.Dispose()
+	tree := core.NewTree(root, core.ApproxTextEngine{})
+	tree.Resize(core.Size{Width: 400, Height: 300}, core.Geometry{})
+
+	atlas := core.Src("asset:perf/sprite-atlas.png")
+	srcRects := []core.Bounds{{Size: core.Size{Width: 32, Height: 32}}}
+	xforms := []core.RSXform{{SCos: 1, TX: 8, TY: 8}}
+	var frame *core.Signal[int]
+	tree.Mount(func(cx *core.Scope) core.Node {
+		frame = core.NewSignal(cx, 0)
+		return core.Canvas{
+			TestID: "sprites",
+			Style:  core.Style{Width: core.Pt(400), Height: core.Pt(300)},
+			Draw: func(d *core.Drawing, _ core.Size) {
+				v := frame.Get()
+				for i := range 64 {
+					d.DrawImageFrom(atlas, 0, 0, 32, 32, float32((i*17+v)%300), float32((i*13+v)%200), 16, 16)
+				}
+				d.DrawAtlas(atlas, srcRects, xforms, nil)
+			},
+		}
+	})
+
+	a := &App{
+		t:     t,
+		Clock: clock,
+		start: clock.Now(),
+		views: map[driver.NodeID]*View{},
+		edits: map[driver.NodeID]uint32{},
+		anim:  driver.NewAnimator(func(driver.Event) {}),
+	}
+	tg := &target{a: a}
+	a.target = tg
+
+	// Initial commit populates the canvas view and starts the platform lease.
+	first := tree.Commit()
+	if first == nil {
+		t.Fatal("initial commit returned nil batch")
+	}
+	tg.observe(0, first)
+	driver.RetainBatchDrawings(first)
+	var platformDrawing *driver.Drawing
+	for _, it := range first.Items {
+		if it.Kind == driver.ItemCanvas {
+			platformDrawing = it.Drawing
+		}
+	}
+	tg.drain()
+
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for !done.Load() {
+			tg.drain()
+			runtime.Gosched()
+		}
+		tg.drain()
+	})
+
+	var seen []*driver.Drawing
+	for i := 1; i <= 250; i++ {
+		frame.Set(i)
+		b := tree.Commit()
+		if b == nil {
+			continue
+		}
+		// Order matches engine.observed.Mount: observe queues for the test
+		// goroutine, then the platform retains the new drawing and releases the
+		// previous one before target.drain necessarily runs.
+		tg.observe(0, b)
+		driver.RetainBatchDrawings(b)
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemCanvas {
+				seen = append(seen, it.Drawing)
+				was := platformDrawing
+				platformDrawing = it.Drawing
+				was.Release()
+			}
+		}
+		if i%5 == 0 {
+			runtime.Gosched()
+		}
+	}
+
+	done.Store(true)
+	wg.Wait()
+
+	v := a.Find("id:sprites")
+	if v == nil || v.Drawing == nil {
+		t.Fatal("canvas view missing drawing after concurrent drain")
+	}
+	if len(v.Drawing.Ops) != 65 {
+		t.Fatalf("len(v.Drawing.Ops) = %d, want 65", len(v.Drawing.Ops))
+	}
+	if !v.Drawing.InUse() {
+		t.Fatal("active model drawing should remain retained")
+	}
+
+	// Releasing both the platform and the test model should return every
+	// drawing's lease to 0 so the pool can reuse them.
+	platformDrawing.Release()
+	tg.mainClosed()
+	tg.releaseUpdates()
+	for i, d := range seen {
+		if d.InUse() {
+			t.Fatalf("drawing %d still InUse after platform and model release", i)
+		}
+	}
+}
+
+type detailedScreenshotSurface struct {
+	noSurface
+	png      []byte
+	fallback bool
+}
+
+func (s detailedScreenshotSurface) Sync() {}
+func (s detailedScreenshotSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
+	return testhost.ScreenshotResult{PNG: s.png, Fallback: s.fallback}, nil
+}
+
+func TestScreenshotMarksFallbackSurface(t *testing.T) {
+	captureStdout := func(fn func()) string {
+		t.Helper()
+		old := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = w
+		var buf bytes.Buffer
+		done := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(&buf, r)
+			close(done)
+		}()
+		fn()
+		w.Close()
+		os.Stdout = old
+		<-done
+		r.Close()
+		return buf.String()
+	}
+
+	root := func(*core.Scope) core.Node { return core.View{TestID: "root"} }
+	pngBytes := []byte("\x89PNG\r\n\x1a\n")
+
+	a := Start(t, root, Size(100, 100))
+	a.target = &target{a: a, surface: detailedScreenshotSurface{png: pngBytes, fallback: false}}
+	normalOut := captureStdout(func() { a.Screenshot("composite") })
+	if strings.Contains(normalOut, ":fallback") || !strings.Contains(normalOut, "nsgo-screenshot ") {
+		t.Errorf("composite screenshot stdout = %q, want nsgo-screenshot without :fallback", normalOut)
+	}
+
+	a.target = &target{a: a, surface: detailedScreenshotSurface{png: pngBytes, fallback: true}}
+	fallbackOut := captureStdout(func() { a.Screenshot("degraded") })
+	if !strings.Contains(fallbackOut, ":fallback ") {
+		t.Errorf("fallback screenshot stdout = %q, want :fallback marker on nsgo-screenshot line", fallbackOut)
+	}
+	a.target = nil
+}
+
+// A target answers the permission requests the test answers, through the dispatch of the surface asking, and leaves the others to the platform, whose prompt may wait for a user (#3090).
+func TestTargetAnswersOnlyThePermissionsTheTestAnswers(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node { return core.View{} })
+	tg := &target{a: a}
+	camera := driver.MountItem{Kind: driver.ItemPermission, Count: 7, Permission: &driver.PermissionRequest{Command: driver.PermissionAsk, Name: string(core.PermissionCamera)}}
+	notify := driver.MountItem{Kind: driver.ItemNotificationPermission, Count: 8, On: true}
+	var got []driver.Event
+	dispatch := func(ev driver.Event) { got = append(got, ev) }
+	tg.syncAnswers()
+	if tg.take(0, &camera, dispatch) {
+		t.Fatal("the target took a request the test does not answer")
+	}
+	a.PermissionAnswers[core.PermissionCamera] = core.PermissionDenied
+	tg.syncAnswers()
+	if !tg.take(0, &camera, dispatch) || tg.take(0, &notify, dispatch) {
+		t.Fatal("the target took other requests than the camera's, the one the test answers")
+	}
+	a.target = tg
+	defer func() { a.target = nil }()
+	tg.observe(0, &driver.MountBatch{Items: []driver.MountItem{camera, notify}})
+	tg.drain()
+	if len(got) != 1 || got[0].Kind != driver.EventPermission || got[0].Count != 7 || core.PermissionStatus(got[0].Index) != core.PermissionDenied {
+		t.Fatalf("answers = %+v, want the camera's, denied", got)
+	}
+	if len(tg.taken) != 0 {
+		t.Fatalf("taken = %v, want none left once applied", tg.taken)
+	}
 }

@@ -48,7 +48,7 @@ func dayRange(cx *core.Scope, s *stock) core.Node {
 	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
 		ui.Tabular(ui.Textf(func() string { return "L " + p(q().low) }, 12, ui.Regular, colors.Muted)),
 		core.View{OnLayout: func(b core.Bounds) { width = b.Size.Width; place() }, LabelFunc: func() string { return tr.StocksDayRange(p(q().low), p(q().high)) },
-			Style: core.Style{FlexGrow: 1, FlexShrink: 1, Height: core.Pt(16), JustifyContent: core.JustifyCenter}, Children: []core.Node{
+			Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Height: core.Pt(16), JustifyContent: core.JustifyCenter}, Children: []core.Node{
 				core.View{Style: core.Style{Height: core.Pt(4), CornerRadius: 2}, StyleFunc: ui.Filled(colors.Raised)},
 				core.View{StyleFunc: func() core.Style {
 					l, h := at(q().low), at(q().high)
@@ -116,7 +116,7 @@ func quoteBlock(cx *core.Scope, m *market, s *stock) core.Node {
 	w := core.Pct(25)
 	return core.View{Style: core.Style{Padding: core.Edges{Top: 12, Right: 16, Bottom: 14, Left: 16}, Gap: 10}, Children: []core.Node{
 		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
-			core.Text{Content: s.name, MaxLines: 1, Style: core.Style{FlexGrow: 1, FlexShrink: 1, FontSize: 13}, StyleFunc: ui.Colored(colors.Muted)},
+			core.Text{Content: s.name, MaxLines: 1, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FontSize: 13}, StyleFunc: ui.Colored(colors.Muted)},
 			ui.Text(sectorName, 13, ui.Regular, colors.Faint),
 			liveDot(cx, m.running.Get, 6),
 			ui.Tabular(ui.Textf(func() string { return marketTime(float64(m.clock.Get()), true) }, 12, ui.Regular, colors.Muted)),
@@ -207,7 +207,7 @@ func rangesBlock(cx *core.Scope, m *market, s *stock) core.Node {
 }
 
 // marketControl runs the market: a pill of the button that pauses and
-// resumes it and the menu of its refresh rates.
+// resumes it.
 func marketControl(cx *core.Scope, m *market) core.Node {
 	tr := locales.For(cx)
 	colors := ui.ColorsOf(cx)
@@ -228,25 +228,11 @@ func marketControl(cx *core.Scope, m *market) core.Node {
 			StyleFunc: func() core.Style { return core.Style{Active: &core.Style{Background: colors.Pressed()}} },
 			Children:  []core.Node{ui.Icon(name, 13, tint)}}
 	})
-	var rates []core.Node
-	for _, d := range tickRates {
-		rates = append(rates, ui.MenuItem{Text: rateLabel(d), Checked: func() bool { return m.rate.Get() == d },
-			OnSelect: func() { m.setRate(d) }, TestID: "rate-" + rateLabel(d)})
-	}
-	rate := ui.Menu{Align: core.AlignEnd, Label: tr.StocksRefreshRate(), TestID: "refresh-rate",
-		Trigger: ui.Button{Variant: ui.ButtonGhost, Size: ui.SizeSmall},
-		Face: ui.HStack{Gap: 3, Children: []core.Node{
-			ui.Tabular(ui.Textf(func() string { return rateLabel(m.rate.Get()) }, 12, ui.Medium, colors.Text)),
-			ui.Icon(lucide.ChevronDown, 12, colors.Faint),
-		}},
-		Children: append([]core.Node{ui.MenuLabel{Text: tr.StocksRefreshRate()}}, rates...)}
 	return core.View{StyleFunc: func() core.Style {
 		return fin.Pill().Over(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Height: core.Pt(32), Padding: core.Symmetric(0, 1),
 			CornerRadius: 16, BorderWidth: 1})
 	}, Children: []core.Node{
 		toggle,
-		core.View{Style: core.Style{Width: core.Pt(1), Height: core.Pt(16)}, StyleFunc: ui.Filled(colors.Line)},
-		core.View{Style: core.Style{Padding: core.Edges{Left: 1, Right: 1}}, Children: []core.Node{rate}},
 	}}
 }
 
@@ -315,7 +301,7 @@ func stockView(cx *core.Scope, m *market, s *stock, wide bool, split func() bool
 			}, Children: []core.Node{
 				core.View{StyleFunc: func() core.Style {
 					if split() {
-						return core.Style{FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0)}
+						return core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}
 					}
 					return core.Style{}
 				}, Children: []core.Node{

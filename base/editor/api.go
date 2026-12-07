@@ -129,9 +129,11 @@ type Edit struct {
 type Bounds struct{ Bounds, PageBounds core.Bounds }
 
 // Decoration styles a range of the text with Style, and the rows of its
-// lines behind the text with LineStyle; Kind, when set, colors its text as
-// the highlighting's kind of that name (keyword, string, comment, number,
-// title, attr, built), the app's own highlighting.
+// lines with LineStyle; Kind, when set, colors its text as the highlighting's
+// kind of that name (keyword, string, comment, number, title, attr, built),
+// the app's own highlighting. LineStyle's FontSize, LineHeight, FontFamily,
+// FontWeight, FontStyle and Color also style the lines' text and adjust each
+// line's height and column metrics.
 type Decoration struct {
 	Range Range
 	// Class goes under Style, and LineClass under LineStyle.
@@ -146,7 +148,71 @@ type Decoration struct {
 	// keeps its place through edits.
 	Gutter        *GutterMark
 	OverviewRuler *OverviewRulerMark
+	// Hidden hides the range's characters: their columns collapse and the
+	// text after them moves left, so a Markdown editor shows **bold** as its
+	// bold word while the caret is off it, giving new decorations as the
+	// caret moves. The text keeps its offsets, so keys, selections and
+	// copying see the characters as they are; a range across lines hides
+	// each line's part and keeps the line breaks unless Block is set. Soft
+	// wrap still breaks rows at the text's own columns.
+	Hidden bool
+	// Replace shows a view in the range's place instead of its characters,
+	// keeping their columns: the text after it stays where it was, so
+	// carets, selections and presses keep their places. The view fills a box
+	// as wide as the columns and as tall as the line, and takes its own
+	// presses. Unless Block is set, a range across lines, or split by soft
+	// wrap, hides its text and shows no view.
+	Replace core.Node
+	// Block makes a Replace or Hidden decoration operate on whole lines
+	// between lines instead of inline characters:
+	//   - With a non-empty Range and Replace != nil: hides every line the
+	//     range covers (Start.Line through End.Line, excluding End.Line when
+	//     End.Column == 0 and End.Line > Start.Line) and draws Replace as a
+	//     full-width row in their place (a table, image or embedded note).
+	//   - With a non-empty Range and Hidden == true (and Replace == nil):
+	//     hides those whole lines completely with zero height (such as
+	//     frontmatter).
+	//   - With an empty Range (Start == End) and Replace != nil: inserts
+	//     Replace as a row between lines without hiding any line — before
+	//     Start.Line when Start.Column == 0 (such as a code block header),
+	//     or after Start.Line when Start.Column > 0.
+	Block bool
+	// Height fixes the height in points of a Block decoration's view. When
+	// 0, the block uses one line height until its view lays out and then
+	// sizes to its laid-out height.
+	Height core.Points
+	// Inlay shows text that is not the document's at Range.Start, as a
+	// language server's inlay hints: a type after a name, a parameter's
+	// name before an argument. It takes the columns its width needs, in
+	// Style's font and padding over the Inlay part's, so the text after it
+	// moves right, wraps and scrolls with it; but it is never the text's:
+	// carets step over it, a press on it places the caret at Range.Start,
+	// selections pass behind it and copies leave it out, and offsets and
+	// positions do not count it. Style and Class style it instead of the
+	// range's text; Hidden, Replace, Block and Token do not apply. Its place
+	// moves with the text as it is edited, as a caret's would on its side,
+	// and it goes away when an edit deletes the text around its place; a
+	// folded line's inlays show with its text and those of the lines a fold
+	// hides do not, nor those inside a range a decoration hides or replaces.
+	Inlay string
+	// InlaySide is the side of Range.Start that Inlay shows on. Inlays at
+	// one place show those before it, then those after it, each side in the
+	// order Decorations gives them.
+	InlaySide InlaySide
 }
+
+// InlaySide is the side of its place that a Decoration's Inlay shows on.
+type InlaySide uint8
+
+const (
+	// InlayAfter shows it after its place: a caret there stands before it
+	// and what is typed there goes before it, as a type after a name.
+	InlayAfter InlaySide = iota
+	// InlayBefore shows it before its place: a caret there stands after it
+	// and what is typed there goes after it, as a parameter's name before
+	// an argument.
+	InlayBefore
+)
 
 // TokenKind is a kind of token the highlighting colors: comment,
 // keyword, string, number, title, attr, built or deletion.
@@ -363,6 +429,8 @@ type Styles struct {
 	DefinitionLink core.Style
 	// InlineCompletion is the text of an inline completion at the caret.
 	InlineCompletion core.Style
+	// Inlay is every decoration's Inlay, under its Style.
+	Inlay core.Style
 	// Whitespace is the · of each space and → of each tab with
 	// ShowWhitespaces; Ruler the line at each of Rulers' columns, 1 point
 	// wide unless it gives a width.
@@ -390,7 +458,7 @@ type Classes struct {
 	CompletionMatch, CompletionDetail, CompletionKind                  string
 	CompletionDocumentation                                            string
 	DefinitionLink                                                     string
-	InlineCompletion                                                   string
+	InlineCompletion, Inlay                                            string
 	Whitespace, Ruler                                                  string
 }
 
@@ -403,10 +471,13 @@ type Editor struct {
 	// Language is a language's name, alias, extension or file name ("go",
 	// "rs", "main.ts", "Dockerfile"): its comments, brackets, indentation
 	// and colors. Plain text without one.
-	Language    string
-	Placeholder string
-	ReadOnly    bool
-	AutoFocus   bool
+	Language string
+	// LanguageFunc replaces Language and updates highlighting and language
+	// rules in place when the signals it reads change.
+	LanguageFunc func() string
+	Placeholder  string
+	ReadOnly     bool
+	AutoFocus    bool
 	// NoLineNumbers hides the numbers; SoftWrap wraps long lines at the
 	// editor's width.
 	NoLineNumbers, SoftWrap bool

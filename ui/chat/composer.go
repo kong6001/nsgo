@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/base"
@@ -23,10 +24,12 @@ type Composer struct {
 	PlaceholderFunc func() string
 	Running         func() bool
 	OnSend, OnStop  func()
-	// Suggest offers rows for the query typed after "@" at the caret. Choosing a row replaces the "@" and the query with its Insert, or its Label when Insert is empty.
+	// Suggest offers rows for the query typed after "@" at the caret, as a Trigger of "@" that SuggestLabel names. Choosing a row replaces the "@" and the query with its Insert, or its Label when Insert is empty.
 	Suggest func(query string) []Suggestion
 	// SuggestLabel names Suggest's list for screen readers, such as "Mentions", apart from the editor's Label.
 	SuggestLabel string
+	// Triggers open lists of their own after Suggest's "@", such as commands after "/" at the draft's start, skills after "$" or issues after "#"; their texts are distinct, Suggest's among them. With no rows for a query nothing shows, and Return sends the draft, a command's included.
+	Triggers []Trigger
 	// Accessory holds controls in the card's bottom row, such as chips, and
 	// shrinks; Trailing compact ones just before Send or Stop, which do not.
 	Accessory, Trailing View
@@ -39,16 +42,25 @@ type Composer struct {
 	OnDropFiles func(uris []string)
 	// OnPaste hears what the user pastes, images and files included.
 	OnPaste func(core.PasteEvent)
+	// PasteBehavior is the editor's, as core.Input's: core.PasteReport keeps pasted text out of the draft, for OnPaste to handle, such as by attaching a large paste as a file.
+	PasteBehavior core.PasteBehavior
 	// AutoFocus focuses the editor as the composer mounts, as core.Input's.
 	AutoFocus bool
+	// Ref is the editor's, so Ref.Focus focuses it and core.FocusedRef returns it while it has the focus.
+	Ref *core.Ref
+	// OnFocus, OnBlur, OnSelectionChange and OnCaretMove are the editor's, as core.Input's; the card's border still follows the focus.
+	OnFocus, OnBlur   func()
+	OnSelectionChange func(core.TextRange)
+	OnCaretMove       func(core.CaretEvent)
 	// SendDisabled holds Send while attachments are prepared, and
 	// StopDisabled keeps Stop shown but inactive. Editing stays on.
 	SendDisabled, StopDisabled func() bool
 	// Glass puts the card on glass, for a FloatingConversation; its
 	// State measures it, for the edge's blur. The footer stays off the glass
 	// so the card stays light.
-	Glass  bool
-	State  *ConversationState
+	Glass bool
+	State *ConversationState
+	// TestID names the composer; its editor is TestID+"-input" and its suggestions TestID+"-suggestions", or "composer" and "composer-suggestions" when TestID is empty.
 	TestID string
 }
 
@@ -56,6 +68,20 @@ type Composer struct {
 type Suggestion struct {
 	base.SuggestItem
 	Icon func() *core.SVG
+}
+
+// Trigger is a text that opens a Composer's list of suggestions of its own.
+type Trigger struct {
+	// Text starts the query, such as "/", "@" when empty.
+	Text string
+	// AtStart opens the list only on the Text that starts the draft, as for commands.
+	AtStart bool
+	// Label names the list for screen readers, such as "Commands", apart from the editor's Label.
+	Label string
+	// Suggest offers rows for the query typed after Text at the caret.
+	Suggest func(query string) []Suggestion
+	// OnAccept hears a row chosen and returns the text that replaces Text and the query: row.Text() inserts the row as when OnAccept is nil, and "" removes them, for a row that attaches an item or runs a command instead.
+	OnAccept func(row Suggestion, index int) string
 }
 
 // Render implements core.Node.
@@ -77,22 +103,61 @@ func (m Composer) Render(cx *core.Scope) core.Node {
 	}
 	focused, dragging := core.NewSignal(cx, false), core.NewSignal(cx, false)
 	height := core.NewSignal(cx, core.Points(chatEditorLine))
-	// listed follows the rows showing, for the editor's Expanded, and shown is what Suggest last returned.
+	// Suggest is the first trigger, "@".
+	var triggers []Trigger
+	if m.Suggest != nil {
+		triggers = append(triggers, Trigger{Text: "@", Label: m.SuggestLabel, Suggest: m.Suggest})
+	}
+	triggers = append(triggers, m.Triggers...)
+	// listed follows the rows showing, for the editor's Expanded, and shown is what the open trigger's Suggest last returned.
 	var suggest *core.Suggest
 	var listed *core.Signal[bool]
 	var shown []Suggestion
-	if m.Suggest != nil {
-		suggest, listed = core.NewSuggest(cx, core.SuggestOptions{}), core.NewSignal(cx, false)
+	if len(triggers) > 0 {
+		opts := make([]core.SuggestTrigger, len(triggers))
+		for i, t := range triggers {
+			triggers[i].Text = cmp.Or(t.Text, "@")
+			opts[i] = core.SuggestTrigger{Text: triggers[i].Text, AtStart: t.AtStart}
+		}
+		suggest, listed = core.NewSuggest(cx, core.SuggestOptions{Triggers: opts}), core.NewSignal(cx, false)
+	}
+	// opened is the trigger the open query follows.
+	opened := func() Trigger {
+		text := suggest.Trigger()
+		for _, t := range triggers {
+			if t.Text == text {
+				return t
+			}
+		}
+		return Trigger{}
 	}
 	submit := core.SubmitBehaviorNewline
 	if cx.Env().Desktop() {
 		submit = core.SubmitBehaviorSubmit
 	}
-	editor := base.Input{Value: draft, OnChange: m.OnDraftChange, Multiline: true, SubmitBehavior: submit, Label: m.Label, Placeholder: m.Placeholder, PlaceholderFunc: m.PlaceholderFunc, TestID: "composer", Suggest: suggest, AutoFocus: m.AutoFocus,
-		OnSubmit:            func(string) { send() },
-		OnPaste:             m.OnPaste,
-		OnFocus:             func() { focused.Set(true) },
-		OnBlur:              func() { focused.Set(false) },
+	// Parts are named after the composer's TestID, so two composers' editors differ.
+	editorID, suggestionsID := "composer", "composer-suggestions"
+	if m.TestID != "" {
+		editorID, suggestionsID = m.TestID+"-input", m.TestID+"-suggestions"
+	}
+	editor := base.Input{Value: draft, OnChange: m.OnDraftChange, Multiline: true, SubmitBehavior: submit, Label: m.Label, Placeholder: m.Placeholder, PlaceholderFunc: m.PlaceholderFunc, TestID: editorID, Suggest: suggest, AutoFocus: m.AutoFocus, Ref: m.Ref,
+		OnSubmit:      func(string) { send() },
+		OnPaste:       m.OnPaste,
+		PasteBehavior: m.PasteBehavior,
+		OnFocus: func() {
+			focused.Set(true)
+			if m.OnFocus != nil {
+				m.OnFocus()
+			}
+		},
+		OnBlur: func() {
+			focused.Set(false)
+			if m.OnBlur != nil {
+				m.OnBlur()
+			}
+		},
+		OnSelectionChange:   m.OnSelectionChange,
+		OnCaretMove:         m.OnCaretMove,
 		OnContentSizeChange: func(s core.Size) { height.Set(min(10*chatEditorLine, max(chatEditorLine, s.Height))) },
 		Style:               core.Style{Padding: core.Edges{Top: 2, Right: 14, Left: 14}, MinHeight: core.Pt(40), FontSize: 13.5, LineHeight: chatEditorLine, TextAlignVertical: core.TextAlignVerticalTop},
 		StyleFunc: func() core.Style {
@@ -107,9 +172,9 @@ func (m Composer) Render(cx *core.Scope) core.Node {
 	if m.Accessory != nil {
 		accessory = append(accessory, core.Func(m.Accessory))
 	}
-	row = append(row, core.View{Style: core.Style{Direction: core.Row, FlexGrow: 1, FlexShrink: 1, MinWidth: core.Pt(0), AlignItems: core.AlignCenter, Gap: 4}, Children: accessory})
+	row = append(row, core.View{Style: core.Style{Direction: core.Row, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), AlignItems: core.AlignCenter, Gap: 4}, Children: accessory})
 	if m.Trailing != nil {
-		row = append(row, core.View{Style: core.Style{Direction: core.Row, FlexShrink: 0, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{core.Func(m.Trailing)}})
+		row = append(row, core.View{Style: core.Style{Direction: core.Row, FlexShrink: core.NoShrink, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{core.Func(m.Trailing)}})
 	}
 	row = append(row, core.Dynamic(func(cx *core.Scope) core.Node {
 		if running() && empty() {
@@ -146,9 +211,12 @@ func (m Composer) Render(cx *core.Scope) core.Node {
 	body = append(body, editor)
 	if suggest != nil {
 		// With no rows nothing shows, and Return sends. A phone's keyboard sends no arrow keys, so there a row is chosen by tapping it, which leaves the keyboard up and the field focused.
-		body = append(body, ui.SuggestList{Suggest: suggest, Placement: core.PlaceTop, Label: m.SuggestLabel, TestID: "composer-suggestions",
+		body = append(body, ui.SuggestList{Suggest: suggest, Placement: core.PlaceTop, LabelFunc: func() string { return opened().Label }, TestID: suggestionsID,
 			Items: func(query string) []base.SuggestItem {
-				shown = m.Suggest(query)
+				shown = nil
+				if t := opened(); t.Suggest != nil {
+					shown = t.Suggest(query)
+				}
 				out := make([]base.SuggestItem, len(shown))
 				for i, row := range shown {
 					out[i] = row.SuggestItem
@@ -161,10 +229,16 @@ func (m Composer) Render(cx *core.Scope) core.Node {
 				}
 				return nil
 			},
+			OnAccept: func(_ base.SuggestItem, i int) string {
+				if t := opened(); t.OnAccept != nil {
+					return t.OnAccept(shown[i], i)
+				}
+				return shown[i].Text()
+			},
 			OnOpen: func() { listed.Set(true) }, OnClose: func() { listed.Set(false) }})
 	}
 	body = append(body, core.View{Style: core.Style{Direction: core.Row, MinWidth: core.Pt(0), Margin: core.Edges{Top: 8}, Padding: core.Symmetric(0, 10), AlignItems: core.AlignCenter, Gap: 8}, Children: row})
-	card := core.View{Style: core.Style{MinWidth: core.Pt(0), Padding: core.Symmetric(10, 0), CornerRadius: 13, BorderWidth: 1, FlexShrink: 0},
+	card := core.View{Style: core.Style{MinWidth: core.Pt(0), Padding: core.Symmetric(10, 0), CornerRadius: 13, BorderWidth: 1, FlexShrink: core.NoShrink},
 		StyleFunc: func() core.Style {
 			surface := colors.Surface()
 			if dragging.Get() {
@@ -216,7 +290,7 @@ func (m Composer) Render(cx *core.Scope) core.Node {
 				Children: []core.Node{core.Func(m.Footer)}}
 		}})
 	}
-	return core.View{TestID: m.TestID, Style: core.Style{MinWidth: core.Pt(0), FlexShrink: 0}, Children: children}
+	return core.View{TestID: m.TestID, Style: core.Style{MinWidth: core.Pt(0), FlexShrink: core.NoShrink}, Children: children}
 }
 
 // FooterHeight is the height of a composer's Footer.
@@ -240,7 +314,7 @@ func (p chatPill) Render(cx *core.Scope) core.Node {
 			p.OnPress()
 		}
 	},
-		Style: core.Style{Height: core.Pt(26), Padding: core.Symmetric(0, 12), FlexShrink: 0, CornerRadius: 13, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+		Style: core.Style{Height: core.Pt(26), Padding: core.Symmetric(0, 12), FlexShrink: core.NoShrink, CornerRadius: 13, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 			Disabled: &core.Style{Cursor: core.CursorDefault}},
 		StyleFunc: func() core.Style {
 			return core.Style{Background: p.Background(), Hover: &core.Style{Opacity: core.Alpha(0.9)}, Active: &core.Style{Opacity: core.Alpha(0.8)}, FocusVisible: ui.FocusRing(cx, 2)}
@@ -281,7 +355,7 @@ func (a IconAction) Render(cx *core.Scope) core.Node {
 			a.OnPress()
 		}
 	},
-		Style: core.Style{Group: "chat-action", Width: core.Pt(26), Height: core.Pt(26), FlexShrink: 0, CornerRadius: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+		Style: core.Style{Group: "chat-action", Width: core.Pt(26), Height: core.Pt(26), FlexShrink: core.NoShrink, CornerRadius: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 			Disabled: ui.Dimmed()},
 		StyleFunc: func() core.Style {
 			return core.Style{Hover: &core.Style{Background: colors.chatOverlay()}, FocusVisible: ui.FocusRing(cx, 2)}

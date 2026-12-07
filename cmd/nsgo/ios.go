@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -188,9 +189,12 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if simulator {
 		target += "_simulator"
 	}
-	// Go's runtime objects target a newer OS than the minimum; the
-	// linker's warning about it is noise.
-	if err := goBuildWith(ctx, p, filepath.Join(app, p.Name), env, buildExtra{target: target}, "-extldflags=-Wl,-w"); err != nil {
+	link, done, err := appleLinkFlags(p, simulator, "-Wl,-w")
+	if err != nil {
+		return "", err
+	}
+	defer done()
+	if err := goBuildWith(ctx, p, filepath.Join(app, p.Name), env, buildExtra{target: target}, link); err != nil {
 		return "", err
 	}
 	stage(ctx, "bundling the app")
@@ -284,6 +288,42 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if !simulator {
 		return app, nil
 	}
+	return app, signIOSSimulatorBundle(ctx, p, sys, app, assetPacks)
+}
+
+// simulatedEntitlements are what the simulator grants an app from its
+// executable's __TEXT,__entitlements section, as Xcode's
+// Simulated.xcent: the application identifier, without which the
+// Keychain refuses every read and write (errSecMissingEntitlement). The
+// simulator refuses to launch an app whose ad hoc signature claims it, so
+// it goes in the executable, not the signature (signIOSSimulatorBundle).
+// It has no team prefix, as the simulator needs none, so that items stay
+// readable whichever team, if any, builds the app.
+func (p *project) simulatedEntitlements() map[string]any {
+	return map[string]any{"application-identifier": p.ID}
+}
+
+// appleLinkFlags is the -extldflags of an Apple app's executable with
+// flags, the linker's arguments: Go's runtime objects target a newer OS
+// than the minimum, so callers pass -Wl,-w to silence the linker's
+// warning about it. A simulator build also embeds simulatedEntitlements
+// in the file done removes.
+func appleLinkFlags(p *project, simulator bool, flags ...string) (link string, done func(), err error) {
+	done = func() {}
+	if simulator {
+		path, err := writeEntitlements(p.simulatedEntitlements())
+		if err != nil {
+			return "", nil, err
+		}
+		done = func() { os.Remove(path) }
+		flags = append(flags, "-Wl,-sectcreate,__TEXT,__entitlements,"+path)
+	}
+	return "-extldflags '" + strings.Join(flags, " ") + "'", done, nil
+}
+
+// signIOSSimulatorBundle signs a simulator .app bundle ad hoc with any
+// entitlements its app group or asset packs require.
+func signIOSSimulatorBundle(ctx context.Context, p *project, sys *appleOS, app string, assetPacks bool) error {
 	stage(ctx, "signing")
 	var ents map[string]any
 	if sys == iOS {
@@ -293,16 +333,16 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 		ents = p.groupEntitlements()
 	}
 	if len(ents) == 0 {
-		return app, run(ctx, "codesign", "--force", "--sign", "-", app)
+		return run(ctx, "codesign", "--force", "--sign", "-", app)
 	}
 	// The simulator grants the app group, and ties an app to its clip,
 	// from an ad hoc signature's entitlements.
 	path, err := writeEntitlements(ents)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer os.Remove(path)
-	return app, run(ctx, "codesign", "--force", "--sign", "-", "--entitlements", path, app)
+	return run(ctx, "codesign", "--force", "--sign", "-", "--entitlements", path, app)
 }
 
 // The SDK requires the scene life cycle; platform/ios registers
@@ -381,6 +421,7 @@ func iosSession(sys *appleOS, opts devOptions) session {
 			dir := p.cache("dev", cache)
 			if sys == iOS && opts.clip == "" {
 				inputs = iosSimulatorInputs(p)
+				return installation.build(ctx, p, dir, inputs)
 			}
 			if err := os.RemoveAll(dir); err != nil {
 				return err
@@ -670,9 +711,7 @@ func (p *project) xcodeEntitlements(widgets, clip bool) map[string]any {
 	if clip {
 		ents["com.apple.developer.associated-appclip-app-identifiers"] = []any{"$(AppIdentifierPrefix)" + p.AppClip.ID}
 	}
-	for k, v := range p.cloudEntitlements("") {
-		ents[k] = v
-	}
+	maps.Copy(ents, p.cloudEntitlements(""))
 	return ents
 }
 
@@ -730,7 +769,7 @@ type iosDevice struct {
 	Platform      string // "iOS", "tvOS"
 	UDID          string
 	Serial        string
-	ECID          int64
+	ECID          uint64
 	Paired        bool
 	Connected     bool
 	DeveloperMode bool
@@ -755,7 +794,7 @@ type devicectlDevice struct {
 		Platform     string `json:"platform"`
 		UDID         string `json:"udid"`
 		SerialNumber string `json:"serialNumber"`
-		ECID         int64  `json:"ecid"`
+		ECID         uint64 `json:"ecid"`
 	} `json:"hardwareProperties"`
 	ConnectionProperties struct {
 		PairingState string `json:"pairingState"`
@@ -767,7 +806,7 @@ type devicectlDevice struct {
 			Platform     string `json:"platform"`
 			UDID         string `json:"udid"`
 			SerialNumber string `json:"serialNumber"`
-			ECID         int64  `json:"ecid"`
+			ECID         uint64 `json:"ecid"`
 		} `json:"hardware"`
 		State struct {
 			Name                string          `json:"name"`
@@ -819,7 +858,7 @@ func (d devicectlDevice) serial() string {
 	return d.Properties.Hardware.SerialNumber
 }
 
-func (d devicectlDevice) ecid() int64 {
+func (d devicectlDevice) ecid() uint64 {
 	if d.HardwareProperties.ECID != 0 {
 		return d.HardwareProperties.ECID
 	}

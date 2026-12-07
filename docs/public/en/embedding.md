@@ -1,6 +1,6 @@
 ---
 title: Embedding
-description: Put an NSGo app inside an iOS, Android, desktop or web app of your own.
+description: Put an NSGo app inside an iOS, tvOS, Android, desktop or web app of your own.
 group: Toolchain
 order: 23
 ---
@@ -11,15 +11,16 @@ An embeddable app is a normal app package with a `Root` and a `main`, built with
 
 ```sh
 nsgo build -embed -target ios examples/embedded
+nsgo build -embed -target tvos examples/embedded
 nsgo build -embed -target android_arm64 examples/embedded
 nsgo build -target web examples/embedded
 ```
 
-The iOS build writes `<Name>.xcframework` and `<Name>Resources`; the Android build writes `<Name>.aar`; the web build writes a directory with `nsgo.json` and the loader.
+The iOS and tvOS builds write `<Name>.xcframework` and `<Name>Resources`; the Android build writes `<Name>.aar`; the web build writes a directory with `nsgo.json` and the loader.
 
-## iOS
+## iOS and tvOS
 
-When the app imports `base/terminal`, the build also writes `GhosttyVT.xcframework` beside the app framework. Add this companion to the host target with **Embed & Sign**, for both static and `-dynamic` app frameworks. It contains device, Intel and Apple silicon simulator, and Mac Catalyst libraries; keep its `GhosttyVT.framework` name.
+When the app imports `base/terminal`, the build also writes `GhosttyVT.xcframework` beside the app framework. Add this companion to the host target with **Embed & Sign**, for both static and `-dynamic` app frameworks. The iOS companion contains device, Intel and Apple silicon simulator, and Mac Catalyst libraries, and the tvOS companion contains Apple TV device and Intel and Apple silicon simulator libraries; keep its `GhosttyVT.framework` name.
 
 Add the framework to the app target as a static library (do not embed it) and the resources folder as a folder reference, then `import <Name>`. Call `NSGoStart()` once as the app launches, before the first view. The static library's code is the host app's, so the host's privacy manifest declares the required-reason APIs NSGo uses: user defaults (`CA92.1`), file timestamps (`C617.1`) and system boot time (`35F9.1`); a `-dynamic` framework carries them in its own `PrivacyInfo.xcprivacy`.
 
@@ -54,7 +55,7 @@ The host can also return the view's `preferredScreenEdgesDeferringSystemGestures
 
 ## Android
 
-For an arm64 app importing `base/terminal`, the AAR includes `jni/arm64-v8a/libghostty-vt.so` beside `libnsgo.so`; the host keeps native-library extraction enabled. The Android prebuild and terminal loader require [#1452](https://github.com/nsgo-dev/nsgo/issues/1452); x86_64 terminal libraries are not available yet.
+For an arm64 app importing `base/terminal`, the AAR includes `jni/arm64-v8a/libghostty-vt.so` beside `libnsgo.so` (requires Android 10 / API 29 and later); the host keeps native-library extraction enabled. Android x86_64 terminal libraries are not available yet.
 
 Add the AAR to the app module and package native libraries extracted, so the runtime finds them:
 
@@ -165,9 +166,11 @@ player.hostEvent("message", { text: "Hello from the page" });
 
 Without a `host` option the loader imports the module `nsgo.yaml`'s `web.host` names and awaits its `createHost(player)` if the module exports it. An app in an element or a frame leaves the browser's history and title to the page.
 
+An embedded mount uses the app's packaged [`web.storage`](building.md#web-storage) setting and stores data under the origin of the page it runs in, not the origin serving its WebAssembly. A sandboxed frame that cannot access browser storage reports that through `cx.Storage().Err()`.
+
 `appearance` (`"light"`, `"dark"` or `"system"`), `locale` and `fontScale` stand in for the browser's, as a native host's settings do, and the player's `setAppearance`, `setLocale` and `setFontScale` change them later. `module`, a compiled `WebAssembly.Module` or a promise of one, lets a page that mounts the app many times download and compile it once.
 
-The loader shows a `progress.nsgo-load-progress` element before the app starts. Style it with CSS, pass `onProgress` in the mount options, or export `onProgress` from `web.host` for the app's own page. The callback replaces the bar and receives `{ loaded, total }` in decoded bytes, with `total` set to `null` when the size is unknown. The loader calls it with `null` when startup ends so it can clear its UI. A compiled `module` skips download progress.
+The loader shows a `progress.nsgo-load-progress` element before the app starts. Style it with CSS, pass `onProgress` in the mount options, or export `onProgress` from `web.host` for the app's own page, where it also takes away the [launch screen](building.md#launch-screen) and leaves its background. The callback replaces the bar and receives `{ loaded, total }` in decoded bytes, with `total` set to `null` when the size is unknown. The loader calls it with `null` when startup ends so it can clear its UI. A compiled `module` skips download progress.
 
 ```yaml
 web:

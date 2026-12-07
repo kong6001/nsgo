@@ -3,13 +3,16 @@
 package linux
 
 import (
-	"time"
-
 	"math"
+	"slices"
+	"time"
+	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
 )
+
+var emptyEffects driver.Effects
 
 // painter draws a view's Cairo content (an image) into a context.
 type painter struct {
@@ -48,7 +51,7 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 	}
 	e := s.Effects
 	if e == nil {
-		e = &driver.Effects{}
+		e = &emptyEffects
 	}
 	pops += pushFilters(snap, e.Filters)
 	if e.Mask != nil {
@@ -84,8 +87,8 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 				0, float32(s.ShadowRadius)*shadowBlurPerUnit)
 		}
 		// The first shadow is on top.
-		for i := len(e.Shadows) - 1; i >= 0; i-- {
-			if b := e.Shadows[i]; !b.Inset {
+		for _, b := range slices.Backward(e.Shadows) {
+			if !b.Inset {
 				c := rgba(b.Color)
 				gtkSnapshotAppendOutset(cur, &sh.rect, &c, float32(b.Offset.X), float32(b.Offset.Y), float32(b.Spread), float32(b.Blur))
 			}
@@ -123,23 +126,51 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 	if sh := shaders.Load(); sh != nil {
 		drawn = sh.snapshotEffect(w, v, cur)
 	}
-	for c := gtkWidgetGetFirstChild(v.widget); c != 0 && !drawn; c = gtkWidgetGetNextSibling(c) {
-		if w.backdropStop != nil && c == w.backdropStop.widget {
-			w.backdropStopped = true
-			break
-		}
-		if c == v.fxArea {
-			continue // drawn only while its effect shows
-		}
-		// A view inserted since the last layout has no allocation until
-		// the next frame's; a snapshot taken between skips it.
-		if r, ok := lookupWidget(c); ok && r.v != nil && gtkWidgetGetWidth(c) == 0 && gtkWidgetGetHeight(c) == 0 &&
-			r.v.frame.Size.Width >= 1 && r.v.frame.Size.Height >= 1 {
-			continue
-		}
-		cur = w.snapshotChild(v, c, cur, clip, &sh)
-		if w.backdropStopped {
-			break
+	if !drawn {
+		if v.plainChildren() && !blends {
+			for _, child := range v.children {
+				if w.backdropStop != nil && child == w.backdropStop {
+					w.backdropStopped = true
+					break
+				}
+				c := child.widget
+				if c == 0 {
+					continue
+				}
+				// A view inserted since the last layout has no allocation until the next frame's; a snapshot taken between skips it. A tray icon's views are never allocated and draw where their frames are (walkChild).
+				if !w.trayWalk && !child.allocated && child.frame.Size.Width >= 1 && child.frame.Size.Height >= 1 &&
+					gtkWidgetGetWidth(c) == 0 && gtkWidgetGetHeight(c) == 0 {
+					continue
+				}
+				w.snapshotChildWidget(v, c, cur)
+				if w.backdropStopped {
+					break
+				}
+			}
+		} else {
+			for c := gtkWidgetGetFirstChild(v.widget); c != 0; c = gtkWidgetGetNextSibling(c) {
+				if w.backdropStop != nil && c == w.backdropStop.widget {
+					w.backdropStopped = true
+					break
+				}
+				if c == v.fxArea {
+					continue // drawn only while its effect shows
+				}
+				// A view inserted since the last layout has no allocation until the next frame's; a snapshot taken between skips it, unless it draws a tray icon.
+				if r, ok := lookupWidget(c); ok && r.v != nil && !w.trayWalk && !r.v.allocated &&
+					r.v.frame.Size.Width >= 1 && r.v.frame.Size.Height >= 1 &&
+					gtkWidgetGetWidth(c) == 0 && gtkWidgetGetHeight(c) == 0 {
+					continue
+				}
+				if blends {
+					cur = w.snapshotChild(v, c, cur, clip, &sh)
+				} else {
+					w.snapshotChildWidget(v, c, cur)
+				}
+				if w.backdropStopped {
+					break
+				}
+			}
 		}
 	}
 	if !w.backdropStopped && v.kind == driver.KindScroll {
@@ -235,8 +266,14 @@ func (w *window) snapshotChild(v *view, c, cur uintptr, clip bool, sh *shape) ui
 	return cur
 }
 
-// snapshotChildWidget snapshots child widget c of v into snap: walking directly into the next ancestor on backdropPath without touching GTK's cached render nodes, and delegating other children to GTK.
+// snapshotChildWidget snapshots child widget c of v into snap: walking directly into the next ancestor on backdropPath without touching GTK's cached render nodes, walking every view of a tray icon's tree (walkChild), and delegating other children to GTK.
 func (w *window) snapshotChildWidget(v *view, c, snap uintptr) {
+	if w.trayWalk {
+		if r, ok := lookupWidget(c); ok && r.v != nil {
+			w.walkChild(v, r.v, snap)
+		}
+		return
+	}
 	if next := w.backdropPath[v]; next != nil && next.widget == c {
 		ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
 		gtkSnapshotSave(snap)
@@ -271,8 +308,8 @@ func (w *window) snapshotInsets(snap uintptr, s *driver.ViewStyle, sh *shape, sh
 	for i, r := range inner {
 		padding.corner[i] = grapheneSize{float32(r[0]), float32(r[1])}
 	}
-	for i := len(shadows) - 1; i >= 0; i-- {
-		if b := shadows[i]; b.Inset {
+	for _, b := range slices.Backward(shadows) {
+		if b.Inset {
 			c := rgba(b.Color)
 			gtkSnapshotAppendInset(snap, &padding, &c, float32(b.Offset.X), float32(b.Offset.Y), float32(b.Spread), float32(b.Blur))
 		}
@@ -295,36 +332,31 @@ func (w *window) snapshotContent(v *view, s *driver.ViewStyle, snap uintptr) {
 	}
 	if l, ok := v.text.(*textLayout); ok && l != nil && l.text != "" {
 		// Glyphs and decoration lines may paint past their view's box.
-		x, y := float32(v.content.Origin.X), float32(v.content.Origin.Y)
 		a := v.animated
 		tinted := a != nil && a.Has(driver.PropTextColor)
-		selected := v.selEnd > v.selStart
-		if !tinted || selected {
-			var tint *driver.Color
-			if tinted {
-				tint = &a.TextColor
-			}
-			l.snapshotBackgrounds(snap, v.content.Origin.X, v.content.Origin.Y, tint)
-			snapshotSelection(v, l, snap, v.content.Origin.X, v.content.Origin.Y)
+		var tint *driver.Color
+		if tinted {
+			tint = &a.TextColor
 		}
+		l.snapshotBackgrounds(snap, v.content.Origin.X, v.content.Origin.Y, tint)
+		snapshotSelection(v, l, snap, v.content.Origin.X, v.content.Origin.Y)
 		if sh := l.shadow; sh.Color != 0 {
 			s := gskShadow{rgba(sh.Color), float32(sh.Offset.X), float32(sh.Offset.Y), float32(sh.Radius) * shadowBlurPerUnit}
 			gtkSnapshotPushShadow(snap, &s, 1)
 		}
 		if tinted {
-			// A bound color paints the whole text as a mask.
-			grown := l.contentBounds(x, y, float32(width), float32(height))
-			cr := gtkSnapshotAppendCairo(snap, &grown)
-			cairoPushGroup(cr)
-			if !selected {
-				l.drawBackgrounds(cr, v.content.Origin.X, v.content.Origin.Y)
-			}
-			l.draw(cr, v.content.Origin.X, v.content.Origin.Y)
-			glyphs := cairoPopGroup(cr)
-			setColorAlpha(cr, a.TextColor, 1)
-			cairoMask(cr, glyphs)
-			cairoPatternDestroy(glyphs)
-			cairoDestroy(cr)
+			// Recolor the cached text render node on the GPU via a color matrix
+			// rather than rasterizing into a Cairo surface every animation frame.
+			c := rgba(a.TextColor)
+			var buf [24]float32
+			off := int((16 - uintptr(unsafe.Pointer(&buf[0]))%16) % 16 / 4)
+			mat := buf[off : off+16]
+			vec := buf[off+16 : off+20]
+			mat[15] = c.a
+			vec[0], vec[1], vec[2] = c.r, c.g, c.b
+			gtkSnapshotPushColorMatrix(snap, unsafe.Pointer(&mat[0]), unsafe.Pointer(&vec[0]))
+			l.snapshot(snap, v.content.Origin.X, v.content.Origin.Y)
+			gtkSnapshotPop(snap)
 		} else {
 			l.snapshot(snap, v.content.Origin.X, v.content.Origin.Y)
 		}
@@ -337,7 +369,7 @@ func (w *window) snapshotContent(v *view, s *driver.ViewStyle, snap uintptr) {
 // fillRounded paints c inside r's corners.
 func fillRounded(snap uintptr, r *gskRoundedRect, c driver.Color) {
 	color := rgba(c)
-	if r.corner[0].w > 0 {
+	if r.corner[0].w > 0 || r.corner[1].w > 0 || r.corner[2].w > 0 || r.corner[3].w > 0 {
 		gtkSnapshotPushRoundedClip(snap, r)
 		gtkSnapshotAppendColor(snap, &color, &r.bounds)
 		gtkSnapshotPop(snap)
@@ -416,7 +448,9 @@ type rect struct {
 	x, y, w, h, r float64
 }
 
-// roundRect adds a rounded rectangle to the current path.
+// roundRect adds a rounded rectangle to the current path, from its top
+// edge clockwise as the web's roundRect goes, so a canvas's dashes start
+// where they do on the other targets.
 func roundRect(cr uintptr, r rect) {
 	if r.w <= 0 || r.h <= 0 {
 		return
@@ -427,7 +461,7 @@ func roundRect(cr uintptr, r rect) {
 		return
 	}
 	x, y, w, h := r.x, r.y, r.w, r.h
-	cairoNewSubPath(cr)
+	cairoMoveTo(cr, x+radius, y)
 	cairoArc(cr, x+w-radius, y+radius, radius, -math.Pi/2, 0)
 	cairoArc(cr, x+w-radius, y+h-radius, radius, 0, math.Pi/2)
 	cairoArc(cr, x+radius, y+h-radius, radius, math.Pi/2, math.Pi)

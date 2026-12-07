@@ -136,7 +136,7 @@ func TestDirectionMirrorsNativeControlsInLiveWindow(t *testing.T) {
 				}
 				subs := node.Send(sel("subviews"))
 				n := objc.Send[uint](subs, sel("count"))
-				for i := uint(0); i < n; i++ {
+				for i := range n {
 					if err := walk(subs.Send(sel("objectAtIndex:"), i)); err != nil {
 						return err
 					}
@@ -157,7 +157,7 @@ func TestDirectionMirrorsNativeControlsInLiveWindow(t *testing.T) {
 				}
 				items := menu.Send(sel("itemArray"))
 				n := objc.Send[uint](items, sel("count"))
-				for i := uint(0); i < n; i++ {
+				for i := range n {
 					if err := walk(items.Send(sel("objectAtIndex:"), i).Send(sel("submenu"))); err != nil {
 						return err
 					}
@@ -275,6 +275,9 @@ func TestDirectionMirrorsNativeControlsInLiveWindow(t *testing.T) {
 					err = fmt.Errorf("scroll view has no vertical thumb")
 					return
 				}
+				// Only a shown indicator takes a press; restored before a frame draws it, so no overlay is made here.
+				sc.sc.alpha = 1
+				defer func() { sc.sc.alpha = 0 }()
 				if rtl {
 					if thumb.Origin.X != scrollbar.Inset {
 						err = fmt.Errorf("RTL scroll thumb X = %v, want %v", thumb.Origin.X, scrollbar.Inset)

@@ -122,7 +122,9 @@ const (
 	// text it commits.
 	EventCompositionChange
 	// EventAccessibilityAction is an action assistive technology
-	// performed on ID, by name (Text).
+	// performed on ID, by name (Text). For a canvas node action,
+	// CanvasNode names the node's ID (and Value/HasValue carry an
+	// optional target value).
 	EventAccessibilityAction
 	// EventRequestClose asks to close the modal ID for the reason Text
 	// ("swipe" for an iOS sheet); Finished says the platform closed it.
@@ -180,7 +182,9 @@ const (
 	EventWheel
 	// EventFiles answers ItemPickFiles Count with the files picked (Data,
 	// a []File), ItemPickDirectories Count with the folders picked (a
-	// []Directory), none when the user cancelled, ItemSaveFile Count
+	// []Directory), none when the user cancelled, ItemOpenDirectory Count
+	// with the reopened folder (a Directory), ItemReleaseDirectory Count
+	// with Text empty on success, ItemSaveFile Count
 	// with whether the file was saved (Finished) and, on desktops, the
 	// path it was saved at (a string), ItemOpenFile Count with
 	// whether an app opened the file, ItemShare Count with whether the
@@ -188,7 +192,7 @@ const (
 	// installed the package or Android opened the installer,
 	// ItemCanInstallPackages Count with whether the
 	// app may install packages and ItemInstallSettings Count with whether
-	// the setting opened (all Finished). ItemCapture returns the PNG in Data ([]byte); Text is what failed.
+	// the setting opened (all Finished). ItemCapture returns the PNG in Data ([]byte), and ItemRenderDrawing returns the rendered *image.RGBA in Data; Text is what failed.
 	EventFiles
 	// EventModalShown and EventModalDismissed report that the platform
 	// finished presenting modal ID and taking it away, where it says so.
@@ -300,6 +304,10 @@ const (
 	EventMiniProgramSignIn
 	// EventMediaCommand carries a MediaCommand in Data for publication Count. It has no EventMask bit.
 	EventMediaCommand
+	// EventTrayVisible reports whether tray icon Count can be seen (Finished), as the platform finds it changed: an icon the menu bar has no room for, such as one behind a MacBook's notch, cannot. A platform that never sends it leaves every icon it shows visible. It has no EventMask bit.
+	EventTrayVisible
+	// EventIdleTime answers ItemIdleTime Count. Finished reports availability, and Duration is the time since the user's last input in any app. It has no EventMask bit.
+	EventIdleTime
 )
 
 // SharedItem is text or a file copied from an incoming share.
@@ -321,6 +329,17 @@ const EventKeyDown EventKind = EventKey
 
 // EventMouseDown reports a mouse button going down on view ID (Button, Count the consecutive click count, Point in the view, Page in its root view, Modifiers the keys held), or with ID 0 when no view under the pointer hears mouse buttons and the surface asked for held mouse buttons (MountItem.HeldMouseButtons). Its bit in a view's mask means the view hears mouse buttons, going down and coming up (EventMouseUp). An EventMask has no room for another kind, so it shares EventAlert's, an answer that names no view and never carries a Button: a mouse button down always has Button != MouseButtonNone.
 const EventMouseDown EventKind = EventAlert
+
+// EventDragFilesEnd reports that a drag of files out of the app, which a press on view ID started from its ViewProps.DragFiles, ended: Index is the DragOperation the destination took, DragOperationNone when the drag was cancelled or dropped where nothing took the files. Its bit in a view's mask means a drag on the view carries files out. An EventMask has no room for another kind, so it shares EventOpenURL's, an answer that names no view: one with an ID is a drag's end.
+const EventDragFilesEnd EventKind = EventOpenURL
+
+// What the destination of a drag of files out of the app did with them, in EventDragFilesEnd's Index, as core.DragOperation.
+const (
+	DragOperationNone = iota
+	DragOperationCopy
+	DragOperationMove
+	DragOperationLink
+)
 
 // EventVideoPlay reports that the platform played video ID, not the app's Paused. It shares EventMenuClosed's kind as EventVideoPause shares EventImageInfo's.
 const EventVideoPlay EventKind = EventMenuClosed
@@ -422,6 +441,11 @@ type Event struct {
 	// Delta and Precise are a wheel's (EventWheel).
 	Delta   Point
 	Precise bool
+	// CanvasNode is the target CanvasNode's ID for EventAccessibilityAction
+	// on a canvas view; empty for actions on the view itself. HasValue is
+	// set when Value carries an explicit target value for the action.
+	CanvasNode string
+	HasValue   bool
 }
 
 // Mergeable reports whether a later event of the same kind and view

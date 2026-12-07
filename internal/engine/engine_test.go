@@ -407,7 +407,7 @@ func (r *fontRecorder) RegisterFont(data []byte) error {
 
 // TestATestsAppRegistersFonts registers a font from an app a test observes: the platform under the test host takes it and answers (#313).
 func TestATestsAppRegistersFonts(t *testing.T) {
-	p := &fontRecorder{recorder: recorder{mounted: make(chan struct{}, 1)}, fonts: make(chan []byte, 1), err: errors.New("the platform's answer")}
+	p := &fontRecorder{mounted: make(chan struct{}, 1), fonts: make(chan []byte, 1), err: errors.New("the platform's answer")}
 	answered := make(chan error, 1)
 	var opts Options
 	opts.UseTest(testhostOptions(func(uint32, *driver.MountBatch) {}), &TestPin{})
@@ -437,6 +437,43 @@ func TestAnObservedPlatformRegistersOnlyWhatItCan(t *testing.T) {
 	}
 	if _, ok := (observed{Platform: &fontRecorder{}}).platform().(driver.FontRegistrar); !ok {
 		t.Error("a platform with fonts stops registering them when observed")
+	}
+}
+
+// TestAnObservedPlatformLeavesTheTestItsAnswers keeps the requests a test answers from the platform, whose prompt would wait for a user, while the test still sees them all, taken before it sees the batch, with the surface asking and its dispatch (#3090).
+func TestAnObservedPlatformLeavesTheTestItsAnswers(t *testing.T) {
+	r := &recorder{}
+	var seen []driver.ItemKind
+	var takenFirst bool
+	var answers []driver.Event
+	o := observed{Platform: r, surface: 3,
+		observe: func(_ uint32, b *driver.MountBatch) {
+			for _, it := range b.Items {
+				seen = append(seen, it.Kind)
+			}
+		},
+		answer: func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool {
+			takenFirst = seen == nil
+			if surface != 3 || it.Kind != driver.ItemNotificationPermission {
+				return false
+			}
+			dispatch(driver.Event{Kind: driver.EventNotification, Count: it.Count})
+			return true
+		},
+		dispatch: func(ev driver.Event) { answers = append(answers, ev) },
+	}
+	o.Mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemNotificationPermission, Count: 1, On: true}, {Kind: driver.ItemShowNotification, Count: 2}, {Kind: driver.ItemBadge, Count: 3}}})
+	if !takenFirst {
+		t.Error("the test saw the batch before it took its answers")
+	}
+	if want := []driver.ItemKind{driver.ItemNotificationPermission, driver.ItemShowNotification, driver.ItemBadge}; !slices.Equal(seen, want) {
+		t.Errorf("the test saw %v, want %v", seen, want)
+	}
+	if len(r.batches) != 1 || len(r.batches[0].Items) != 2 || r.batches[0].Items[0].Kind != driver.ItemShowNotification {
+		t.Errorf("the platform got %+v, want the notification to show and the badge", r.batches)
+	}
+	if len(answers) != 1 || answers[0].Count != 1 {
+		t.Errorf("answers = %+v, want the permission's through the surface's dispatch", answers)
 	}
 }
 

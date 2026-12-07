@@ -79,7 +79,7 @@ func TestSpacingAndLayout(t *testing.T) {
 	want(t, "height", s.Height, Pt(48))
 	want(t, "flex-[2]", styled(t, "flex-[2]").FlexGrow, 2)
 	s = styled(t, "flex-[3_0_50%]")
-	want(t, "flex-[3_0_50%]", [3]any{s.FlexGrow, s.FlexShrink, s.FlexBasis}, [3]any{float32(3), float32(0), Pct(50)})
+	want(t, "flex-[3_0_50%]", [3]any{s.FlexGrow, s.FlexShrink, s.FlexBasis}, [3]any{float32(3), NoShrink, Pct(50)})
 	s = styled(t, "p-[13px] m-auto inset-0 absolute size-10 basis-1/3 flex-1")
 	want(t, "p-[13px]", s.Padding.Left, 13)
 	want(t, "m-auto", s.AutoMargin, SideTop|SideRight|SideBottom|SideLeft)
@@ -747,14 +747,14 @@ func TestVariantsSortAsTailwindSortsThem(t *testing.T) {
 }
 
 func TestBareValuesFollowTailwindsGrammar(t *testing.T) {
-	for _, c := range strings.Fields(`p-.5 p-+4 m-1e1 border-1.5 ring-2.5 outline-0.5 duration-1.5 brightness-1.5 grow-1.5
+	for c := range strings.FieldsSeq(`p-.5 p-+4 m-1e1 border-1.5 ring-2.5 outline-0.5 duration-1.5 brightness-1.5 grow-1.5
 		line-clamp-1.5 z-+4 grid-cols-+2 decoration-px outline-px outline-offset-px underline-offset-px w-prose min-w-prose
 		size-screen w-1.5/2 from-10.5% p-[-4px] w-[-10px] gap-[-2px] rounded-[-4px] text-[-4px]`) {
 		if len(unknownOf(defaultTailwind, c)) == 0 {
 			t.Errorf("%s is no Tailwind class (or no valid CSS)", c)
 		}
 	}
-	for _, c := range strings.Fields(`p-0.5 p-3.25 opacity-2.5 bg-red-500/2.5 max-w-prose w-dvh size-dvw basis-3xs -m-[4px]
+	for c := range strings.FieldsSeq(`p-0.5 p-3.25 opacity-2.5 bg-red-500/2.5 max-w-prose w-dvh size-dvw basis-3xs -m-[4px]
 		z-[+4] perspective-none bg-mauve-500 text-taupe-950 border-olive-200 ring-mist-400 shadow-current
 		inset-shadow-current text-shadow-current drop-shadow-current drop-shadow-red-500 ring-offset-current
 		decoration-current caret-current from-current via-current to-current bg-current/50 shadow-xl/20

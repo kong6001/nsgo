@@ -25,7 +25,7 @@ function App() {
   const count = signal(0);
   return (
     <View class="gap-3 p-6" onPress={() => count.update((n) => n + 1)}>
-      <Text class="text-lg font-bold">Pressed {count()} times</Text>
+      <Text class="text-lg font-bold">Pressed {count()} {count() === 1 ? "time" : "times"}</Text>
     </View>
   );
 }
@@ -37,29 +37,11 @@ mount(App);
 
 ## Components and modules
 
-TSX imports the primitives from `nsgo`, `base`'s components from `nsgo/base`, game controllers from `nsgo/gamepad` (under the `gamepad` capability in signed packages), sounds from `nsgo/audio` (under `audio`) and `ui`'s from `nsgo/ui`, once the app imports `tsx/ui`; `examples/gallery-tsx` shows them.
+TSX imports the primitives from `nsgo`, `base`'s components from `nsgo/base`, game controllers from `nsgo/gamepad` (under the `gamepad` capability in signed packages), sounds from `nsgo/audio` (under `audio`), app updates from `nsgo/updater` (`checkForUpdate`, `checkInBackground`, `checkDaily`, `capability`, `status`, `setAutomaticChecks` and `setAutomaticDownloads`, withheld from sandboxes unless `Sandbox.Modules` names it) and `ui`'s from `nsgo/ui`, once the app imports `tsx/ui`; `examples/gallery-tsx` shows them.
 
-For Mermaid diagrams, import `github.com/nsgo-dev/nsgo/tsx/diagram` for its effect in the Go host, alongside `tsx/textview` or `tsx/ui`. This adds `Diagram` to `nsgo/base` without linking the diagram parser into apps that do not use it. It takes `source`, `fontSize`, a partial `theme`, `accessibilityLabel` and the usual styling props. Use it directly or supply a TextView renderer:
+For Mermaid diagrams, import `github.com/nsgo-dev/nsgo-diagram/tsx` for its effect in the Go host, which adds `Diagram` to the module `nsgo-diagram`; [NSGo Diagram](https://github.com/nsgo-dev/nsgo-diagram) shows it in a TextView's `plugins`.
 
-```tsx
-import { Diagram, TextView } from "nsgo/base";
-
-<TextView markdown={markdown}
-  renderDiagram={(code) => <Diagram source={code.code} errorClass="font-mono" />} />
-```
-
-The same `renderDiagram` prop works on `nsgo/ui`'s TextView. A non-Mermaid code block keeps its usual renderer; an invalid diagram shows its source.
-
-For typeset math, import `github.com/nsgo-dev/nsgo/tsx/formula` for its effect in the Go host, alongside `tsx/textview` or `tsx/ui`. This adds `Formula` to `nsgo/base`; apps that omit the package keep the math engine and font out of their binary. It takes `source`, `dialect` (`tex` by default, or `typst`), `display`, `accessibilityLabel` and styling props. Font size and color follow the surrounding text. Use it directly or provide a TextView renderer:
-
-```tsx
-import { Formula, TextView } from "nsgo/base";
-
-<TextView markdown={markdown}
-  renderMath={(math) => <Formula source={math.tex} display={math.display} />} />
-```
-
-The same `renderMath` works on `nsgo/ui`'s TextView. Formulas retain their TeX when copied. The Go `Renderer` remains a host configuration.
+For typeset math, import `github.com/nsgo-dev/nsgo-formula/tsx` for its effect in the Go host, which adds `Formula` to the module `nsgo-formula`; [NSGo Formula](https://github.com/nsgo-dev/nsgo-formula) shows it in a TextView's `plugins`.
 
 `UrlScheme.url()` reads the tracked application address; `UrlScheme.setUrl(url, { history: "push" })` adds an address entry, or replaces it when options are omitted. `UrlScheme.on("change", fn)` observes browser back, forward and hash changes and returns an unsubscribe function. See [Application addresses](addresses.md) for routing, same-origin validation and deep-link hosting.
 
@@ -76,6 +58,8 @@ tsx.RegisterFunctions("app/native", map[string]any{
 
 `import { Badge, greet } from "app/native"` then takes `Badge`'s fields as props and calls `greet`. Functions taking a `context.Context` become promises, and `tsx.RegisterClass` makes Go types classes TSX creates with `new`.
 
+A package's types are declared under their own names; `tsx.TypePrefix("Chip")` among `tsx.Register`'s options declares those of the registered components' package with the prefix, so `chips.Size` becomes `ChipSize`.
+
 An optional prop forwarded as `undefined` uses its default. When registering a Go component with a getter whose default differs from its type's zero, add an option such as `tsx.Default("Max", float64(100))`; the same default applies while a reactive prop returns undefined, without replacing the component.
 
 Data fields with documented Go defaults can be omitted too: a `Flow` node's `width` and `height` measure its JSX content when absent, an edge's omitted `width` uses the default stroke, and a quota row's omitted `pace` leaves its pace mark hidden.
@@ -90,6 +74,8 @@ An app can run TSX it downloads, such as its own screens delivered anew or plugi
 capabilities:
   network:
     hosts: [api.example.com, "*.cdn.example.com"]
+  fs:
+    read: ["/path/to/media"] # local directory roots for images, videos, audio and menu icons
   open_url: true # or { schemes: [https] }
   host: [search, "player.*"] # the app's handlers it may call
   # webview: { hosts: [...], input: true, media: [microphone, camera] }, clipboard, picker, speech, text_to_speech, status_bar, notifications, biometrics, sign_in_with_apple, purchases, secrets, audio, gamepad, auth_session
@@ -117,18 +103,18 @@ core.Catch{Try: view.Render, Fallback: failed}
 trust.Accept(p) // once it ran, older builds are refused
 ```
 
-`Sandbox.Grant` gives it less than it declares, `Sandbox.Limits` other time budgets and quotas, and `Sandbox.Modules` Go functions and components beyond NSGo's own. Its keyboard shortcuts, back handlers and navigation stacks take effect only while the keyboard focus is in its view, and it moves the focus itself (`focus()`, `autoFocus`, `Keyboard.dismiss`, `setAccessibilityFocus`) only while the focus is already there or in answer to the user's press in it. It shows in a view of its own that fills the room its parent gives it, no more, and clips it, menus, popovers and toasts included; in a scroll view, put it in a view to let it take its content's height. A dialog, an alert, a context menu or an announcement of its shows only in the same way, and back closes a dialog of its even if it does not remove it. `View.Export` names a component the package's entry module exports, shown in place of the root the entry mounts, whose `mount` then neither renders nor runs its component, and given `View.Props`, a JSON-encodable map copied for each view, so one package provides several views, each with state of its own, under the same capabilities and limits; a missing export panics with `tsx.ErrNoViewExport` and one that is not a function with `tsx.ErrViewExportNotComponent`. A package whose entry exports functions is a plugin of functions: `tsx.Load(cx, p, tsx.Sandbox{})` runs it unseen and synchronously on the caller's goroutine, under a `cx` that belongs to a view tree (without one it returns `tsx.ErrNoTree`), or returns what its entry module threw as it loaded, and `Plugin.Call` calls them. `nsgo dev -limits` runs an app as such a view would, and `nsgo revoke` signs a list of revoked release keys and packages for `Trust.UpdateRevocations`. `examples/plugins` asks the user to grant a package's capabilities, installs it and runs it. `Limits.Memory`, 64 MiB by default, budgets metered native storage for arrays, strings, buffers, and typed arrays. This includes `concat`, `flat`, `slice`, array spread, string concatenation, templates, `replace`, `replaceAll`, `TextEncoder`, and `Blob` copies. `memory=<bytes>` in `-limits` changes the budget, and `memory=0` turns it off. Checks run before allocation. A package exceeding the budget stops with `ERR_NSH_QUOTA_EXCEEDED` and resource `memory` after Go has checked for collectible storage. Ordinary objects, closures, stacks, small allocations, and unmetered built-ins and host APIs can also allocate. The browser keeps its own heap. An app that signs packages itself with `pkg.Build`, or `nsgo publish -extra <file>` with that file's bytes, can put metadata of its own in `pkg.Contents.Extra`, such as what a plugin adds to its menus: it is signed with the package, and `Verify` returns it unchanged as `p.Extra` for the app to parse, so the app reads it without running the package's code.
+`Sandbox.Grant` gives it less than it declares, `Sandbox.Limits` other time budgets and quotas, and `Sandbox.Modules` Go functions and components beyond NSGo's own. Its keyboard shortcuts, back handlers and navigation stacks take effect only while the keyboard focus is in its view, and it moves the focus itself (`focus()`, `autoFocus`, `Keyboard.dismiss`, `setAccessibilityFocus`) only while the focus is already there or in answer to the user's press in it. It shows in a view of its own that fills the room its parent gives it, no more, and clips it, menus, popovers and toasts included; in a scroll view, put it in a view to let it take its content's height. A dialog, an alert, a context menu or an announcement of its shows only in the same way, and back closes a dialog of its even if it does not remove it. `View.Export` names a component the package's entry module exports, shown in place of the root the entry mounts, whose `mount` then neither renders nor runs its component, and given `View.Props`, a JSON-encodable map copied for each view, so one package provides several views, each with state of its own, under the same capabilities and limits; a missing export panics with `tsx.ErrNoViewExport` and one that is not a function with `tsx.ErrViewExportNotComponent`. A package whose entry exports functions is a plugin of functions: `tsx.Load(cx, p, tsx.Sandbox{})` runs it unseen and synchronously on the caller's goroutine, under a `cx` that belongs to a view tree (without one it returns `tsx.ErrNoTree`), or returns what its entry module threw as it loaded, and `Plugin.Call` calls them. `nsgo dev -limits` runs an app as such a view would, and `nsgo revoke` signs a list of revoked release keys and packages for `Trust.UpdateRevocations`. `examples/plugins` asks the user to grant a package's capabilities, installs it and runs it. `Limits.Memory`, 64 MiB by default, bounds what a package's JavaScript keeps on native targets, beyond what the runtime keeps as it starts: objects, closures, strings, arrays and buffers alike. `memory=<bytes>` in `-limits` changes the budget, and `memory=0` turns it off. Past the budget the engine measures what is still reachable, from the package's globals and from what the host holds of it, and a package that keeps too much stops with `ERR_NSH_QUOTA_EXCEEDED` and resource `memory`. A built-in that knows the size it would allocate, such as `new ArrayBuffer`, a typed array or `repeat`, throws a catchable `RangeError` instead, and what a built-in allocates counts once it returns. The browser keeps its own heap. An app that signs packages itself with `pkg.Build`, or `nsgo publish -extra <file>` with that file's bytes, can put metadata of its own in `pkg.Contents.Extra`, such as what a plugin adds to its menus: it is signed with the package, and `Verify` returns it unchanged as `p.Extra` for the app to parse, so the app reads it without running the package's code.
 
 Set `Sandbox.DisableStorage` to `true` to deny all reads and writes through `Storage` from `nsgo`. Each method throws an `Error` with the message `tsx: Storage is disabled for this sandbox`; existing data is left alone. A zero `Limits.Storage` still means no byte quota.
 
 An app can sign its own JSON documents, such as a catalog of its plugins, with `pkg.SignDocument` and verify them with `Signed.Open`, with the keys `nsgo keygen` prints. Give each kind of document an `app:` context of its own with a version, as `app:catalog-v1`: a document never passes for another kind, nor for a package, certificate or revocation list. `Open` trusts exactly the public keys it is given, with no certificate or revocation list, and refuses body fields the type it decodes into lacks. The envelope holds no time or sequence, so an older document verifies as well as a newer one: put a version or expiry in the body and check it.
-In a native sandbox, `JSON.stringify`, `JSON.parse` with a reviver, `Array.prototype.join`, `toString`, `toLocaleString` and `flat`, and so `String()` of an array, throw a catchable `RangeError` once they go more than 1,000 levels deep, counting one inside another, as an array's `toString` and the `join` it calls each count; deeper data would hang the call or end the app. The web uses the browser's built-ins.
+On native targets, `JSON.stringify` and `JSON.parse` throw a catchable `RangeError` for data nested more than 10,000 levels deep, and the built-ins that go down arrays, `Array.prototype.join`, `toString`, `toLocaleString` and `flat`, and so `String()` of an array, throw one past the call depth; deeper data would otherwise hang the call or end the app. The web uses the browser's built-ins.
 
-On native targets, `DefaultLimits.Stack` is 1,000 frames. Set `Limits.Stack` or `-limits stack=<frames>` to choose a different depth up to 10,000 frames. Go values at or below zero and inputs above the ceiling use 10,000. The web uses the browser's stack limit.
+On native targets, JavaScript calls nest at most 4,096 deep, and a deeper recursion throws a catchable `RangeError`. The web uses the browser's stack limit.
 
-Native functions calling each other count against `Limits.Stack` as JS calls do: a getter, `toString` or `valueOf` that is a built-in, a regular expression whose `exec` is another of its methods, `Reflect.apply` and `Reflect.construct` within each other, and chains of bound functions or proxies throw a catchable `RangeError` past it rather than ending the app, and a plugin's value nested deeper than it fails the call that converts it to Go with a `RangeError`. This comes from the fork of goja NSGo requires, `github.com/nsgo-dev/goja`, which your app gets with NSGo without any change to its `go.mod`.
+Native functions calling each other count against that depth as JS calls do: a getter, `toString` or `valueOf` that is a built-in, a regular expression whose `exec` is another of its methods, nested `Reflect.apply`, and chains of bound functions or proxies throw a catchable `RangeError` past it rather than ending the app, and a plugin's value nested deeper than it fails the call that converts it to Go with a `RangeError`.
 
-On native targets, `Limits.Call` bounds each slice of JavaScript, including timer callbacks and promise continuations after `await`. When a slice is cut, a pending `Plugin.Call` reports `tsx.ErrBudget` once, stops its remaining timers and ignores late host answers. Independent calls keep running, including promise reactions queued in the interrupted slice. A call that settles another's promise still reports its own result or error. Backtracking regular expressions use the shorter load or call budget as their match timeout; an unhandled timeout also becomes `tsx.ErrBudget`.
+On native targets, `Limits.Call` bounds each slice of JavaScript, including timer callbacks and promise continuations after `await`. When a slice is cut, a pending `Plugin.Call` reports `tsx.ErrBudget` once, stops its remaining timers and ignores late host answers. Independent calls keep running, but the promise reactions queued in the cut slice are dropped, and a promise continuation runs in the slice of the call that drains it. Regular expressions stop with the slice that runs them.
 
 `Limits.CallTotal` adds a wall-clock deadline for each plugin call and sandboxed view event. It includes time spent waiting and holds its timers, intervals, frames, promise continuations and host answers even after the call settles. At the deadline the pending work is dropped and a still-waiting call fails with `tsx.ErrBudget`. The entry module's work is held to `Limits.Load`, using `CallTotal` if `Load` is zero. Standalone host events use `CallTotal` from delivery. Use `Plugin.CallWithBudget` to get a handle to a waiting call's deadline. In a host's `Scope.Post`, call `budget.Extend(duration)` before that deadline to give only this call more time.
 
@@ -140,7 +126,7 @@ Set `Sandbox.OnViewRuntime` to receive each view's `*tsx.ViewRuntime` on the eng
 
 `Plugin.JSTime` and `ViewRuntime.JSTime` report the elapsed time spent in the native runtime's JavaScript entries, including the current entry. Waiting between entries and time inside registered synchronous Go functions are excluded. `ViewRuntime.EngineTime` also includes synchronous Go calls and owned reactive, mounting, commit and layout work, including work still running. It excludes waiting between engine entries, work belonging to the host or another view, shared commit bookkeeping and native drawing. Both counters are safe to read from any goroutine. The browser's JavaScript turns outside NSGo cannot be measured or preempted. There both counters report unavailable and `Interrupt` stops future NSGo callbacks when the host regains control.
 
-The web cannot isolate a package from the page yet: its code has the page's network, clipboard and storage authority, including the trust store. `tsx.View` and `tsx.Load` refuse packages there with `tsx.ErrUnisolated` unless you set `Sandbox.WebUnisolated`; a custom `tsx.Sandboxed` with capabilities or `DisableStorage` also requires that opt-in. It does not restore disabled NSGo `Storage` or protect the page's own storage. Use it only for code you trust with the app's own authority.
+On the web, `tsx.View`, `tsx.Load` and any `tsx.Sandboxed` with capabilities, a `Grant` or `DisableStorage` run the package in an opaque-origin `<iframe sandbox="allow-scripts">` with a strict `Content-Security-Policy` (`connect-src 'none'`) and communicate with Go over a private `MessagePort` bridge. Package code cannot reach the page's `XMLHttpRequest`, `WebSocket`, clipboard, `localStorage`, cookies, trust store or window, so its capabilities hold as on moejs (though the browser engine still cannot interrupt a running synchronous JS slice). On JS hosts without DOM iframes, they refuse with `tsx.ErrUnisolated`. Set `Sandbox.WebUnisolated` only if you want to opt into running a trusted package in the page's own origin; it does not restore disabled NSGo `Storage` or protect the page's own storage.
 
 ## Editors and tests
 

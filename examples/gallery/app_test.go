@@ -111,6 +111,73 @@ func TestTabs(t *testing.T) {
 	app.Find("id:demo-Photos")
 }
 
+func TestTabShellBlursHiddenInput(t *testing.T) {
+	var selected *core.Signal[int]
+	var oldEditor, newEditor core.Ref
+	var built, blurred atomic.Int32
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		selected = core.NewSignal(cx, 0)
+		return core.View{Style: ui.FillRest, Children: []core.Node{
+			ui.Input{TestID: "outside-editor"},
+			ui.TabShell{Selected: selected.Get, OnChange: selected.Set, Tabs: []ui.ShellTab{
+				{Text: "Draft", Content: func(cx *core.Scope) core.Node {
+					built.Add(1)
+					pinned := core.NewSignal(cx, false)
+					return core.View{Children: []core.Node{
+						ui.Input{TestID: "draft-editor", Ref: &oldEditor, OnBlur: func() { blurred.Add(1) }},
+						ui.Button{TestID: "pin-draft", OnPress: func() { pinned.Set(true) },
+							TextFunc: func() string {
+								if pinned.Get() {
+									return "Draft pinned"
+								}
+								return "Pin draft"
+							}},
+					}}
+				}},
+				{Text: "Search", Content: func(*core.Scope) core.Node {
+					return ui.Input{TestID: "search-editor", Ref: &newEditor}
+				}},
+			}},
+		}}
+	}, nsgotest.Environment(desktopEnv))
+
+	draft := "id:draft-editor"
+	selectTab := func(i int) {
+		app.Post(func() { selected.Set(i) })
+		app.Settle()
+	}
+	app.Press("id:pin-draft")
+	app.Type(draft, "My draft")
+	if !app.Find(draft).Focused {
+		t.Fatal("typing did not focus the draft")
+	}
+	selectTab(1)
+	if app.Exists(draft) || app.FindMounted(draft).Focused || blurred.Load() != 1 {
+		t.Fatalf("hidden draft did not blur once (blur reports: %d)", blurred.Load())
+	}
+	selectTab(0)
+	if view := app.Find(draft); view.Focused || view.Text != "My draft" || built.Load() != 1 {
+		t.Fatalf("restored draft: focused=%v, value=%q, builds=%d", view.Focused, view.Text, built.Load())
+	}
+	app.Find("id:pin-draft >> text:Draft pinned")
+
+	app.Focus(draft)
+	app.Post(func() {
+		selected.Set(1)
+		newEditor.Focus()
+		oldEditor.Focus()
+	})
+	app.Settle()
+	if !app.Find("id:search-editor").Focused || app.FindMounted(draft).Focused {
+		t.Fatal("changing tabs did not leave focus in the newly shown editor")
+	}
+	app.Focus("id:outside-editor")
+	selectTab(0)
+	if !app.Find("id:outside-editor").Focused {
+		t.Fatal("changing tabs blurred an editor outside the shell")
+	}
+}
+
 // TestPhoneTabs shows the tabs and the settings at the bottom, and the
 // settings' theme.
 func TestPhoneTabs(t *testing.T) {
@@ -1238,6 +1305,13 @@ func TestBaseForms(t *testing.T) {
 	if app.Find(sw).Props.Checked {
 		t.Fatal("base.Switch stayed on")
 	}
+	open(app, "Slider")
+	showBase(app, "Rating")
+	rating := "id:stage-base.Rating >> role:adjustable"
+	app.AccessibilityAction(rating, core.ActionIncrement)
+	if v := app.Find(rating).Props.Value; v.Now != 4 {
+		t.Fatalf("base.Rating is at %v after an increment from 3, want 4", v.Now)
+	}
 	open(app, "Dialog")
 	showBase(app, "Dialog")
 	app.Press("id:stage-base.Dialog >> role:button Open")
@@ -1405,7 +1479,7 @@ func TestAppearanceRestylesInPlace(t *testing.T) {
 			// answers the terminal when it will.
 			drawings := d.name != "Stocks" && d.name != "Terminal"
 			shown := "id:demo-" + d.name
-			// The live price ticks each second and glides to each tick: both builds pause it, so they show the same prices at rest. What goroutines of their own do, which the clock does not wait for, is waited for in real time: the Editor's language server answering, the code lexing in the Editor, the DiffView and the TextView's document, and the font of the document's formulas loading, once a process.
+			// The live price ticks each second and glides to each tick: both builds pause it, so they show the same prices at rest. What goroutines of their own do, which the clock does not wait for, is waited for in real time: the Editor's language server answering, the code lexing in the Editor, the DiffView and the TextView's document.
 			settle := func(app *nsgotest.App) {
 				if d.name == "Plot" {
 					app.Press("role:button Pause")
@@ -1419,15 +1493,7 @@ func TestAppearanceRestylesInPlace(t *testing.T) {
 				case "DiffView":
 					app.WaitUntil(5*time.Second, func() bool { return lexed(app, `id:diff-rows >> text:/^ *"sync"$/`) })
 				case "TextView":
-					app.WaitUntil(10*time.Second, func() bool {
-						// A formula draws nothing until its font has loaded.
-						for _, v := range views(app.Find("id:document")) {
-							if v.Kind == nsgotest.KindCanvas && len(v.Ops) == 0 {
-								return false
-							}
-						}
-						return lexed(app, "id:document >> text:/func Root/")
-					})
+					app.WaitUntil(10*time.Second, func() bool { return lexed(app, "id:document >> text:/func Root/") })
 				}
 			}
 			app := startDesktop(t)
@@ -1957,14 +2023,14 @@ func TestPickerForms(t *testing.T) {
 	app.Press("role:option Cherry")
 	app.Find("id:stage-Combobox >> text:Cherry")
 	open(app, "DatePicker")
-	day := "id:stage-Calendar >> label:2026-01-15"
+	day := "id:stage-Calendar >> label:Thursday, January 15, 2026"
 	app.Press(day)
 	if !app.Find(day).Props.Selected {
 		t.Fatal("the day pressed is not selected")
 	}
 	app.Press("id:stage-DatePicker >> role:combobox")
 	// The page's calendar shows it too; the popup is the last.
-	app.Press("label:2026-01-20 >> nth=1")
+	app.Press("label:Tuesday, January 20, 2026 >> nth=1")
 	app.Find("id:stage-DatePicker >> text:/2026/")
 	open(app, "ColorPicker")
 	app.Clear("id:stage-ColorPicker >> label:Hex color")
@@ -2119,6 +2185,18 @@ func TestWebEvaluate(t *testing.T) {
 	}
 }
 
+// TestSystemBattery shows the battery card reading the environment's battery.
+func TestSystemBattery(t *testing.T) {
+	env := desktopEnv
+	env.Battery = core.Battery{Level: 0.42, State: core.BatteryCharging}
+	app := startDesktop(t, nsgotest.Size(1200, 900), nsgotest.Environment(env))
+	open(app, "System")
+	app.Find("text:Battery")
+	app.Find("text:42%")
+	app.Find("text:Charging")
+	app.Screenshot("system-battery")
+}
+
 func TestSystemPermissions(t *testing.T) {
 	headless(t)
 	app := startDesktop(t)
@@ -2188,48 +2266,24 @@ func TestSystemPermissionsOnTheWeb(t *testing.T) {
 	}
 }
 
-// The TextView demo's document typesets its formulas: the number of frames inline, on its text's baseline, and a block of its own, which copy as their TeX.
-func TestTextViewFormulas(t *testing.T) {
-	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return core.Scroll{TestID: "page", Children: []core.Node{markdownCard(cx)}}
-	}, nsgotest.Size(700, 800), nsgotest.Environment(desktopEnv))
-	sixty := app.WaitFor("label:60", 10*time.Second)
-	if sixty.Kind != nsgotest.KindCanvas {
-		t.Errorf("$60$ shows as %v, not typeset", sixty.Kind)
+// TestListsTabsAndSidebarSearchKeepHeight keeps the sidebar's search and
+// the Lists demo's tabs at their own height beside a list that scrolls,
+// with no FlexShrink set on them.
+func TestListsTabsAndSidebarSearchKeepHeight(t *testing.T) {
+	app := startDesktop(t)
+	if got := app.Find("id:search").Frame.Size.Height; got < 32 {
+		t.Fatalf("sidebar search height = %v, want >= 32", got)
 	}
-	paragraph := sixty.Parent.Parent
-	copies := []string{}
-	for _, sp := range paragraph.Spans {
-		if sp.Copy != "" {
-			copies = append(copies, sp.Copy)
-		}
+	open(app, "Lists")
+	tablist := app.Find("id:demo-Lists >> role:tablist")
+	if got := tablist.Frame.Size.Height; got != 32 {
+		t.Fatalf("Lists tablist height = %v, want 32", got)
 	}
-	if got := strings.Join(copies, " "); got != `$60$ $16.7\,\text{ms}$` {
-		t.Errorf("the paragraph's formulas copy as %q", got)
+	grid := app.Find("id:demo-Lists >> role:tab Grid").Frame
+	if grid.Origin.Y < 0 || grid.Origin.Y+grid.Size.Height > tablist.Frame.Size.Height {
+		t.Fatalf("Grid tab %v overflows tablist %v", grid, tablist.Frame)
 	}
-	app.Find(`label:t sub frame equals 1000 over 60 ms`)
-	app.Scroll("id:page", 600)
-	app.Screenshot("textview-formulas")
-}
-
-// The TextView demo's document draws its mermaid block as a diagram of a commit's path, which copies as its fenced source.
-func TestTextViewDiagram(t *testing.T) {
-	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		return core.Scroll{TestID: "page", Children: []core.Node{markdownCard(cx)}}
-	}, nsgotest.Size(700, 800), nsgotest.Environment(desktopEnv))
-	d := app.Find("label:Diagram")
-	if d.Kind != nsgotest.KindCanvas || d.Frame.Size.Width <= d.Frame.Size.Height {
-		t.Fatalf("the diagram shows as %v, %v: a left-to-right flowchart", d.Kind, d.Frame.Size)
+	if got := app.Find("id:grid").Frame.Size.Height; got < 300 {
+		t.Fatalf("Lists grid height = %v, want >= 300", got)
 	}
-	var words []string
-	for _, op := range d.Ops {
-		if op.Kind == driver.DrawFillText {
-			words = append(words, op.Text)
-		}
-	}
-	if got := strings.Join(words, " "); !strings.Contains(got, "Native views") || !strings.Contains(got, "main thread") {
-		t.Errorf("the diagram writes %q", got)
-	}
-	app.Scroll("id:page", 700)
-	app.Screenshot("textview-diagram")
 }

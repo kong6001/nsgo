@@ -70,7 +70,7 @@ func goPackages(ctx context.Context, dir string, deps bool, tags []string, pkgs 
 		return nil, fmt.Errorf("go list: %v\n%s", err, strings.TrimSpace(stderr.String()))
 	}
 	var list []goPackage
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		f := strings.Split(line, "\t")
 		// A package without Go files yet has no directory. The last line's
 		// empty patterns and error, trimmed, leave it fields short.
@@ -89,20 +89,20 @@ func goPackages(ctx context.Context, dir string, deps bool, tags []string, pkgs 
 	return list, nil
 }
 
-// appPackages is goPackages of pattern in the app's directory, with its dependencies, under the app's tags. When one comes from a module the app's go.mod or go.sum lacks, as after pasting an app that imports ui into a new module, it runs go mod tidy and lists them again, so the build that follows finds them.
-func (p *project) appPackages(ctx context.Context, pattern string) ([]goPackage, error) {
+// appPackages is goPackages of patterns in the app's directory, with their dependencies, under the app's tags. When one comes from a module the app's go.mod or go.sum lacks, as after pasting an app that imports ui into a new module, it runs go mod tidy and lists them again, so the build that follows finds them.
+func (p *project) appPackages(ctx context.Context, patterns ...string) ([]goPackage, error) {
 	tags, err := goTags(ctx, p, nil)
 	if err != nil {
 		return nil, err
 	}
-	pkgs, err := goPackages(ctx, p.Dir, true, tags, pattern)
+	pkgs, err := goPackages(ctx, p.Dir, true, tags, patterns...)
 	if err != nil || !slices.ContainsFunc(pkgs, func(g goPackage) bool { return lacksModule(g.err) }) {
 		return pkgs, err
 	}
 	if err := p.tidy(ctx); err != nil {
 		return nil, err
 	}
-	return goPackages(ctx, p.Dir, true, tags, pattern)
+	return goPackages(ctx, p.Dir, true, tags, patterns...)
 }
 
 // nsgoModule is NSGo's module path.
@@ -146,6 +146,32 @@ func lacksModule(err string) bool {
 		strings.Contains(err, "updates to go.mod needed")
 }
 
+// catalogCanImport applies Go's module import-path rule: the last internal
+// element limits imports to packages in the tree rooted at its parent.
+func catalogCanImport(importer, imported string) bool {
+	parent, terminal := strings.CutSuffix(imported, "/internal")
+	if !terminal {
+		i := strings.LastIndex(imported, "/internal/")
+		if i < 0 {
+			return imported != "internal" && !strings.HasPrefix(imported, "internal/")
+		}
+		parent = imported[:i]
+	}
+	return importer == parent || strings.HasPrefix(importer, parent+"/")
+}
+
+func (cs *catalogSet) checkSupplyImport(c *catalog, f *catalogFile, s *supply) bool {
+	if s.importPath == c.importPath {
+		cs.ds.errorf(f.path, s.line, "supplies its own catalog; write the messages at the top level")
+		return false
+	}
+	if !catalogCanImport(c.importPath, s.importPath) {
+		cs.ds.errorf(f.path, s.line, "cannot supply %s: %s cannot import this internal package", s.importPath, c.importPath)
+		return false
+	}
+	return true
+}
+
 // resolve finds the catalogs each catalog's files supply, loading those
 // outside the set, and checks the supplied messages against them.
 func (cs *catalogSet) resolve() {
@@ -153,8 +179,7 @@ func (cs *catalogSet) resolve() {
 		c := cs.order[i]
 		for _, f := range c.files {
 			for _, s := range f.supplies {
-				if s.importPath == c.importPath {
-					cs.ds.errorf(f.path, s.line, "supplies its own catalog; write the messages at the top level")
+				if !cs.checkSupplyImport(c, f, s) {
 					continue
 				}
 				s.target = cs.byPath[s.importPath]
@@ -189,8 +214,8 @@ func (cs *catalogSet) checkSupply(f *catalogFile, s *supply) {
 	}
 }
 
-// checkCoverage warns when a dependency falls back to its source for
-// messages in a language the app shows.
+// checkCoverage warns when a dependency the app's catalog can import
+// falls back to its source for messages in a language the app shows.
 func (cs *catalogSet) checkCoverage(app *catalog) {
 	if app == nil {
 		return
@@ -221,7 +246,7 @@ func (cs *catalogSet) checkCoverage(app *catalog) {
 	}
 	appLangs := app.languages()
 	for _, c := range cs.order {
-		if c == app || len(c.keys) == 0 {
+		if c == app || len(c.keys) == 0 || !catalogCanImport(app.importPath, c.importPath) {
 			continue
 		}
 		added := supplied[c]
@@ -329,12 +354,15 @@ func (cs *catalogSet) write(check bool) (wrote bool, err error) {
 	return wrote, nil
 }
 
-// prepareCatalogs checks the catalogs of the packages pattern names and
+// prepareCatalogs checks the catalogs of the packages patterns name and
 // writes the generated code of those in the main module: the app's
 // catalogs (nsgo.yaml's i18n) and every package of catalogs the packages
 // compile. With check it only reports what is out of date.
-func (p *project) prepareCatalogs(ctx context.Context, pattern string, check bool) error {
-	pkgs, err := p.appPackages(ctx, pattern)
+func (p *project) prepareCatalogs(ctx context.Context, check bool, patterns ...string) error {
+	if len(patterns) == 0 {
+		patterns = []string{"./..."}
+	}
+	pkgs, err := p.appPackages(ctx, patterns...)
 	if err != nil {
 		return err
 	}
@@ -418,7 +446,7 @@ func importPathOf(dir string) (string, error) {
 	for mod := dir; ; mod = filepath.Dir(mod) {
 		data, err := os.ReadFile(filepath.Join(mod, "go.mod"))
 		if err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
+			for line := range strings.SplitSeq(string(data), "\n") {
 				if path, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
 					path = strings.Trim(strings.TrimSpace(path), `"`)
 					sub, err := filepath.Rel(mod, dir)

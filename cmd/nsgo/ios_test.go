@@ -138,6 +138,47 @@ func TestParseIOSDevices(t *testing.T) {
 	}
 }
 
+func TestParseIOSDevicesHighBitECID(t *testing.T) {
+	// Apple device ECIDs are unsigned 64-bit integers and frequently have bit 63 set
+	// (> math.MaxInt64), e.g. paired Apple Watches in `xcrun devicectl list devices`.
+	const highECID uint64 = 16184543189905391662
+	data := `{"result": {"devices": [
+		{
+			"identifier": "WATCH-1",
+			"deviceProperties": {"name": "Apple Watch"},
+			"hardwareProperties": {"reality": "physical", "platform": "watchOS", "udid": "00008301-0000000000000001", "ecid": 16184543189905391662},
+			"connectionProperties": {"pairingState": "paired", "tunnelState": "unavailable"}
+		},
+		{
+			"identifier": "LEGACY-1",
+			"properties": {
+				"hardware": {"reality": "physical", "platform": "iOS", "udid": "00008150-0000000000000002", "ecid": 16184543189905391662},
+				"state": {"name": "iPhone Air", "developerModeStatus": "enabled"},
+				"connection": {"pairingState": "paired", "state": "connected"}
+			}
+		}
+	]}}`
+	devices, err := parseIOSDevices([]byte(data))
+	if err != nil {
+		t.Fatalf("parseIOSDevices failed on uint64 ECID > math.MaxInt64: %v", err)
+	}
+	if len(devices) != 2 {
+		t.Fatalf("got %d devices, want 2: %+v", len(devices), devices)
+	}
+	for i, d := range devices {
+		if d.ECID != highECID {
+			t.Fatalf("device[%d].ECID = %d, want %d", i, d.ECID, highECID)
+		}
+	}
+	got, err := pickIOSDevice(iOS, devices, "16184543189905391662")
+	if err != nil {
+		t.Fatalf("pickIOSDevice by high-bit ECID: %v", err)
+	}
+	if got.UDID != "00008150-0000000000000002" {
+		t.Fatalf("picked %+v, want iPhone Air", got)
+	}
+}
+
 func TestParseIOSDevicesProperties(t *testing.T) {
 	data := `{"result": {"devices": [{
 		"identifier": "X",
@@ -370,5 +411,51 @@ func TestSignInWithAppleEntitlement(t *testing.T) {
 	}
 	if v, _ := signed[signInWithAppleEntitlement].([]any); len(v) != 1 || v[0] != "Default" {
 		t.Errorf("signed with %v", signed)
+	}
+}
+
+// TestAppleSimulatorLinkEntitlements checks the entitlements a simulator
+// executable embeds for the simulator to grant, which the Keychain needs,
+// and that device builds embed none.
+func TestAppleSimulatorLinkEntitlements(t *testing.T) {
+	p := &project{ID: "dev.example.app"}
+	link, done, err := appleLinkFlags(p, true, "-Wl,-w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const section = "-Wl,-sectcreate,__TEXT,__entitlements,"
+	if !strings.HasPrefix(link, "-extldflags '-Wl,-w "+section) || !strings.HasSuffix(link, "'") {
+		t.Fatalf("simulator link flags = %q", link)
+	}
+	path := strings.TrimSuffix(link[strings.Index(link, section)+len(section):], "'")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ents, err := decodePlist(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The simulator launches nothing whose ad hoc signature claims the
+	// application identifier, so only the section has it.
+	want := map[string]any{"application-identifier": "dev.example.app"}
+	if got, ok := ents.(map[string]any); !ok || len(got) != len(want) || got["application-identifier"] != want["application-identifier"] {
+		t.Errorf("simulated entitlements = %v, want %v", ents, want)
+	}
+	if _, ok := p.simulatorEntitlements()["application-identifier"]; ok {
+		t.Error("the ad hoc signature claims the application identifier")
+	}
+	done()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("done left %s: %v", path, err)
+	}
+
+	link, done, err = appleLinkFlags(p, false, "-Wl,-w", "host.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if link != "-extldflags '-Wl,-w host.o'" {
+		t.Errorf("device link flags = %q", link)
 	}
 }

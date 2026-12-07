@@ -2,10 +2,11 @@ package main
 
 import (
 	"fmt"
-	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"strings"
+	"time"
 
-	"github.com/nsgo-dev/nsgo/base/formula"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
+
 	"github.com/nsgo-dev/nsgo/base/textview"
 	"github.com/nsgo-dev/nsgo/base/textview/highlight"
 	"github.com/nsgo-dev/nsgo/core"
@@ -14,12 +15,12 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
-// caret is the streaming caret: an inline block that pulses on the
-// platform.
+// caret is the streaming caret: a thin bar in the accent's color, as tall
+// as the line's letters and centered on them, that pulses on the platform.
 func caret(cx *core.Scope) core.Node {
 	colors := ui.ColorsOf(cx)
-	return core.View{Style: core.Style{Width: core.Pt(8), Height: core.Pt(16), Margin: core.Edges{Left: 2}, CornerRadius: 2,
-		Animation: core.KeyframeAnimation{Keyframes: core.KeyframesPulse, Duration: ms(900)}}, StyleFunc: ui.Filled(colors.Accent)}
+	return core.View{Style: core.Style{Width: core.Pt(2), Height: core.Pt(16), Margin: core.Edges{Left: 3}, CornerRadius: 1, VerticalAlign: core.VerticalAlignMiddle,
+		Animation: core.KeyframeAnimation{Keyframes: core.KeyframesPulse, Duration: ms(1000)}}, StyleFunc: ui.Filled(colors.Accent)}
 }
 
 // dateSeparator is a row between days.
@@ -53,7 +54,7 @@ func toolBody(cx *core.Scope, t func() chatTool) core.Node {
 					core.View{Style: core.Style{Width: core.Pt(24), Height: core.Pt(24), CornerRadius: 6, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 						StyleFunc: ui.Filled(func() core.Color { return s.tone.Tint(cx) }),
 						Children:  []core.Node{ui.Text(strings.ToUpper(s.site[:1]), 12, ui.Bold, s.tone.Shade(cx))}},
-					core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, Gap: 1}, Children: []core.Node{
+					core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Gap: 1}, Children: []core.Node{
 						core.Text{Content: s.title, MaxLines: 1, Style: core.Style{FontSize: 13}, StyleFunc: ui.Colored(colors.Text)},
 						ui.Text(s.site, 12, ui.Regular, colors.Faint),
 					}},
@@ -122,7 +123,7 @@ func errorRow(cx *core.Scope, message func() string, onRetry func()) core.Node {
 			Background: ToneDanger.Tint(cx), BorderWidth: 1, BorderColor: ui.Alpha(colors.Danger(), 0.32)}
 	}, Children: []core.Node{
 		ui.Icon(lucide.CircleAlert, 18, colors.Danger),
-		core.Text{ContentFunc: message, Style: core.Style{FlexGrow: 1, FlexShrink: 1, FontSize: 13, LineHeight: 19}, StyleFunc: ui.Colored(colors.Text)},
+		core.Text{ContentFunc: message, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FontSize: 13, LineHeight: 19}, StyleFunc: ui.Colored(colors.Text)},
 		ui.Press{OnPress: onRetry, Label: tr.ChatRetry(), Children: []core.Node{core.View{StyleFunc: func() core.Style {
 			return fin.Light().Over(core.Style{Height: core.Pt(36), Padding: core.Symmetric(0, 14), CornerRadius: 18,
 				Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, Background: colors.Light()})
@@ -145,9 +146,14 @@ func chatStyles(cx *core.Scope) func(textview.Part) core.Style {
 	})
 }
 
+// chatFade is how long each character a streaming reply gains takes to
+// fade in.
+const chatFade = 320 * time.Millisecond
+
 // chatMarkdown is a reply's Markdown. While it streams, syntax its end
-// leaves open shows as if closed and only the block being written renders
-// again, the caret at its end. Each block selects, code blocks carry a
+// leaves open shows as if closed, only the block being written renders
+// again, the caret at its end, and each character it gains fades in after
+// the one before. Each block selects, code blocks carry a
 // copy action, and a press on an image opens the viewer.
 func chatMarkdown(md func() string, streaming func() bool) core.Node {
 	return core.Func(func(cx *core.Scope) core.Node {
@@ -160,11 +166,12 @@ func chatMarkdown(md func() string, streaming func() bool) core.Node {
 				tr := locales.For(cx)
 				on := streaming()
 				var c core.Node
+				var fade time.Duration
 				if on {
-					c = caret(cx)
+					c, fade = caret(cx), chatFade
 				}
-				return textview.TextView{MarkdownFunc: md, Options: textview.Options{Streaming: on}, StreamingCaret: c, Selectable: true, NoCodeBlockScrollbar: true, NoMathBlockScrollbar: true, NoDiagramBlockScrollbar: true,
-					StyleOf: chatStyles(cx), Highlighter: hl, RenderMath: formula.RenderMath, RenderDiagram: renderThemedDiagram, CodeBlockActions: []textview.CodeAction{{ID: textview.CopyAction, Label: tr.ChatCopyCode()}}, RenderCodeBlockAction: copyAction,
+				return textview.TextView{MarkdownFunc: md, Options: textview.Options{Streaming: on}, StreamingCaret: c, FadeIn: fade, Selectable: true, NoCodeBlockScrollbar: true, NoDrawingScrollbar: true,
+					StyleOf: chatStyles(cx), Highlighter: hl, CodeBlockActions: []textview.CodeAction{{ID: textview.CopyAction, Label: tr.ChatCopyCode()}}, RenderCodeBlockAction: copyAction,
 					OnImagePress: func(im textview.Image) { used.Set(true); viewing.Set(im) }}
 			}),
 			core.Show{When: used.Get, Then: func(cx *core.Scope) core.Node {

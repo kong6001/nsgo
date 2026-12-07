@@ -42,6 +42,7 @@ var enumOptions = []Option{
 		"left": toast.SwipeLeft, "right": toast.SwipeRight}),
 	Enum(map[string]toast.Status{"starting": toast.Starting, "present": toast.Present,
 		"ending": toast.Ending}),
+	Enum(map[string]toast.Priority{"normal": toast.PriorityNormal, "high": toast.PriorityHigh}),
 	Enum(map[string]base.Reason{"cancel": base.ReasonCancel, "backdropPress": base.ReasonBackdropPress,
 		"swipe": base.ReasonSwipe, "pressOutside": base.ReasonPressOutside, "triggerPress": base.ReasonTriggerPress,
 		"hover": base.ReasonHover, "select": base.ReasonSelect, "contextMenu": base.ReasonContextMenu,
@@ -116,7 +117,6 @@ export interface DataTableSort { key: string; direction?: DataTableSortDirection
 		"Button":              base.Button{},
 		"Checkbox":            base.Checkbox{},
 		"Collapsible":         base.Collapsible{},
-		"DataTable":           datatable.DataTable{},
 		"MenuSeparator":       base.MenuSeparator{},
 		"Progress":            base.Progress{},
 		"Radio":               base.Radio{},
@@ -135,10 +135,11 @@ export interface DataTableSort { key: string; direction?: DataTableSortDirection
 		"TableHead":           base.TableHead{},
 		"TableCell":           base.TableCell{},
 		"TableCaption":        base.TableCaption{},
-		"Toast":               toast.Toast{},
 		"Tooltip":             base.Tooltip{},
 	}, slices.Concat(enumOptions, baseRenames, []Option{SandboxSafe()})...)
-	Register("nsgo/base", map[string]core.Node{"DockArea": dock.Area{}}, slices.Concat(enumOptions, baseRenames, dockOptions, []Option{SandboxSafe()})...)
+	Register("nsgo/base", map[string]core.Node{"DataTable": datatable.DataTable{}}, slices.Concat(enumOptions, baseRenames, []Option{TypePrefix("DataTable"), SandboxSafe()})...)
+	Register("nsgo/base", map[string]core.Node{"Toast": toast.Toast{}}, slices.Concat(enumOptions, baseRenames, []Option{TypePrefix("Toast"), SandboxSafe()})...)
+	Register("nsgo/base", map[string]core.Node{"DockArea": dock.Area{}}, slices.Concat(enumOptions, baseRenames, dockOptions, []Option{TypePrefix("Dock"), SandboxSafe()})...)
 }
 
 // baseRenames are the props whose NSH names base's fields do not give,

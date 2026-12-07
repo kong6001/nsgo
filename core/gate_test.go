@@ -55,6 +55,7 @@ var gated = map[string]service{
 	"ReadClipboardImage":            serviceClipboard,
 	"HasClipboardImage":             serviceClipboard,
 	"ReadClipboardFiles":            serviceClipboard,
+	"WriteClipboardFiles":           serviceClipboard,
 	"ReadClipboardItems":            serviceClipboard,
 	"WriteClipboardItems":           serviceClipboard,
 	"ClipboardChangeCount":          serviceClipboard,
@@ -64,8 +65,11 @@ var gated = map[string]service{
 	"ScanCode":                      servicePicker,
 	"PickFiles":                     servicePicker,
 	"PickDirectories":               servicePicker,
+	"OpenDirectory":                 servicePicker,
+	"ReleaseDirectory":              servicePicker,
 	"PickScreenColor":               servicePicker,
 	"SaveFile":                      servicePicker,
+	"SavePhoto":                     servicePicker,
 	"StartSpeech":                   serviceSpeech,
 	"AdvertiseService":              serviceDiscovery,
 	"BrowseServices":                serviceDiscovery,
@@ -97,6 +101,8 @@ var gated = map[string]service{
 	"ClearWebsiteData":              serviceWebCookies,
 	"FrontmostApp":                  serviceFrontmostApp,
 	"CanReadFrontmostApp":           serviceFrontmostApp,
+	"IdleTime":                      serviceIdleTime,
+	"CanReadIdleTime":               serviceIdleTime,
 	"CursorPoint":                   serviceCursorPoint,
 }
 
@@ -104,31 +110,32 @@ var gated = map[string]service{
 var exempt = map[string][]string{
 	"document metadata is ignored without a browser head capability and is refused to confined owners": {"BindWebHead"},
 	"app-wide downloads are held to unrestricted owners":                                               {"Download", "OnDownloadUpdate"},
-	"the graph, its scopes and what they read": {"Child", "Dispose", "Abort", "Disposed", "HasTree", "Cleanup", "Context", "Post", "AfterFunc",
+	"the graph, its scopes and what they read": {"Child", "Dispose", "Spare", "Abort", "Disposed", "HasTree", "Cleanup", "Context", "Post", "AfterFunc",
 		"ObserveWork", "BeginWork", "Untrack", "PauseTracking", "Batch", "Effect", "RenderEffect", "Run", "Env", "Theme", "Dark", "Palette", "Now", "ResolveImage",
-		"WallTime", "KeyLabel", "Present", "OnExit", "CurrentWindow", "MainWindow", "Quitting", "Hiding", "LaunchAtLogin", "OnNetworkChange"},
+		"WallTime", "KeyLabel", "Present", "OnExit", "CurrentWindow", "MainWindow", "Quitting", "Hiding", "LaunchAtLogin", "OnNetworkChange", "OnBatteryChange"},
 	"Access itself, Confine, and what ProvideHost, ProvideStorage and ProvideSecrets scope to the owner": {"ProvideAccess", "CheckAccess",
 		"ProvideHost", "HasHost", "HostParams", "OnHostEvent", "ProvideStorage", "Storage", "ProvideSecrets", "Confine"},
 	"the view the code shows and the user's input to it, which no capability holds": {"StartAnimation", "AnimateLayout",
-		"MeasureText", "NewOffscreenImage", "SetPreferredFrameRate", "RequestAnimationFrame", "RunFrame", "RunFrameAt", "Animate", "Tween", "PlayHaptic", "PlayHapticPattern", "DeferSystemGestures", "OnKey", "OnKeyWith", "OnBackPress",
+		"MeasureText", "NewOffscreenImage", "SetPreferredFrameRate", "RequestAnimationFrame", "RunFrame", "RunFrameAt", "Animate", "Tween", "PlayHaptic", "PlayHapticPattern", "DeferSystemGestures", "OnKey", "OnKeyWith", "OnKeySequence", "OnKeySequenceWith", "OnBackPress", "OnBackPressWith",
 		"SetTitle", "DismissKeyboard", "Announce", "SetScrollbars", "WatchScroll", "PopupMenu", "ShowAlert", "RegisterFont",
 		"SetTheme", "SetSubtreeAppearance", "SetAppearance", "SetLocale", "SelectInputSource", "RestoreInputSource",
 		"ServeScheme", "ServeSchemeRequest", "SetImageCacheLimit"},
 	"the app's windows, menus, lifecycle and hand-offs to the system, which no capability holds": {"AppURL", "SetAppURL", "OnAppURLChange", "SetTitleBar",
-		"MinimizeWindow", "ToggleMaximize", "ToggleFullScreen", "SetFullScreen", "CloseWindow", "SetWindowFrame", "SetWindowLevel",
+		"MinimizeWindow", "ToggleMaximize", "SetMaximized", "ToggleFullScreen", "SetFullScreen", "CloseWindow", "SetWindowFrame", "SetWindowLevel",
 		"SetWindowWorkspaces", "SetWindowConstraints", "OrderFront", "SetMenuBar", "SetWindowControls", "SetWindowMaterial", "SetWindowTransparent",
-		"SetWindowShadow", "SetSkipTaskbar", "RequestOrientation",
+		"SetWindowShadow", "SetSkipTaskbar", "SetWindowExcludedFromCapture", "RequestOrientation",
 		"SetApplicationMenu", "ExitApp", "RequestQuit", "RequestRestart", "OnQuitRequest", "OnQuit", "Quit", "Restart",
-		"SetShutdownMode", "SetMainWindow", "OnReopen", "NewTray", "RegisterHotKey", "SetDockVisible",
+		"SetShutdownMode", "SetMainWindow", "SetMainWindowFrame", "OnReopen", "NewTray", "RegisterHotKey", "SetDockVisible",
 		"SetLaunchAtLogin", "OnOpenFiles", "OnOpenLinks", "OnShared", "CheckForUpdates", "UpdateActive", "InstallPackage", "CanInstallPackages",
 		"OpenInstallSettings", "Store", "CloudStore", "DataDir", "CacheDir", "LogsDir", "UserDir", "CrashReports", "OpenFile", "Share", "RevealFile", "TrashFile", "KeepAwake",
 		"SetTaskProgress", "SetDockMenu", "AddRecentFile", "ClearRecentFiles", "LookUp", "QuickLook", "RequestReview", "ShowAppClipOverlay"},
-	"app-volume capacity, exposed to Go and gated by the project's declaration on Apple":   {"DiskSpace"},
-	"engine configuration reserved for unrestricted Go scopes":                             {"SetSoundLimits"},
-	"app media controls outside a view":                                                    {"ClearNowPlaying", "OnMediaCommand"},
-	"stopping what the code's own requests started, which asked the gate":                  {"StopSpeaking"},
-	"bundled resources provided by the app to trusted Go code":                             {"ReadAsset"},
-	"capturing the surface, which an owner held to Access or confined is refused outright": {"Capture"},
+	"app-volume capacity, exposed to Go and gated by the project's declaration on Apple":       {"DiskSpace"},
+	"engine configuration reserved for unrestricted Go scopes":                                 {"SetSoundLimits"},
+	"app media controls outside a view":                                                        {"ClearNowPlaying", "OnMediaCommand"},
+	"stopping what the code's own requests started, which asked the gate":                      {"StopSpeaking"},
+	"bundled resources provided by the app to trusted Go code":                                 {"ReadAsset"},
+	"capturing the surface, which an owner held to Access or confined is refused outright":     {"Capture"},
+	"rendering a drawing to pixels; any image URIs it draws are refused by the owner's Access": {"RenderDrawing"},
 }
 
 // TestServicesGoThroughTheGate holds every exported Scope method to a listing: a gated one must reach gate or denied with its service, through the Scope methods and functions it calls, and an exempt one must not. A new method fails until it is listed, so a service that reaches the platform cannot skip the gate unnoticed.
@@ -146,8 +153,8 @@ func TestServicesGoThroughTheGate(t *testing.T) {
 	// The compiler's method set, not the parsed one, says what is exported, so a method declared on an alias of Scope or on its value is listed too.
 	scope := reflect.TypeFor[*Scope]()
 	exported := map[string]bool{}
-	for i := range scope.NumMethod() {
-		name := scope.Method(i).Name
+	for method := range scope.Methods() {
+		name := method.Name
 		exported[name] = true
 		kinds := gatesReached(name, funcs, methods, consts)
 		kind, isGated := gated[name]

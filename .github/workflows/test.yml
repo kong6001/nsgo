@@ -1,6 +1,6 @@
 name: Test
 
-# Tests every package on Linux, Apple's backends on macOS, Android presses on an emulator, and native input regressions across desktops and the web, the browsers in a job of their own. It does not run again on main, which takes the commits the merge queue tested as they are. release.yml calls it with all-jobs before tagging a release. The Apple jobs skip a pull request that cannot affect Apple's targets (apple-changes.yml), and apple-simulator skips every pull request, unless all-jobs is set.
+# Tests every package on Linux, Apple's backends on macOS, Android presses on an emulator, and native input regressions across desktops and the web, the browsers in a job of their own. It does not run again on main, which takes the commits the merge queue tested as they are. release.yml calls it with all-jobs before tagging a release. The Apple jobs skip a pull request that cannot affect Apple's targets (apple-changes.yml); apple-stress and apple-simulator skip every pull request unless all-jobs is set, as the depot-macos pool holds about two runners.
 on:
   pull_request:
   # The merge queue tests each pull request on top of the ones ahead of it before it lands on main.
@@ -27,21 +27,65 @@ jobs:
     name: Apple changes
     uses: ./.github/workflows/apple-changes.yml
   gallery:
-    name: Gallery (${{ matrix.target }}, shard ${{ matrix.shard }})
+    name: Gallery (web, shard ${{ matrix.shard }})
     needs: changes
-    # The web shards stand behind the required check Gallery (web), so they run even when the changes job fails; macOS joins them unless the change cannot affect Apple's targets and all-jobs is unset.
+    # The web shards stand behind the required check Gallery (web), so they run even when the changes job fails.
     if: ${{ !cancelled() }}
-    # Each web shard reports its own success under its own name, so the gallery-web job can tell the web shards from the macOS ones.
+    # Each shard reports its own success, so the gallery-web job can require both.
     outputs:
       web_shard_1: ${{ steps.passed.outputs.web_shard_1 }}
       web_shard_2: ${{ steps.passed.outputs.web_shard_2 }}
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(!inputs.all-jobs && needs.changes.outputs.apple == 'false' && '["web"]' || '["web","macos"]') }}
         # The gallery's tests run in one long step, so two runners take half the list each: names TestA…TestM and TestN…TestZ.
         shard: [1, 2]
-    runs-on: ${{ matrix.target == 'macos' && 'depot-macos-26' || 'depot-ubuntu-24.04-4' }}
+    runs-on: depot-ubuntu-24.04-4
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Test gallery on the target
+        env:
+          GALLERY_TESTS: ${{ matrix.shard == 1 && '^Test[A-M]' || '^Test[N-Z]' }}
+        run: go tool nsgo test -target web -run "$GALLERY_TESTS" -junit "$RUNNER_TEMP/gallery.xml" -screenshots gallery-screenshots ./examples/gallery
+      - name: Run the many-sprite and mesh canvas scenarios
+        if: matrix.shard == 1
+        env:
+          NSGO_GALLERY_PERF: '1'
+          NSGO_GALLERY_PERF_SECONDS: '3'
+        run: go tool nsgo test -target web -fps -env NSGO_GALLERY_PERF=1 -env NSGO_GALLERY_PERF_SECONDS=3 -run '^TestPerfCanvas(Sprites|Mesh)' ./examples/gallery
+      - name: Record that the shard passed
+        id: passed
+        run: echo "web_shard_${{ matrix.shard }}=success" >> "$GITHUB_OUTPUT"
+      - name: Keep results and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gallery-web-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/gallery.xml
+            gallery-screenshots
+          if-no-files-found: warn
+  gallery-apple:
+    name: Gallery (macos, shard ${{ matrix.shard }})
+    needs: changes
+    # Its two shards take two of the three depot-macos-26 jobs a pull request needs, and that pool holds about two runners, so a shard can wait 17 minutes for one. Never behind the required check, which must report without the mac queue; a release still runs it through all-jobs.
+    if: ${{ !cancelled() && (inputs.all-jobs || needs.changes.outputs.apple != 'false') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The gallery's tests run in one long step, so two runners take half the list each: names TestA…TestM and TestN…TestZ.
+        shard: [1, 2]
+    runs-on: depot-macos-26
     timeout-minutes: 30
     steps:
       - name: Check out
@@ -54,43 +98,38 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Grant the runner the microphone
-        if: matrix.target == 'macos'
         run: .github/scripts/grant-microphone.sh
       - name: Select Xcode with Icon Composer
-        if: matrix.target == 'macos'
         run: echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
-      - name: Test gallery on the target
+      - name: Test gallery on macOS
         env:
           GALLERY_TESTS: ${{ matrix.shard == 1 && '^Test[A-M]' || '^Test[N-Z]' }}
-        run: go tool nsgo test -target ${{ matrix.target }} -run "$GALLERY_TESTS" -junit "$RUNNER_TEMP/gallery.xml" -screenshots gallery-screenshots ./examples/gallery
-      - name: Test formula layout and display wrapping
-        if: matrix.shard == 1
-        run: go tool nsgo test -target ${{ matrix.target }} -screenshots formula-screenshots ./base/formula
+        run: go tool nsgo test -target macos -run "$GALLERY_TESTS" -junit "$RUNNER_TEMP/gallery.xml" -screenshots gallery-screenshots ./examples/gallery
       - name: Test terminal actions on macOS
-        if: matrix.target == 'macos' && matrix.shard == 1
+        if: matrix.shard == 1
         run: go tool nsgo test -target macos -run '^TestTerminal(KeybindOverridesZoomAndFocus|DefaultContextMenuActionsAndLanguage|SecondaryClickPolicyAndCustomMenu)$' -screenshots terminal-actions-screenshots ./base/terminal -- -count=1
+      - name: Test GPU view pixels on macOS
+        if: matrix.shard == 2
+        run: go tool nsgo test -target macos -screenshots gpu-screenshots ./internal/testhost/testdata/gpupixels
       - name: Run the many-sprite and mesh canvas scenarios
         if: matrix.shard == 1
         env:
           NSGO_GALLERY_PERF: '1'
           NSGO_GALLERY_PERF_SECONDS: '3'
-        run: go tool nsgo test -target ${{ matrix.target }} -fps -env NSGO_GALLERY_PERF=1 -env NSGO_GALLERY_PERF_SECONDS=3 -run '^TestPerfCanvas(Sprites|Mesh)' ./examples/gallery
-      - name: Record that the shard passed
-        id: passed
-        run: echo "${{ matrix.target }}_shard_${{ matrix.shard }}=success" >> "$GITHUB_OUTPUT"
+        run: go tool nsgo test -target macos -fps -env NSGO_GALLERY_PERF=1 -env NSGO_GALLERY_PERF_SECONDS=3 -run '^TestPerfCanvas(Sprites|Mesh)' ./examples/gallery
       - name: Keep results and screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gallery-${{ matrix.target }}-shard-${{ matrix.shard }}
+          name: gallery-macos-shard-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/gallery.xml
             gallery-screenshots
-            formula-screenshots
+            gpu-screenshots
             terminal-actions-screenshots
           if-no-files-found: warn
   gallery-web:
-    # The required check: it passes only when every web shard of the gallery job passed, so the merge queue keeps gating on the whole gallery on the web. It runs whatever happened before it, as a skipped required check would count as passed, except in a cancelled run, where it ends cancelled with the shards instead of failing. A shard that runs out of time ends cancelled too, but the run goes on, so this job still runs and fails.
+    # The required check: it passes only when every web shard of the gallery passed, so the merge queue keeps gating on the whole gallery on the web. It runs whatever happened before it, as a skipped required check would count as passed, except in a cancelled run, where it ends cancelled with the shards instead of failing. A shard that runs out of time ends cancelled too, but the run goes on, so this job still runs and fails. It does not wait for gallery-apple: the mac queue is the slow part and the required check must report without it.
     name: Gallery (web)
     needs: gallery
     if: ${{ !cancelled() }}
@@ -119,6 +158,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Set up Java for Android runtime tests
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -167,10 +207,18 @@ jobs:
           SCRIPT
       - name: Test HarmonyOS Wasm backend under Node.js
         # The gallery's TestHarmonyOSPages needs an ArkUI emulator connected through hdc, which this runner does not have.
-        # Keep the Wasm test process within Go's environment size limit.
-        run: >-
-          go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/harmonyos
-          -- "-exec=env -i \"PATH=$PATH\" \"$(go env GOROOT)/lib/wasm/go_js_wasm_exec\"" -count=1
+        # nsgo test runs a js/wasm test binary through nsgo __wasmexec, which keeps the process within Go's environment size limit.
+        run: go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/harmonyos -- -count=1
+      - name: Test mini program and mini game Wasm backends under Node.js
+        run: |
+          go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/canvas2d -- -count=1
+          go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/miniprogram -- -count=1
+          go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/miniprogram -- -tags=nsgominigame -count=1
+      - name: Test package miniprogram in mini program and mini game builds under Node.js
+        # Current's Kind and Platform come from the build's tags and nsgoMP.host, which only these tag sets compile.
+        run: |
+          go tool nsgo test -env GOOS=js -env GOARCH=wasm ./miniprogram -- -tags=nsgominiprogram -count=1
+          go tool nsgo test -env GOOS=js -env GOARCH=wasm ./miniprogram -- -tags=nsgominiprogram,nsgominigame -count=1
       - name: Test headless press routing, modifiers and visible labels
         run: go tool nsgo test ./internal/testhost/testdata/press
       - name: Test native press routing, modifiers and visible labels
@@ -222,6 +270,8 @@ jobs:
         run: xvfb-run -a go tool nsgo test -target linux ./internal/testhost/testdata/soundlimits
       - name: Test headless photo pick answers
         run: go tool nsgo test ./internal/testhost/testdata/pick
+      - name: Test headless permission answers
+        run: go tool nsgo test ./internal/testhost/testdata/permissions
       - name: Test headless network state
         run: go tool nsgo test ./internal/testhost/testdata/network
       - name: Test that pull PCM audio is unsupported headless
@@ -231,6 +281,11 @@ jobs:
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
         run: xvfb-run -a go tool nsgo test -target linux ./internal/testhost/testdata/pick
+      - name: Test permission answers on a target
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+        run: xvfb-run -a go tool nsgo test -target linux ./internal/testhost/testdata/permissions
       - name: Test native audio playback controls
         env:
           GDK_BACKEND: x11
@@ -275,12 +330,12 @@ jobs:
           kill -0 "$wm_pid"
           go tool nsgo test -run '^TestOwnedWindowsFollow' ./internal/platform/linux -- -count=1
           SCRIPT
-      - name: Test Linux launcher menus and recent files
+      - name: Test Linux launcher menus, recent files and trays
         env:
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
           GIO_USE_VFS: local
-        run: xvfb-run -a dbus-run-session -- go tool nsgo test -run '^(TestLauncherQuicklistOverDBus|TestRecentFilesPreserveOtherApplications|TestTrayServesItsItemAndMenuOverDBus)$' ./internal/platform/linux
+        run: xvfb-run -a dbus-run-session -- go tool nsgo test -run '^(TestLauncherQuicklistOverDBus|TestRecentFilesPreserveOtherApplications|TestTrayServesItsItemAndMenuOverDBus|TestTrayDrawsItsView)$' ./internal/platform/linux
       - name: Test X11 frontmost player states
         env:
           GDK_BACKEND: x11
@@ -363,6 +418,96 @@ jobs:
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
         run: xvfb-run -a go tool nsgo test -target linux -run '^TestCanvasImageTint$' ./internal/testhost/testdata/capture
+      - name: Test Linux MCP automation end to end
+        env:
+          NSGO_AUTOMATION_E2E: '1'
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+          GTK_A11Y: none
+        run: xvfb-run -a dbus-run-session -- go tool nsgo test -run '^TestLinuxAutomationEndToEnd$' ./cmd/nsgo -- -count=1
+
+  linux-gstreamer-128:
+    name: Linux audio (GStreamer 1.28)
+    runs-on: depot-ubuntu-24.04-4
+    container:
+      image: ubuntu:26.04
+    timeout-minutes: 15
+    steps:
+      - name: Install native audio test dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          # archive.ubuntu.com and security.ubuntu.com intermittently time out on port 80
+          # from the depot runner, and apt-get update exits 0 unless Error-Mode=any is set.
+          # Try the default sources first, then fall back across Ubuntu mirrors; apt still
+          # verifies every index and package against the Ubuntu archive keyring.
+          backup=$(mktemp -d)
+          trap 'rm -rf "$backup"' EXIT
+          for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do
+            if [ -f "$file" ]; then
+              cp "$file" "$backup/$(basename "$file")"
+            fi
+          done
+          installed=0
+          for mirror in "" http://azure.archive.ubuntu.com/ubuntu/ http://mirrors.edge.kernel.org/ubuntu/; do
+            echo "Trying Ubuntu apt mirror: ${mirror:-default}"
+            for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do
+              if [ -f "$file" ]; then
+                cp "$backup/$(basename "$file")" "$file"
+                if [ -n "$mirror" ]; then
+                  sed -E -i "s#https?://([a-z0-9.-]+\\.)?(archive|security)\\.ubuntu\\.com/ubuntu/?#${mirror}#g" "$file"
+                fi
+              fi
+            done
+            if apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=2 -o Acquire::http::Timeout=10 update &&
+              apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 install -y ca-certificates curl git libgtk-4-dev libgtk-4-media-gstreamer xvfb pulseaudio gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio gstreamer1.0-libav; then
+              installed=1
+              break
+            fi
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "apt-get install failed across all Ubuntu mirrors" >&2
+            exit 1
+          fi
+          gst-inspect-1.0 --version
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Test Linux audio on GStreamer 1.28
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+          PULSE_SINK: nsgo_test
+        run: |
+          mkdir -p /tmp/nsgo-xdg/pulse
+          chmod 700 /tmp/nsgo-xdg
+          export XDG_RUNTIME_DIR=/tmp/nsgo-xdg
+          HOME=/tmp/nsgo-xdg pulseaudio -n --exit-idle-time=-1 --disallow-exit --disable-shm --no-cpu-limit \
+            --load="module-null-sink sink_name=nsgo_test" \
+            --load="module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=/tmp/nsgo-xdg/pulse/native" \
+            >/tmp/pa.log 2>&1 &
+          PA_PID=$!
+          trap 'kill $PA_PID 2>/dev/null || true' EXIT
+          export PULSE_SERVER=unix:/tmp/nsgo-xdg/pulse/native
+          i=0
+          while [ "$i" -lt 30 ]; do
+            if HOME=/tmp/nsgo-xdg pactl info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+          done
+          if ! HOME=/tmp/nsgo-xdg pactl set-default-sink nsgo_test; then
+            cat /tmp/pa.log
+            exit 1
+          fi
+          xvfb-run -a go tool nsgo test ./internal/platform/linux -run '^TestLinuxAudio' -- -count=1
 
   # Vet compiles every host package without running a test, so it shares
   # nothing with the suite and runs beside it on a runner of its own instead of
@@ -380,20 +525,24 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Vet
         run: go tool nsgo check
 
   # The browser tests need Go alone, while the test job above spends most of its time installing and driving GTK, so they run beside it on a runner of their own.
   # The Test step runs the whole suite and takes about 3m49s, while the test job's other steps take about 6 minutes beside it.
   test-suite:
+    name: test-suite (${{ matrix.name }})
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        packages:
-          - ". ./cmd/... ./examples/... ./ui/... ./tsx/... ./web/... ./automation/... ./microphone/..."
-          - "./internal/... ./base/... ./core/... ./gpu/... ./nsgotest/... ./tools/... ./cloud/... ./audio/... ./desktop/... ./gamepad/... ./i18n/... ./icons/... ./widget/... ./mobile/... ./targets/... ./updater/... ./gameservices/..."
+        include:
+          - name: app
+            packages: ". ./cmd/... ./examples/... ./ui/... ./tsx/... ./web/... ./automation/... ./microphone/..."
+          - name: core
+            packages: "./internal/... ./apple/... ./base/... ./core/... ./gpu/... ./nsgotest/... ./tools/... ./cloud/... ./audio/... ./desktop/... ./gamepad/... ./i18n/... ./icons/... ./widget/... ./mobile/... ./project/... ./targets/... ./updater/... ./gameservices/... ./miniprogram/..."
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -404,6 +553,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Set up Java for Android runtime tests
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -437,11 +587,11 @@ jobs:
           PULSE_SINK: nsgo_test
           NSGO_FILE_ASSOCIATIONS: '1'
           NSGO_REQUIRE_JDK: '1'
+        # The shard's patterns are one run, so each package is built once and reported once.
         # examples/gallery runs its tests in sequence for about nine minutes on a hosted runner, beside the other packages, so go test's default ten-minute limit cuts it off.
+        # -failfast ends the tests still running once one fails, so a red run reports the failure instead of the end of the shard.
         run: |
-          for package in ${{ matrix.packages }}; do
-            xvfb-run -a go tool nsgo test "$package" -- -timeout=20m
-          done
+          xvfb-run -a go tool nsgo test -failfast ${{ matrix.packages }} -- -timeout=20m
   web:
     runs-on: depot-ubuntu-24.04-4
     timeout-minutes: 30
@@ -455,6 +605,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Test browser shader pixel frames
         run: go tool nsgo test -target web ./internal/testhost/testdata/shaderpixels
       - name: Test browser empty web sources
@@ -483,6 +634,8 @@ jobs:
         run: go tool nsgo test -target web -timeout 1m ./testdata/devtools-geometry
       - name: Test browser package trust persistence
         run: go tool nsgo test -target web ./tsx/pkg
+      - name: Test web MCP automation end to end
+        run: go tool nsgo test -run '^TestWeb(Automation|MCP)EndToEnd$' ./cmd/nsgo -- -count=1
 
   # The runtime is built once here and both emulator jobs package it, so the APK
   # under test still comes from this commit's Java.
@@ -494,11 +647,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
       - name: Set up Java for the Android runtime
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -524,8 +672,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   android-emulator-a:
-    # Half of the emulator script, split by the time each invocation took: the E2E
-    # pair and the platform suite are slower than the rest together.
+    # One of three shares of the emulator script, split by the time each
+    # invocation took: the E2E legs, whose first run builds the cmd/nsgo test
+    # binary, and the platform and capture suites are the slower ones.
     name: Android emulator (A)
     # The emulator needs KVM or Hypervisor.framework, which GitHub's runners have and Depot's lack.
     needs: android-runtime
@@ -541,6 +690,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Take the built Android runtime
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -559,12 +709,15 @@ jobs:
           arch: x86_64
           disable-animations: false
           ndk: 27.2.12479018
+          # -failfast ends a leg at its first failing test instead of running
+          # the rest of its tests.
           script: |
             NSGO_ANDROID_E2E=1 NSGO_ANDROID_DEVICE=emulator-5554 go tool nsgo test -run '^TestAndroidProcessExitResults$' ./cmd/nsgo || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/frameclock || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 10m -run '(^TestStandaloneReviewSDKClasses$)|(^TestCanvasAtlasWire$)|(^TestHardwareKeys|^TestTabBarBadgesNative$)|(^TestNotificationPressIntentsKeepCollidingIDs$)|(^TestTextRPC)|(^TestMountFlushesDeferredShaderPixels$|^TestSendExtended)|(^Test(DetachedViewReleasesWidgetsAndResyncsItsLiveGraph|EmbeddedVideoBackground(Playback|Surface))$)|(^TestNativeAndroid(Sound|PlaybackControls|Player|OutputLatency)$)|(ListTouchStopsMomentum$)|(^TestIME|^TestHardwareEnter|^TestImmersiveAndroidSystemBars$)|(^TestDirectionMirrorsNativeControls$)' ./internal/platform/android || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 5m -run '(^TestCanvasAtlas(MatchesDrawImageFrom|Sampling)$)|(^TestClipKeepsOuterDecoration$)|(^TestCanvasImageTint$)|(^TestCanvasResolutionScale$)' ./internal/testhost/testdata/capture || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/frameclock -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
             NSGO_ANDROID_E2E=1 NSGO_ANDROID_DEVICE=emulator-5554 go tool nsgo test -run '^TestAndroidNativePackagedView$' ./cmd/nsgo || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 3m -fps -env NSGO_GALLERY_PERF=1 -env NSGO_GALLERY_PERF_SECONDS=3 -run '^TestPerfCanvas(Sprites|Mesh)' ./examples/gallery -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/network -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/shaderpixels -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
   android-emulator-b:
     name: Android emulator (B)
     # The emulator needs KVM or Hypervisor.framework, which GitHub's runners have and Depot's lack.
@@ -581,6 +734,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
       - name: Take the built Android runtime
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -599,21 +753,60 @@ jobs:
           arch: x86_64
           disable-animations: false
           ndk: 27.2.12479018
+          # -failfast ends a leg at its first failing test instead of running
+          # the rest of its tests.
           script: |
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./testdata/devtools-geometry || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m -run '^TestGreets$' ./examples/hello || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/press || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 3m -run '^Test(Mobile|Android)HardwareKey|^TestPressedPositionsReachTheApp$' ./internal/testhost/testdata/keys || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/soundlimits || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/websource || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/webhistory || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 3m -fps -env NSGO_GALLERY_PERF=1 -env NSGO_GALLERY_PERF_SECONDS=3 -run '^TestPerfCanvas(Sprites|Mesh)' ./examples/gallery || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/network || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/shaderpixels || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./testdata/devtools-geometry -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m -run '^TestGreets$' ./examples/hello -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/press -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 3m -run '^Test(Mobile|Android)HardwareKey|^TestPressedPositionsReachTheApp$' ./internal/testhost/testdata/keys -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/webhistory -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+  android-emulator-c:
+    name: Android emulator (C)
+    # The emulator needs KVM or Hypervisor.framework, which GitHub's runners have and Depot's lack.
+    needs: android-runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Take the built Android runtime
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-runtime
+          path: internal/platform/android/runtime
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test on the emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: false
+          ndk: 27.2.12479018
+          # -failfast ends a leg at its first failing test instead of running
+          # the rest of its tests.
+          script: |
+            go tool nsgo test -target android -device emulator-5554 -timeout 10m -run '(^TestStandaloneReviewSDKClasses$)|(^TestCanvasAtlasWire$)|(^TestHardwareKeys|^TestTabBarBadgesNative$)|(^TestNotificationPressIntentsKeepCollidingIDs$)|(^TestTextRPC)|(^TestMountFlushesDeferredShaderPixels$|^TestSendExtended)|(^Test(DetachedViewReleasesWidgetsAndResyncsItsLiveGraph|EmbeddedVideoBackground(Playback|Surface))$)|(^TestNativeAndroid(Sound|PlaybackControls|Player|OutputLatency)$)|(ListTouchStopsMomentum$)|(^TestIME|^TestHardwareEnter|^TestImmersiveAndroidSystemBars$)|(^TestDirectionMirrorsNativeControls$)' ./internal/platform/android -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 5m -run '(^TestCanvasAtlas(MatchesDrawImageFrom|Sampling)$)|(^TestClipKeepsOuterDecoration$)|(^TestCanvasImageTint$)|(^TestCanvasResolutionScale$)' ./internal/testhost/testdata/capture -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/soundlimits -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/websource -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
 
-  # The required check: it passes only when the runtime build and both emulators passed.
+  # The required check: it passes only when the runtime build and all three emulators passed.
   android:
-    needs: [android-runtime, android-emulator-a, android-emulator-b]
+    needs: [android-runtime, android-emulator-a, android-emulator-b, android-emulator-c]
     if: ${{ !cancelled() }}
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 5
@@ -623,8 +816,9 @@ jobs:
           RUNTIME: ${{ needs.android-runtime.result }}
           EMULATOR_A: ${{ needs.android-emulator-a.result }}
           EMULATOR_B: ${{ needs.android-emulator-b.result }}
+          EMULATOR_C: ${{ needs.android-emulator-c.result }}
         run: |
-          for result in "$RUNTIME" "$EMULATOR_A" "$EMULATOR_B"; do
+          for result in "$RUNTIME" "$EMULATOR_A" "$EMULATOR_B" "$EMULATOR_C"; do
             if [ "$result" != "success" ]; then
               echo "::error::A part of android did not pass: $result."
               exit 1
@@ -632,7 +826,7 @@ jobs:
           done
   apple:
     needs: changes
-    # Skips a pull request that cannot affect Apple's targets (apple-changes.yml) unless all-jobs is set; a failed changes job runs it.
+    # Skips a pull request that cannot affect Apple's targets (apple-changes.yml) unless all-jobs is set; a failed changes job runs it. The tests that need a live window session run in apple-window instead: some of this pool's instances come up in the first-boot Setup Assistant, which holds activation (#2771).
     if: ${{ !cancelled() && (inputs.all-jobs || needs.changes.outputs.apple != 'false') }}
     runs-on: depot-macos-26
     timeout-minutes: 40
@@ -663,7 +857,8 @@ jobs:
       - name: Test public unified-log diagnostics
         run: go tool nsgo test -env NSGO_TEST_UNIFIED_LOG=1 ./internal/platform/applelog
       - name: Test macOS backend
-        run: go tool nsgo test ./internal/platform/macos
+        # Tests that drive a live window run in apple-window, which has a session; here they would only fail on an instance that came up in Setup Assistant (#2771).
+        run: go tool nsgo test ./internal/platform/macos -- -skip '^(TestAccessoryWindowFullScreenNative|TestChildWindowFollowsParent|TestInputMethodCommitAndSinkCandidates|TestBackdropColorFiltersChangeWhatIsBehind|TestPanelsRemainVisibleWithoutAnOnscreenOwnerNative)$'
       - name: Test native input isolation
         run: go tool nsgo test -target macos ./testdata/inputisolation
       - name: Test terminal mouse routing
@@ -677,10 +872,6 @@ jobs:
           if-no-files-found: warn
       - name: Test macOS DevTools presentation bounds
         run: go tool nsgo test -target macos -timeout 1m ./testdata/devtools-geometry
-      - name: Test keyboard activation
-        env:
-          NSGO_TARGET_E2E: "1"
-        run: go tool nsgo test -run '^TestMacOSActivationEndToEnd$' ./cmd/nsgo
       - name: Stress Objective-C blocks under GC and the race detector
         env:
           GOGC: "1"
@@ -693,6 +884,8 @@ jobs:
         run: go tool nsgo test -target macos ./internal/testhost/testdata/press
       - name: Test macOS display frame timestamps
         run: go tool nsgo test -target macos -timeout 1m ./internal/testhost/testdata/frameclock
+      - name: Test environment overrides on macOS
+        run: go tool nsgo test -target macos -timeout 15s -run '^TestMacOSStartupEnvironmentOptions$' ./internal/testhost/testdata/environment
       - name: Test native editing keys and bindings
         run: go tool nsgo test -target macos ./internal/testhost/testdata/keys
       - name: Test native web sources and restricted history
@@ -701,12 +894,12 @@ jobs:
           go tool nsgo test -target macos ./internal/testhost/testdata/webhistory
       - name: Test native photo pick answers
         run: go tool nsgo test -target macos ./internal/testhost/testdata/pick
+      - name: Test permission answers on a target
+        run: go tool nsgo test -target macos ./internal/testhost/testdata/permissions
       - name: Test native window visibility
-        run: go tool nsgo test -target macos -run TestWindowStateReadsNativeVisibility ./internal/testhost/testdata/windowstate
+        run: go tool nsgo test -target macos -run '^(TestWindowStateReadsNativeVisibility|TestWindowOpensMaximized|TestWindowOpensWithHiddenTitleBar)$' ./internal/testhost/testdata/windowstate
       - name: Test native radio and tab focus
         run: go tool nsgo test -target macos -run '^(TestRadioGroupIsOneStopItsArrowsMoveThrough|TestTabsTakeHomeEndAndSwapLeftAndRightRightToLeft)$' ./base
-      - name: Test native shader pixel frames
-        run: go tool nsgo test -target macos -activate ./internal/testhost/testdata/shaderpixels
       - name: Test composited captures
         run: go tool nsgo test -target macos ./internal/testhost/testdata/capture
       - name: Test pull PCM audio
@@ -722,11 +915,58 @@ jobs:
             fi
           done
 
+  # Runs the tests that need a live window session on the macOS 15 pool, which
+  # serves one: the backend's live-window tests, keyboard activation end to end,
+  # and shader pixel frames with -activate. The apple job keeps macOS 26 coverage
+  # for everything else; its instances sometimes come up in the first-boot
+  # Setup Assistant, which holds activation and leaves those tests nothing to
+  # judge (#2771). Move them back
+  # into apple once the macos-26 image starts without it.
+  apple-window:
+    needs: changes
+    if: ${{ !cancelled() && (inputs.all-jobs || needs.changes.outputs.apple != 'false') }}
+    runs-on: depot-macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Fails here, in one line, rather than through the tests that then cannot run.
+      - name: Prepare the window session
+        run: |
+          session() { go tool nsgo test -env NSGO_TEST_WINDOW_SERVER=1 -run '^TestWindowServerProbe$' ./internal/platform/macos; }
+          frontmost() { lsappinfo info -only name "$(lsappinfo front)" 2>&1 | head -1; }
+          if session; then
+            exit 0
+          fi
+          echo "no session, frontmost: $(frontmost)"
+          sudo launchctl asuser "$(id -u)" osascript -e 'tell application "Finder" to activate' || true
+          sleep 3
+          if session; then
+            exit 0
+          fi
+          echo "::error::$(hostname) has no window session (frontmost: $(frontmost)); the live-window tests cannot run here (#2771)"
+          exit 1
+      - name: Test the live windows
+        run: go tool nsgo test -run '^(TestAccessoryWindowFullScreenNative|TestChildWindowFollowsParent|TestInputMethodCommitAndSinkCandidates|TestBackdropColorFiltersChangeWhatIsBehind|TestPanelsRemainVisibleWithoutAnOnscreenOwnerNative)$' ./internal/platform/macos -- -count=1
+      - name: Test keyboard activation
+        env:
+          NSGO_TARGET_E2E: "1"
+        run: go tool nsgo test -run '^TestMacOSActivationEndToEnd$' ./cmd/nsgo
+      - name: Test native shader pixel frames
+        run: go tool nsgo test -target macos -activate ./internal/testhost/testdata/shaderpixels
+
   # The stress loop below starts a fresh process 200 times and takes about 6m41s, while the rest of the apple job takes about 4 minutes beside it.
   apple-stress:
     needs: changes
-    # Skips a pull request that cannot affect Apple's targets (apple-changes.yml) unless all-jobs is set; a failed changes job runs it.
-    if: ${{ !cancelled() && (inputs.all-jobs || needs.changes.outputs.apple != 'false') }}
+    # Never on a pull request: its two halves take two of the five depot-macos-26 jobs one needs, and the pool holds about two runners. In one run they waited 21 minutes and held that run to 27. Runs in the merge queue, by hand and for a release, and skips a change that cannot affect Apple's targets (apple-changes.yml); a failed changes job runs it.
+    if: ${{ !cancelled() && (inputs.all-jobs || (github.event_name != 'pull_request' && needs.changes.outputs.apple != 'false')) }}
     runs-on: depot-macos-26
     timeout-minutes: 30
     # The 200 fresh processes are independent, so two runners take 100 each and
@@ -795,7 +1035,7 @@ jobs:
           # Booting a simulator on a hosted runner takes from about three to ten minutes, and the three cases run in one package, so go test's default ten-minute limit can end the last case before it starts.
           go tool nsgo test -run '^(TestSimulatorProcessResults|TestIOSSimulatorDevEndToEnd)$' ./cmd/nsgo -- -timeout=25m
           go tool nsgo test -run '^TestIOSDocumentTypesEndToEnd$' ./cmd/nsgo -- -timeout=15m
-          go tool nsgo test -target ios_simulator -timeout 1m -run '^(TestFoldGeometry|TestSceneReconnectKeepsTheEngine|TestIOSVideoSeekWithSeparateAudio|TestTabBarRetitlesUIKitItemsInPlace|TestTabBarSizeFollowsAttachmentAndPlacement|TestTabBarNativeInsetsFollowPlacement|TestRichEditorNativeTouchEditMenu|TestRotationPublishesSizeAndSafeAreaTogether|TestImmersiveIOSSystemBars|TestOpenedDocumentIsAnIndependentCoordinatedCopy|TestOpenedDocumentsRefuseDirectoriesAndMissingFiles|TestSceneOpenedDocumentsStaySeparateFromLinks|TestSceneConnectionDocumentsWaitForTheFirstHandler|TestDirectionMirrorsUIKitControls)$' ./internal/platform/ios
+          go tool nsgo test -target ios_simulator -timeout 1m -run '^(TestFoldGeometry|TestSceneReconnectKeepsTheEngine|TestIOSVideoSeekWithSeparateAudio|TestTabBarRetitlesUIKitItemsInPlace|TestTabBarSizeFollowsAttachmentAndPlacement|TestTabBarNativeInsetsFollowPlacement|TestRichEditorNativeTouchEditMenu|TestRotationPublishesSizeAndSafeAreaTogether|TestImmersiveIOSSystemBars|TestOpenedDocumentIsAnIndependentCoordinatedCopy|TestOpenedDocumentsRefuseDirectoriesAndMissingFiles|TestSceneOpenedDocumentsStaySeparateFromLinks|TestSceneConnectionDocumentsWaitForTheFirstHandler|TestDirectionMirrorsUIKitControls|TestSingleLineInputKeepsOneLine|TestSingleLineInputKeepsToItsContentBox)$' ./internal/platform/ios
           # An iPhone shows one scene at a time, so the tests of several run on an iPad: the newest iOS runtime's first.
           ipad=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS"))] | sort_by(.key | split("-") | .[1:] | map(tonumber)) | reverse | map(.value[] | select(.deviceTypeIdentifier | contains("iPad"))) | first | .udid')
           # The release run timed out after launch in the first test to open a second scene on a freshly booted iPad (#2431).
@@ -861,6 +1101,8 @@ jobs:
           go tool nsgo test -target windows ./internal/testhost/testdata/webhistory
       - name: Test native photo pick answers
         run: go tool nsgo test -target windows ./internal/testhost/testdata/pick
+      - name: Test permission answers on a target
+        run: go tool nsgo test -target windows ./internal/testhost/testdata/permissions
       - name: Test native raised sound limits
         run: go tool nsgo test -target windows ./internal/testhost/testdata/soundlimits
       - name: Test native video controls and retained playback
@@ -869,8 +1111,10 @@ jobs:
         run: go tool nsgo test -run '^(TestWidgetTimelines|TestLiveActivityRecords|TestUnavailableWidgetServices)$' ./nsgotest
       - name: Test native focus, styles, activation and label relationships
         run: go tool nsgo test -run '^(TestRefFocusUsesNativeKeyboardStops|TestNativeLabeledByProvider)$' ./internal/platform/windows
-      - name: Test native clipboard representations
-        run: go tool nsgo test -run '^TestNativeClipboardItems$' ./internal/platform/windows
+      - name: Test typing after a RichEdit input leaves read-only
+        run: go tool nsgo test -run '^TestRichEditResumesTypingAfterReadonly$' ./internal/platform/windows
+      - name: Test native clipboard representations and files
+        run: go tool nsgo test -run '^(TestNativeClipboardItems|TestNativeClipboardFiles)$' ./internal/platform/windows
       - name: Test native dev window frame and full screen
         run: go tool nsgo test -run '^TestDevWindowFrameRestoresPlacementAndFullScreen$' ./internal/platform/windows -- -tags=nsgodev
       - name: Test retained image bytes and current shader textures
@@ -925,8 +1169,12 @@ jobs:
         run: go tool nsgo test -target windows -timeout 1m ./testdata/devtools-geometry
       - name: Test native canvas image tint
         run: go tool nsgo test -run '^TestCanvasImageTint$' ./internal/platform/windows
+      - name: Test native canvas compositing inside clips
+        run: go tool nsgo test -run '^TestCanvasCompositeInClip$' ./internal/platform/windows
       - name: Test native window visibility
-        run: go tool nsgo test -target windows -run TestWindowStateReadsNativeVisibility ./internal/testhost/testdata/windowstate
+        run: go tool nsgo test -target windows -run '^(TestWindowStateReadsNativeVisibility|TestWindowOpensMaximized|TestWindowOpensWithHiddenTitleBar)$' ./internal/testhost/testdata/windowstate
+      - name: Test caption buttons, materials and appearance refresh
+        run: go tool nsgo test -run '^TestCaptionButtonsAndMaterialFollowTheApp$' ./internal/platform/windows
       - name: Compare Direct2D atlas pixels in direct and cached drawing
         run: go tool nsgo test -run '^TestCanvasAtlasDrawsLikeImages$' ./internal/platform/windows
       - name: Run the many-sprite and mesh canvas scenarios
@@ -960,6 +1208,8 @@ jobs:
         run: go tool nsgo test -run '^TestDirectionMirrorsNativeControls$' ./internal/platform/windows
       - name: Test native network reachability
         run: go tool nsgo test -run '^TestNetworkMonitorReadsNetworkListManager$' ./internal/platform/windows
+      - name: Test hidden title bar caption buttons on Mica and maximize
+        run: go tool nsgo test -run '^(TestHiddenTitleBarNoSystemCaptionButtonsOnMaximize|TestHiddenTitleBarCaptionHitTestAndClientButtons)$' ./internal/platform/windows -- -count=1
       - name: Test Windows automation end to end
         env:
           NSGO_AUTOMATION_E2E: '1'
@@ -1009,6 +1259,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: ${{ matrix.os == 'macos' && 'go.mod' || 'go.sum' }}
       - name: Test terminal cells and input under a PTY
         shell: bash
         run: |

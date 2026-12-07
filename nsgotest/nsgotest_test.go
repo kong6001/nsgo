@@ -85,6 +85,89 @@ func TestWaitForGoneFinishesSheetClosedByPost(t *testing.T) {
 	app.WaitForGone("id:sheet", time.Second)
 }
 
+type settleLogTB struct {
+	testing.TB
+	log []string
+}
+
+func (t *settleLogTB) Logf(format string, args ...any) {
+	t.log = append(t.log, fmt.Sprintf(format, args...))
+}
+
+func TestHeadlessSettleBoundsBusyPosts(t *testing.T) {
+	if onTarget() {
+		t.Skip("checks headless settling")
+	}
+	tb := &settleLogTB{TB: t}
+	var scope *core.Scope
+	app := Start(tb, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	})
+
+	replenish, posted := make(chan struct{}), make(chan string)
+	defer close(replenish)
+	post := func() string {
+		replenish <- struct{}{}
+		return <-posted
+	}
+	ran := 0
+	noop := func() {
+		ran++
+		// Keep at least one post waiting every pass until just past the limit.
+		// The test can then fail promptly even if Settle has no limit.
+		if ran <= settlePassLimit {
+			post()
+		}
+	}
+	go func() {
+		for range replenish {
+			_, file, line, _ := runtime.Caller(0)
+			scope.Post(noop)
+			posted <- fmt.Sprintf("%s:%d", file, line+1)
+		}
+	}()
+	app.Post(func() {}) // A one-off post must not be reported as the busiest.
+	site := post()
+	before := app.Clock.Now()
+	app.Settle()
+	if ran != settlePassLimit {
+		t.Fatalf("Settle ran %d callbacks, want %d before the limit", ran, settlePassLimit)
+	}
+	if after := app.Clock.Now(); after != before {
+		t.Fatalf("Settle moved the test clock by %v", after.Sub(before))
+	}
+	if want := "busiest poster: " + site; len(tb.log) != 1 || !strings.Contains(tb.log[0], want) {
+		t.Fatalf("Settle logged %q, want one diagnostic with %q", tb.log, want)
+	}
+	app.Settle()
+	if ran != settlePassLimit+1 || len(tb.log) != 1 {
+		t.Fatalf("second Settle ran %d callbacks total and logged %q, want one more callback and no fresh diagnostic", ran, tb.log)
+	}
+}
+
+func TestHeadlessSettleCommitsFinitePostChain(t *testing.T) {
+	if onTarget() {
+		t.Skip("checks headless settling")
+	}
+	var scope *core.Scope
+	var text *core.Signal[string]
+	app := Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		text = core.NewSignal(cx, "pending")
+		return core.Text{ContentFunc: text.Get}
+	})
+	app.Post(func() {
+		scope.Post(func() {
+			scope.Post(func() { text.Set("done") })
+		})
+	})
+	app.Settle()
+	if got := app.Texts(); !slices.Equal(got, []string{"done"}) {
+		t.Fatalf("after Settle, app shows %q, want [done]", got)
+	}
+}
+
 func TestManualFramesKeepsTheClockStillDuringWaits(t *testing.T) {
 	app := Start(t, func(*core.Scope) core.Node { return core.View{} }, ManualFrames())
 	before := app.Clock.Now()
@@ -453,6 +536,43 @@ func TestEnvironmentReportsPowerChangesIndependently(t *testing.T) {
 	}
 }
 
+func TestEnvironmentReportsBatteryChanges(t *testing.T) {
+	initial := core.Battery{Level: 0.45, State: core.BatteryUnplugged}
+	charging := core.Battery{Level: 0.55, State: core.BatteryCharging}
+	full := core.Battery{Level: 1, State: core.BatteryFull}
+
+	var heard []core.Battery
+	env := core.Environment{Battery: initial}
+	app := Start(t, func(cx *core.Scope) core.Node {
+		cx.OnBatteryChange(func(b core.Battery) { heard = append(heard, b) })
+		return core.Text{TestID: "battery", ContentFunc: func() string {
+			b := cx.Env().Battery()
+			return fmt.Sprintf("%.2f %v", b.Level, b.State)
+		}}
+	}, Environment(env))
+
+	if got := app.Find("id:battery").Text; got != fmt.Sprintf("%.2f %v", initial.Level, initial.State) {
+		t.Fatalf("initial battery text = %q", got)
+	}
+	if len(heard) != 0 {
+		t.Fatalf("OnBatteryChange fired initially: %+v", heard)
+	}
+
+	env.Battery = charging
+	app.SetEnvironment(env)
+	env.Dark = true
+	app.SetEnvironment(env) // unchanged battery must not fire OnBatteryChange
+	env.Battery = full
+	app.SetEnvironment(env)
+
+	if got := app.Find("id:battery").Text; got != fmt.Sprintf("%.2f %v", full.Level, full.State) {
+		t.Fatalf("updated battery text = %q", got)
+	}
+	if want := []core.Battery{charging, full}; !slices.Equal(heard, want) {
+		t.Fatalf("heard battery changes %+v, want %+v", heard, want)
+	}
+}
+
 // TestHotKeyRegistrationAnswers: the headless platform registers an app's global shortcuts, answers a combination the app holds already as taken, and those HotKeyTaken and HotKeyUnsupported list as they say, so a test sees what the app shows for each.
 func TestHotKeyRegistrationAnswers(t *testing.T) {
 	if Target() != "" {
@@ -543,6 +663,38 @@ func TestDropFilesUsesTheNearestEnabledDropAncestor(t *testing.T) {
 		app.DropFiles("id:inmodal", "file:///a.mp4")
 	}); !strings.Contains(msg, "no view hearing file drops matches") {
 		t.Errorf("a drop in a modal failed with %q", msg)
+	}
+}
+
+// A drag out of the app starts from the nearest view around the match offering files, returns them and ends with the operation given; a view offering none fails the step.
+func TestDragFilesOutUsesTheNearestSource(t *testing.T) {
+	var ended []core.DragOperation
+	presses := 0
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.View{TestID: "thumb", Style: core.Style{Width: core.Pt(100), Height: core.Pt(40)},
+			OnPress: func(core.PressEvent) { presses++ },
+			Desktop: core.DesktopViewProps{DragFiles: func() []string { return []string{"/rec/take 1.mov"} },
+				OnDragFilesEnd: func(op core.DragOperation) { ended = append(ended, op) }},
+			Children: []core.Node{core.Text{Content: "Recording", TestID: "label"}}}
+	})
+	if got := app.Find("id:thumb").Props.DragFileList(); len(got) != 1 || got[0] != "/rec/take 1.mov" {
+		t.Fatalf("offered %q", got)
+	}
+	got := app.DragFilesOut("id:label", core.DragCopied)
+	if len(got) != 1 || got[0] != "/rec/take 1.mov" || len(ended) != 1 || ended[0] != core.DragCopied {
+		t.Fatalf("dragged %q, ended %v", got, ended)
+	}
+	app.Press("id:thumb")
+	if presses != 1 {
+		t.Fatalf("presses = %d after a drag, want the press to stay one", presses)
+	}
+	if msg := fails(t, func(tb testing.TB) {
+		Start(tb, func(cx *core.Scope) core.Node {
+			return core.View{Desktop: core.DesktopViewProps{DragFiles: func() []string { return nil }},
+				Children: []core.Node{core.Text{Content: "empty", TestID: "label"}}}
+		}).DragFilesOut("id:label", core.DragCopied)
+	}); !strings.Contains(msg, "no view dragging files out matches") {
+		t.Errorf("a drag from a view offering no files failed with %q", msg)
 	}
 }
 
@@ -1035,7 +1187,7 @@ func TestDesktopLastWindowKeepsItsViewDuringAQuitRequest(t *testing.T) {
 	if Target() != "" {
 		t.Skip("checks the headless window model")
 	}
-	for _, os := range []core.OS{core.OSWindows, core.OSLinux} {
+	for _, os := range []core.OS{core.OSMacOS, core.OSWindows, core.OSLinux} {
 		var closing, requested int
 		var answer func(bool)
 		var main, other *desktop.Window
@@ -1356,6 +1508,42 @@ func TestOneWindowsEnvironment(t *testing.T) {
 	a.ChooseMenu("Window", "Minimize")
 	if !main.Minimized() || main.Lifecycle() != core.LifecycleBackground || settings.Minimized() || settings.Lifecycle() != core.LifecycleActive {
 		t.Fatalf("Minimize left the main window minimized %v and %v, Settings minimized %v and %v; want the main window alone in the background", main.Minimized(), main.Lifecycle(), settings.Minimized(), settings.Lifecycle())
+	}
+}
+
+// A native window handle set with SetEnvironment reaches no window, as each window's is its own, and SetWindowEnvironment gives one window its handle alone (#2827).
+func TestNativeWindowHandleIsEachWindowsOwn(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var app, main, settings *core.Scope
+	a := StartApp(t, func(cx *core.Scope) {
+		app = cx
+		desktop.OpenWindow(cx, desktop.WindowOptions{Width: 200, Height: 100, Title: "Settings"}, func(cx *core.Scope) core.Node {
+			settings = cx
+			return core.Text{Content: "settings"}
+		})
+		cx.SetMainView(func(cx *core.Scope) core.Node {
+			main = cx
+			return core.Text{Content: "main", TestID: "main"}
+		})
+	}, Environment(core.Environment{OS: core.OSMacOS}))
+	a.Find("id:main")
+
+	a.SetEnvironment(core.Environment{OS: core.OSMacOS, NativeWindow: desktop.NativeHandle{Kind: desktop.NativeHandleAppKit, Handle: 7}})
+	for name, cx := range map[string]*core.Scope{"the app's own scope": app, "the main window": main, "Settings": settings} {
+		if h, ok := desktop.NativeWindow(cx); ok {
+			t.Errorf("%s reports %+v from the app's environment", name, h)
+		}
+	}
+
+	handle := desktop.NativeHandle{Kind: desktop.NativeHandleAppKit, Handle: 9}
+	a.SetWindowEnvironment("Settings", func(env *core.Environment) { env.NativeWindow = handle })
+	if h, ok := desktop.NativeWindow(settings); !ok || h != handle {
+		t.Errorf("Settings reports %+v, %v; want %+v", h, ok, handle)
+	}
+	if h, ok := desktop.NativeWindow(main); ok {
+		t.Errorf("the main window reports Settings' handle %+v", h)
 	}
 }
 
@@ -1835,10 +2023,52 @@ func TestWindowRecordsSetFullScreen(t *testing.T) {
 	if !slices.Equal(app.Window, want) {
 		t.Fatalf("window requests = %+v; want %+v", app.Window, want)
 	}
-	for a := driver.WindowSetTitleBar; a <= driver.WindowSetFullScreen; a++ {
+	for a := driver.WindowSetTitleBar; a <= driver.WindowSetExcludedFromCapture; a++ {
 		if _, ok := windowActions[a]; !ok {
 			t.Errorf("driver window action %d has no WindowAction name", a)
 		}
+	}
+}
+
+// SetMaximized is recorded with the state it asks for (#2816).
+func TestWindowRecordsSetMaximized(t *testing.T) {
+	app := Start(t, func(cx *core.Scope) core.Node {
+		cx.Effect(func() {
+			desktop.SetMaximized(cx, true)
+			desktop.SetMaximized(cx, false)
+		})
+		return core.View{}
+	}, Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	if want := []WindowRequest{{Action: WindowSetMaximized, On: true}, {Action: WindowSetMaximized}}; !slices.Equal(app.Window, want) {
+		t.Fatalf("window requests = %+v; want %+v", app.Window, want)
+	}
+}
+
+// A window opened with a hidden title bar is recorded with its style and height, and the main window with the system's (#2851).
+func TestWindowRecordsOpeningTitleBar(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var bar core.Edges
+	app := StartApp(t, func(cx *core.Scope) {
+		desktop.OpenWindow(cx, desktop.WindowOptions{Title: "arena", TitleBar: desktop.TitleBarHidden, TitleBarHeight: 44},
+			func(cx *core.Scope) core.Node {
+				bar = desktop.TitleBar(cx)
+				return core.View{}
+			})
+		cx.SetMainView(func(cx *core.Scope) core.Node { return core.View{} })
+	}, Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop}))
+	if len(app.Opened) != 2 {
+		t.Fatalf("opened %+v", app.Opened)
+	}
+	if arena := app.Opened[0]; arena.Title != "arena" || arena.TitleBar != core.TitleBarHidden || arena.TitleBarHeight != 44 {
+		t.Fatalf("the arena opened as %+v", arena)
+	}
+	if main := app.Opened[1]; main.TitleBar != core.TitleBarDefault || main.TitleBarHeight != 0 {
+		t.Fatalf("the main window opened as %+v", main)
+	}
+	if bar != (core.Edges{Top: 44}) {
+		t.Fatalf("the arena mounted reading TitleBar %+v, want its bar's height on top", bar)
 	}
 }
 
@@ -1932,5 +2162,103 @@ func TestShaderImagesFollowImagesFunc(t *testing.T) {
 	second := app.Find("id:shader").Shader
 	if second == first || len(second.Images) != 1 || second.Images[0].Version != 2 {
 		t.Fatalf("a new version recorded %+v, want version 2", second)
+	}
+}
+
+// A window and a panel opened out of captures are recorded so, SetWindowExcludedFromCapture is recorded with the state it asks for, and CanExcludeWindowsFromCapture follows the environment (#2826).
+func TestWindowExcludedFromCaptureIsRecorded(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var main *core.Scope
+	app := StartApp(t, func(cx *core.Scope) {
+		desktop.OpenPanel(cx, desktop.PanelOptions{Width: 220, Height: 48, NoActivate: true, ExcludeFromCapture: true},
+			func(cx *core.Scope) core.Node { return core.View{} })
+		cx.SetMainView(func(cx *core.Scope) core.Node {
+			main = cx
+			return core.Show{When: func() bool { return desktop.CanExcludeWindowsFromCapture(cx) },
+				Then: func(*core.Scope) core.Node { return core.Text{Content: "hidden from recordings"} },
+				Else: func(*core.Scope) core.Node { return core.Text{Content: "recorded"} }}
+		})
+	}, Environment(core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop}))
+	if len(app.Opened) != 2 {
+		t.Fatalf("opened %+v", app.Opened)
+	}
+	if hud := app.Opened[0]; hud.Kind != SurfacePanel || !hud.ExcludeFromCapture {
+		t.Fatalf("the HUD opened as %+v", hud)
+	}
+	if w := app.Opened[1]; w.ExcludeFromCapture {
+		t.Fatalf("the main window opened as %+v", w)
+	}
+	app.Find("text:recorded")
+	app.SetEnvironment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, CanExcludeFromCapture: true})
+	app.Find("text:hidden from recordings")
+	desktop.SetWindowExcludedFromCapture(main, true)
+	desktop.SetWindowExcludedFromCapture(main, false)
+	app.Settle()
+	want := []WindowRequest{{Action: WindowSetExcludedFromCapture, On: true}, {Action: WindowSetExcludedFromCapture}}
+	if !slices.Equal(app.Window, want) {
+		t.Fatalf("the main window was sent %+v; want %+v", app.Window, want)
+	}
+}
+
+// WindowBackground is the color the default title bar takes, following the top of the content, and stays out of the app's window requests; TitleBarSystem is recorded as the app asked (#2852).
+func TestWindowBackgroundFollowsContent(t *testing.T) {
+	var dark *core.Signal[bool]
+	var scope *core.Scope
+	app := Start(t, func(cx *core.Scope) core.Node {
+		scope, dark = cx, core.NewSignal(cx, false)
+		return core.View{StyleFunc: func() core.Style {
+			bg := core.RGB(0xf6f6f6)
+			if dark.Get() {
+				bg = core.RGB(0x1e2030)
+			}
+			return core.Style{FlexGrow: 1, Background: bg}
+		}, Children: []core.Node{core.Text{Content: "content"}}}
+	})
+	app.Find("text:content")
+	if app.WindowBackground != core.RGB(0xf6f6f6) {
+		t.Fatalf("WindowBackground = %08x", uint32(app.WindowBackground))
+	}
+	dark.Set(true)
+	app.Settle()
+	if app.WindowBackground != core.RGB(0x1e2030) {
+		t.Fatalf("WindowBackground after the change = %08x", uint32(app.WindowBackground))
+	}
+	desktop.SetTitleBar(scope, desktop.TitleBarSystem, 0)
+	app.Settle()
+	if want := []WindowRequest{{Action: WindowSetTitleBar, TitleBar: desktop.TitleBarSystem}}; !slices.Equal(app.Window, want) {
+		t.Fatalf("window requests = %+v; want %+v", app.Window, want)
+	}
+}
+
+// Locale, Idiom and VerticalBarEdge change their part of the environment alone: the rest stays the default, drawings included, or the Environment option's in either order.
+func TestLocaleOptionChangesOnlyTheLocale(t *testing.T) {
+	root := func(cx *core.Scope) core.Node {
+		return core.Text{TestID: "env", ContentFunc: func() string {
+			e := cx.Env()
+			return fmt.Sprintf("locale=%q dark=%v drawings=%v", e.Locale(), e.Dark(), e.CanRenderDrawings())
+		}}
+	}
+	read := func(opts ...Option) string { return Start(t, root, opts...).Find("id:env").Text }
+	drawings := canRenderDrawings()
+	if got, want := read(Locale("zh-CN")), fmt.Sprintf(`locale="zh-CN" dark=false drawings=%v`, drawings); got != want {
+		t.Errorf("with Locale = %s, want %s", got, want)
+	}
+	for _, opt := range []Option{Idiom(core.IdiomDesktop), VerticalBarEdge(core.VerticalBarTrailing)} {
+		if got, want := read(opt), fmt.Sprintf(`locale="" dark=false drawings=%v`, drawings); got != want {
+			t.Errorf("with another part's option = %s, want %s", got, want)
+		}
+	}
+	env := Environment(core.Environment{Dark: true, Locale: "fr-FR"})
+	want := `locale="ja-JP" dark=true drawings=false`
+	if got := read(env, Locale("ja-JP")); got != want {
+		t.Errorf("Environment then Locale = %s, want %s", got, want)
+	}
+	if got := read(Locale("ja-JP"), env); got != want {
+		t.Errorf("Locale then Environment = %s, want %s", got, want)
+	}
+	if got, want := read(env), `locale="fr-FR" dark=true drawings=false`; got != want {
+		t.Errorf("Environment reused after Locale = %s, want %s", got, want)
 	}
 }

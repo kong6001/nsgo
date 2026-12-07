@@ -121,11 +121,46 @@ func TestComboboxToggles(t *testing.T) {
 	})
 }
 
+// An option's TestID names its row in a select, popup or sheet, and in a combobox; a select's options without one keep the field's TestID and their index.
+func TestOptionTestIDNamesRows(t *testing.T) {
+	for _, p := range []base.Presentation{base.PresentPopup, base.PresentSheet} {
+		each(t, func(t *testing.T, e core.Environment) {
+			var mode *core.Signal[string]
+			app, _ := start(t, e, func(cx *core.Scope) core.Node {
+				mode = core.NewSignal(cx, "all")
+				return Select[string]{TestID: "mode", Label: "Mode", Presentation: p, Value: mode.Get, OnChange: mode.Set,
+					Options: []Option[string]{{Value: "all", Label: "All"}, {Value: "staged", Label: "Staged", TestID: "mode-staged"}}}
+			})
+			app.Press("id:mode")
+			if !app.Exists("id:mode-0") || app.Exists("id:mode-1") {
+				t.Fatal("rows are not named by their option's TestID or, without one, by index")
+			}
+			app.Press("id:mode-staged")
+			if mode.Get() != "staged" {
+				t.Fatalf("pressing the option's TestID chose %q, want staged", mode.Get())
+			}
+		})
+	}
+	each(t, func(t *testing.T, e core.Environment) {
+		var got []string
+		app, _ := start(t, e, func(*core.Scope) core.Node {
+			options := fruitOptions()
+			options[2].TestID = "fruit-plum"
+			return Combobox[string]{Options: options, Label: "Fruit", OnChange: func(v []string) { got = v }}
+		})
+		app.Press("role:button")
+		app.Press("id:fruit-plum")
+		if len(got) != 1 || got[0] != "plum" {
+			t.Fatalf("pressing the option's TestID chose %v, want [plum]", got)
+		}
+	})
+}
+
 func TestCommandRuns(t *testing.T) {
 	each(t, func(t *testing.T, e core.Environment) {
 		ran := ""
 		app, _ := start(t, e, func(*core.Scope) core.Node {
-			return Command{Label: "Commands", Placeholder: "Find", Empty: "Nothing", Style: core.Style{Height: core.Pt(200)},
+			return Command{Label: "Commands", Placeholder: "Find", EmptyText: "Nothing", Style: core.Style{Height: core.Pt(200)},
 				Items: func() []base.CommandItem {
 					return []base.CommandItem{{ID: "a", Label: "Alpha", Shortcut: "mod+a"}, {ID: "b", Label: "Beta", Keywords: []string{"second"}}}
 				}, OnSelect: func(id string) { ran = id }}
@@ -158,6 +193,46 @@ func TestCommandShowsWhatAnItemSays(t *testing.T) {
 		app.Type("role:textbox", "zz")
 		if !app.Exists("text:No matching commands") {
 			t.Fatal("no words of its own for no matches")
+		}
+	})
+}
+
+func TestCommandDialogTakesTheAppsSlots(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		ran := ""
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			return CommandDialog{Open: func() bool { return true }, Command: Command{OnSelect: func(id string) { ran = id },
+				Items: func() []base.CommandItem {
+					return []base.CommandItem{{ID: "a", Label: "Alpha", Group: "Letters"}, {ID: "b", Label: "Beta", Group: "Letters"}}
+				},
+				Header:       core.Text{Content: "Top"},
+				Footer:       core.Text{Content: "2 results"},
+				SearchSuffix: core.View{TestID: "suffix", Style: core.Style{Width: core.Pt(20), Height: core.Pt(20)}},
+				Empty:        core.Text{Content: "Try another word"},
+				RenderGroup:  func(g base.CommandGroup) core.Node { return core.Text{Content: g.Heading + " (2)"} },
+				RenderItem: func(e base.CommandEntry) core.Node {
+					return core.View{Style: core.Style{Direction: core.Row, FlexGrow: 1}, Children: []core.Node{CommandRow(cx, e), core.Text{Content: "match " + e.ID}}}
+				}}}
+		})
+		app.Settle()
+		for _, want := range []string{"text:Top", "text:2 results", "text:Letters (2)", "text:Alpha", "text:match a", "text:match b"} {
+			app.Find(want)
+		}
+		if app.Find("id:suffix").Frame.Origin.X <= app.Find("role:textbox").Frame.Origin.X {
+			t.Fatal("SearchSuffix is not after the field")
+		}
+		app.Key("down")
+		app.Key("enter")
+		if ran != "b" {
+			t.Fatalf("Return ran %q", ran)
+		}
+		app.Press("role:option Alpha")
+		if ran != "a" {
+			t.Fatalf("the pointer ran %q", ran)
+		}
+		app.Type("role:textbox", "zz")
+		if !app.Exists("text:Try another word") || app.Exists("text:No matching commands") {
+			t.Fatal("Empty does not take the message's place")
 		}
 	})
 }
@@ -213,16 +288,25 @@ func TestCommandDialogFitsTheFieldUntilASearch(t *testing.T) {
 	}
 }
 
+// october is the selector of a day of October 2026 by its label.
+func october(cx *core.Scope) func(int) string {
+	return func(d int) string {
+		return "label:" + locales.CalendarDay(cx, base.NewDate(2026, 10, d, base.TimeOfDay{}))
+	}
+}
+
 func TestCalendarPicksADay(t *testing.T) {
 	each(t, func(t *testing.T, e core.Environment) {
 		var got base.DateValue
-		app, _ := start(t, e, func(*core.Scope) core.Node {
+		var day func(int) string
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			day = october(cx)
 			return Calendar{DefaultValue: base.DateValue{Start: base.NewDate(2026, 10, 9, base.TimeOfDay{})}, OnChange: func(v base.DateValue) { got = v }}
 		})
-		if !app.Exists("label:2026-10-09") || !app.Exists("text:October") && !app.Exists("text:Oct") {
+		if !app.Exists(day(9)) || !app.Exists("text:October") && !app.Exists("text:Oct") {
 			t.Fatal("no October")
 		}
-		app.Press("label:2026-10-15")
+		app.Press(day(15))
 		if d := base.ISODate(got.Start); d != "2026-10-15" {
 			t.Fatalf("picked %q", d)
 		}
@@ -235,20 +319,22 @@ func TestCalendarKeepsItsSize(t *testing.T) {
 	headless(t)
 	february := base.DateValue{Start: base.NewDate(2026, 2, 9, base.TimeOfDay{})}
 	each(t, func(t *testing.T, e core.Environment) {
-		var next string
+		var next, may, march14 string
 		app, _ := start(t, e, func(cx *core.Scope) core.Node {
 			next = "label:" + locales.CalendarNext(cx)
+			may = "label:" + locales.CalendarMonthName(cx, base.NewDate(2026, 5, 1, base.TimeOfDay{}))
+			march14 = "label:" + locales.CalendarDay(cx, base.NewDate(2026, 3, 14, base.TimeOfDay{}))
 			return Calendar{DefaultValue: february, TestID: "calendar"}
 		})
 		was := app.Find("id:calendar").Frame
 		if was.Size.Width != 224 || was.Size.Height != 232 {
 			t.Fatalf("a calendar is %v", was.Size)
 		}
-		if !app.Exists("label:2026-03-14") {
+		if !app.Exists(march14) {
 			t.Fatal("February does not show six weeks")
 		}
 		// Each toggle opens its view, and the first of its label closes it.
-		for _, p := range []string{next, next, next, "label:5", "label:5 >> nth=0", "label:2026", "label:2026 >> nth=0"} {
+		for _, p := range []string{next, next, next, may, may + " >> nth=0", "label:2026", "label:2026 >> nth=0"} {
 			app.Press(p)
 			if now := app.Find("id:calendar").Frame; now != was {
 				t.Fatalf("%v became %v after %s", was, now, p)
@@ -261,14 +347,15 @@ func TestCalendarKeepsItsSize(t *testing.T) {
 func TestDatePickerKeepsItsSize(t *testing.T) {
 	headless(t)
 	each(t, func(t *testing.T, e core.Environment) {
-		var next string
+		var next, may string
 		app, _ := start(t, e, func(cx *core.Scope) core.Node {
 			next = "label:" + locales.CalendarNext(cx)
+			may = "label:" + locales.CalendarMonthName(cx, base.NewDate(2026, 5, 1, base.TimeOfDay{}))
 			return DatePicker{DefaultValue: base.DateValue{Start: base.NewDate(2026, 2, 9, base.TimeOfDay{})}, TestID: "picker", Label: "Date"}
 		})
 		app.Press("id:picker")
 		was := app.Find(next).Frame
-		for _, p := range []string{next, next, next, "label:5"} {
+		for _, p := range []string{next, next, next, may} {
 			app.Press(p)
 			if now := app.Find(next).Frame; now != was {
 				t.Fatalf("%v became %v after %s", was, now, p)
@@ -279,14 +366,16 @@ func TestDatePickerKeepsItsSize(t *testing.T) {
 
 func TestDatePickerShowsWhatItPicked(t *testing.T) {
 	each(t, func(t *testing.T, e core.Environment) {
-		app, _ := start(t, e, func(*core.Scope) core.Node {
+		var day func(int) string
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			day = october(cx)
 			return DatePicker{DefaultValue: base.DateValue{Start: base.NewDate(2026, 10, 9, base.TimeOfDay{})}, Placeholder: "Pick", TestID: "date", Label: "Date"}
 		})
 		if !app.Exists("text:2026-10-09") {
 			t.Fatal("the field does not show its date")
 		}
 		app.Press("id:date")
-		app.Press("label:2026-10-15")
+		app.Press(day(15))
 		if !app.Exists("text:2026-10-15") {
 			t.Fatal("the field does not show the date picked")
 		}

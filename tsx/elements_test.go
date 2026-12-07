@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"image/png"
-	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/dlclark/regexp2/v2"
 	"golang.org/x/image/font/gofont/gomedium"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -520,24 +518,73 @@ mount(() => <Canvas testID="c" style={{ width: 100, height: 50 }} draw={(ctx) =>
 	}
 }
 
+func TestCanvasTextRendering(t *testing.T) {
+	app := run(t, `import { mount, Canvas } from "nsgo";
+mount(() => <Canvas testID="c" style={{ width: 100, height: 50 }} draw={(ctx) => {
+	if (ctx.textRendering !== "auto") throw new Error("text rendering starts auto");
+	ctx.fillText("a", 0, 10);
+	ctx.save();
+	ctx.textRendering = "geometricPrecision";
+	ctx.textRendering = "sharp";
+	if (ctx.textRendering !== "geometricPrecision") throw new Error("an unknown value should be ignored");
+	ctx.fillText("b", 0, 10);
+	ctx.strokeText("c", 0, 10);
+	ctx.restore();
+	if (ctx.textRendering !== "auto") throw new Error("restore should return to auto");
+	ctx.fillText("d", 0, 10);
+}} />);`)
+	var got []core.TextRendering
+	for _, op := range app.Find("id:c").Ops {
+		if op.Kind == driver.DrawFillText || op.Kind == driver.DrawStrokeText {
+			got = append(got, op.TextRendering)
+		}
+	}
+	want := []core.TextRendering{core.TextRenderingAuto, core.TextRenderingGeometricPrecision,
+		core.TextRenderingGeometricPrecision, core.TextRenderingAuto}
+	if !slices.Equal(got, want) {
+		t.Errorf("text rendering = %v, want %v", got, want)
+	}
+}
+
 func TestCanvasRecordsTintedImage(t *testing.T) {
 	app := run(t, `import { mount, Canvas } from "nsgo";
 mount(() => <Canvas testID="canvas" style={{ width: 100, height: 50 }} draw={cx => {
 	cx.drawTintedImage("asset:/sprite.png", "#4080c080", 4, 3, 2, 1, 10, 20, 30, 40);
 	cx.drawImage("asset:/sprite.png", 0, 0);
 }} />);`)
-	ops := app.Find("id:canvas").Ops
+	v := app.Find("id:canvas")
+	ops := v.Ops
 	if len(ops) != 2 {
 		t.Fatalf("recorded %d ops, want two images", len(ops))
 	}
 	tint := ops[0]
-	if tint.Kind != driver.DrawImage || tint.Image == nil || tint.Image.URI != "asset:/sprite.png" ||
+	img := v.Drawing.Image(&tint)
+	if tint.Kind != driver.DrawImage || img == nil || img.URI != "asset:/sprite.png" ||
 		!tint.Tinted || tint.Color != 0x4080c080 || tint.X1 != 4 || tint.Y1 != 3 || tint.X2 != 2 || tint.Y2 != 1 ||
 		tint.X != 10 || tint.Y != 20 || tint.W != 30 || tint.H != 40 {
 		t.Errorf("tinted image recorded as %+v", tint)
 	}
 	if ops[1].Kind != driver.DrawImage || ops[1].Tinted {
 		t.Errorf("next image recorded as %+v", ops[1])
+	}
+}
+
+func TestCanvasNegativeArcSkipsAnimatedBind(t *testing.T) {
+	app := run(t, `import { mount, createAnimatedValue, Canvas } from "nsgo";
+function App() {
+	const animX = createAnimatedValue(15);
+	return <Canvas testID="canvas" style={{ width: 100, height: 50 }} draw={ctx => {
+		ctx.moveTo(10, 20);
+		ctx.arc(animX, 30, -5, 0, Math.PI * 2);
+	}} />;
+}
+mount(App);`)
+	v := app.Find("id:canvas")
+	if len(v.Ops) != 1 || v.Ops[0].Kind != driver.DrawMoveTo {
+		t.Fatalf("ops = %+v, want only DrawMoveTo", v.Ops)
+	}
+	if len(v.Drawing.Slots) != 0 {
+		t.Errorf("slots = %+v, want none bound to preceding MoveTo", v.Drawing.Slots)
 	}
 }
 
@@ -598,6 +645,33 @@ mount(App);`)
 	app.WaitFor("text:data loaded", time.Second)
 	if !app.Exists("text:keys mod+k") {
 		t.Errorf("the binding did not report mod+k: %q", app.Texts())
+	}
+}
+
+func TestMultiStrokeKeymap(t *testing.T) {
+	app := run(t, `import { mount, signal, keymap, Text } from "nsgo";
+function App() {
+	const out = signal(""), label = keymap.label("ctrl+k ctrl+c");
+	const stop = keymap.bind("ctrl+k ctrl+c", (e) => { out.set(out() + e.keystroke + ";"); stop(); });
+	keymap.bind("ctrl+k ctrl+u", (e) => out.set(out() + e.keystroke + ";"));
+	return <>
+		<Text testID="out">{out}</Text>
+		<Text testID="label">{label}</Text>
+	</>;
+}
+mount(App);`)
+	app.Key("ctrl+k")
+	app.Key("ctrl+c")
+	// stop() removed ctrl+k ctrl+c, so pressing it again does nothing while ctrl+k ctrl+u still works.
+	app.Key("ctrl+k")
+	app.Key("ctrl+c")
+	app.Key("ctrl+k")
+	app.Key("ctrl+u")
+	if got := app.Find("id:out").Text; got != "ctrl+k ctrl+c;ctrl+k ctrl+u;" {
+		t.Errorf("out = %q, want %q", got, "ctrl+k ctrl+c;ctrl+k ctrl+u;")
+	}
+	if got := app.Find("id:label").Text; got == "" || !strings.Contains(got, " ") {
+		t.Errorf("label = %q, want space-separated multi-stroke label", got)
 	}
 }
 
@@ -891,7 +965,6 @@ mount(() => <Text testID="a" onPress={() => { call(); new RegExp("(a+)+\\1$").te
 	if loadErr != nil {
 		t.Fatal(loadErr)
 	}
-	before := regexp2.DefaultMatchTimeout
 	started := time.Now()
 	app.Press("id:a")
 	if elapsed := time.Since(started); elapsed > time.Second {
@@ -902,9 +975,6 @@ mount(() => <Text testID="a" onPress={() => { call(); new RegExp("(a+)+\\1$").te
 	}
 	if failed == nil || !strings.Contains(failed.Error(), "time budget") {
 		t.Errorf("the handler ended with %v", failed)
-	}
-	if regexp2.DefaultMatchTimeout != before || before != time.Duration(math.MaxInt64) {
-		t.Errorf("regexp2's default is %v after the calls, %v before", regexp2.DefaultMatchTimeout, before)
 	}
 }
 

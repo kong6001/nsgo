@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"math"
 	"time"
 	"unsafe"
 
@@ -15,17 +14,25 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
+// RenderDrawingAsync renders req off the calling thread and dispatches the result.
+func RenderDrawingAsync(req *driver.RenderDrawingRequest, count uint32, dispatch func(driver.Event)) {
+	if req == nil {
+		dispatch(driver.RenderDrawingResult(count, nil, errors.New("apple: no drawing")))
+		return
+	}
+	go func() {
+		img, err := RenderDrawing(req.Drawing, req.Size, req.Scale)
+		dispatch(driver.RenderDrawingResult(count, img, err))
+	}()
+}
+
 // RenderDrawing plays a recording into owned RGBA pixels without a window.
 // Its synchronous image resolver has no access to the view caches or main queue.
 func RenderDrawing(d *driver.Drawing, size driver.Size, scale float64) (*image.RGBA, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	r := &drawingRenderer{ctx: ctx, images: map[renderImageKey]*loadedImage{}, visiting: map[*driver.OffscreenCanvas]bool{}}
-	defer func() {
-		for _, img := range r.images {
-			Release(img.image)
-		}
-	}()
+	defer r.release()
 	bitmap, width, height, err := r.bitmap(d, size, scale)
 	if err != nil {
 		return nil, err
@@ -47,23 +54,27 @@ type drawingRenderer struct {
 	err      error
 }
 
+// renderImageKey names one image of a render: a source at a ratio, and at the size in points it is drawn at when it names one, so each size has a *loadedImage of its own and per-image state, such as tints and atlas crops, is never shared between sizes or copied (#2807).
 type renderImageKey struct {
 	source string
 	ratio  float64
+	size   driver.Size
+}
+
+// release gives back every image of the render and the tints and atlas crops cached on them.
+func (r *drawingRenderer) release() {
+	for _, img := range r.images {
+		img.release()
+	}
+	clear(r.images)
 }
 
 func (r *drawingRenderer) bitmap(d *driver.Drawing, size driver.Size, scale float64) (uintptr, int, int, error) {
-	if d == nil {
-		return 0, 0, 0, errors.New("apple: no drawing")
+	width, height, err := driver.RenderPixelSize(d, size, scale)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("apple: %w", err)
 	}
-	if len(d.Slots) != 0 || len(d.ViewPaints) != 0 {
-		return 0, 0, 0, errors.New("apple: drawing still depends on a view's animations or paints")
-	}
-	w, h := math.Ceil(float64(size.Width)*scale), math.Ceil(float64(size.Height)*scale)
-	if !(scale > 0) || math.IsInf(scale, 0) || !(w > 0) || !(h > 0) || w*h > maxOffscreenPixels {
-		return 0, 0, 0, errors.New("apple: render size and scale must be finite, positive and at most 16 Mi pixels")
-	}
-	width, height := int(w), int(h)
+	w, h := float64(width), float64(height)
 	const premultipliedLast = 1
 	bitmap := cgOffscreenBitmapCreate(0, uintptr(width), uintptr(height), 8, uintptr(width*4), srgb, premultipliedLast)
 	if bitmap == 0 {
@@ -72,7 +83,7 @@ func (r *drawingRenderer) bitmap(d *driver.Drawing, size driver.Size, scale floa
 	cgContextClearRect(bitmap, Rect(0, 0, w, h))
 	cgContextTranslateCTM(bitmap, 0, h)
 	cgContextScaleCTM(bitmap, scale, -scale)
-	Play(bitmap, d.Ops, CanvasHost{Ratio: scale, BaseUp: true, image: r.image})
+	Play(bitmap, d, d.Ops, CanvasHost{Ratio: scale, BaseUp: true, image: r.image})
 	if r.err != nil {
 		Release(bitmap)
 		return 0, 0, 0, r.err
@@ -85,13 +96,23 @@ func (r *drawingRenderer) image(src driver.ImageSource, ratio float64) *loadedIm
 		return nil
 	}
 	key := renderImageKey{source: src.Key(), ratio: max(ratio, 1)}
+	if src.Size.Width > 0 && src.Size.Height > 0 {
+		key.size = src.Size
+	}
 	if img := r.images[key]; img != nil {
-		// The same resource can be drawn at different logical sizes.
-		copy := *img
-		if src.Size.Width > 0 && src.Size.Height > 0 {
-			copy.points = src.Size
+		return img
+	}
+	if key.size != (driver.Size{}) {
+		// The same resource drawn at another logical size shares its decoded pixels.
+		natural := src
+		natural.Size = driver.Size{}
+		base := r.image(natural, ratio)
+		if base == nil {
+			return nil
 		}
-		return &copy
+		img := &loadedImage{image: Retain(base.image), width: base.width, height: base.height, points: key.size}
+		r.images[key] = img
+		return img
 	}
 	var d decoded
 	if off := src.Offscreen; off != nil {
@@ -130,10 +151,5 @@ func (r *drawingRenderer) image(src driver.ImageSource, ratio float64) *loadedIm
 	}
 	img := &loadedImage{image: d.image, width: d.width, height: d.height, points: d.points}
 	r.images[key] = img
-	if src.Size.Width > 0 && src.Size.Height > 0 {
-		copy := *img
-		copy.points = src.Size
-		return &copy
-	}
 	return img
 }

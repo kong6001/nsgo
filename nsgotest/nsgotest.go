@@ -21,6 +21,8 @@
 //	view:<node>              the view of that node ID, as traces print it
 //	anything else            a test ID, else a label, else a whole text
 //
+// A prefix such as text or state is only special with its colon.
+//
 // label:, text: and a role's name take /regexp/flags, with JavaScript's
 // i, m and s flags. " >> " chains selectors, each part looking inside the
 // views the last matched, and " >> nth=<i>" keeps one match. Matches come
@@ -32,6 +34,7 @@ package nsgotest
 
 import (
 	"fmt"
+	"image"
 	"io"
 	"log"
 	"maps"
@@ -41,6 +44,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,10 +100,15 @@ func UserDirs(dirs map[core.StandardDir]string) Option {
 // UpdaterState supplies the updater snapshot before the first render.
 func UpdaterState(state core.UpdaterState) Option { return func(a *App) { a.updater = state } }
 
-// Environment starts the app in env from its first frame, as a platform reports it before the app mounts: screens have the system header where env has HeaderHeight. Under `nsgo test -target` it pins only the appearance, reduced motion, increased contrast, the login launch reason, the application in front and whether the platform follows it, camera and code scanner availability, and, when set, the locale, text size, device name, device model and vertical bar edge; the OS, the idiom, the safe area and the header heights stay the platform's, so a test of another OS's layout runs headless or on that OS's target.
+// Environment starts the app in env from its first frame. Under `nsgo test -target` it pins appearance, reduced motion, increased contrast, camera, code scanner, camera preview and timed haptic support, thermal state, low-power mode, battery, the login launch reason and frontmost app and its availability, even to zero values. It also pins locale, text size, device name and model, vertical bar edge, network, displays (with DisplayID) and cameras when set. Other fields, such as the OS, idiom, safe area and header heights, stay the platform's.
 func Environment(env driver.Environment) Option {
 	env.AudioPlaybackControls = env.Audio
-	return func(a *App) { a.env = &env }
+	return func(a *App) { a.env, a.envGiven = &env, true }
+}
+
+// Locale starts the app with the system locale (core.Env.Locale) set to tag, a BCP 47 tag such as "zh-CN", and the rest of its environment as it would be otherwise: Environment's when the test passes one, before or after Locale, the defaults when not. On a target it pins only the locale, over Environment's in either order.
+func Locale(tag string) Option {
+	return func(a *App) { a.locale = &tag }
 }
 
 // Idiom starts a headless app with idiom, core.IdiomPhone by default, and the rest of its environment as it would be otherwise: Environment's when the test passes one, before or after Idiom, the defaults when not. IdiomDesktop has what reads Env.Desktop take its desktop path, such as hover tooltips; keyboard focus follows the environment's OS instead. App.SetEnvironment later reports its environment whole, idiom included. Under `nsgo test -target` the platform's idiom stays, as Environment's does.
@@ -107,7 +116,7 @@ func Idiom(idiom driver.Idiom) Option {
 	return func(a *App) { a.idiom = &idiom }
 }
 
-// VerticalBarEdge starts the app with the system's preferred vertical bar edge (core.Env.VerticalBarEdge) set to edge, combining with Environment in any order. On a native target, a non-unspecified edge pins it over the platform's.
+// VerticalBarEdge sets the system's preferred vertical bar edge (core.Env.VerticalBarEdge), taking precedence over Environment in either order. On a target it pins only that edge; VerticalBarUnspecified keeps the platform's edge.
 func VerticalBarEdge(edge driver.VerticalBarEdge) Option {
 	return func(a *App) { a.verticalBarEdge = &edge }
 }
@@ -272,9 +281,10 @@ type App struct {
 	ClipboardItems       []core.ClipboardItem
 	ClipboardChangeCount int64
 	Announced            []string
-	// selectedArea and selectedText remember the active selection area and its plain text set by SelectText or SelectTextRange, for mod+c, mod+a and Escape in headless tests.
+	// selectedArea, selectedText and selectedItem remember the active selection area and its copy payload set by SelectText or SelectTextRange, for mod+c, mod+a and Escape in headless tests.
 	selectedArea driver.NodeID
 	selectedText string
+	selectedItem *driver.ClipboardItem
 	// InputSource is the keyboard input source the app selected, as a
 	// test sees it; inputSourceWas the one that selection replaced.
 	InputSource    string
@@ -335,9 +345,17 @@ type App struct {
 	// picks; with none the user cancels.
 	DirectoryPicks  []DirectoryPick
 	PickDirectories func(r DirectoryPick) []core.Directory
+	// PersistedDirectories holds persisted folders keyed by Directory.Token.
+	// PickDirectories with Persist stores returned directories that have a
+	// Token (or Path, using Path as Token), OpenDirectory looks them up when
+	// the OpenDirectory hook is nil, and ReleaseDirectory deletes them and
+	// records their tokens in ReleasedDirectories.
+	PersistedDirectories map[string]core.Directory
+	OpenDirectory        func(token string) (core.Directory, error)
+	ReleaseDirectory     func(token string) error
+	ReleasedDirectories  []string
 	// Saves are the saves the app asked for, oldest first. SaveFile
 	// answers each with the path the user saves to, where the file is
-
 	// written after any preflight check. An absent answer or "" cancels.
 	Saves            []FileSave
 	SaveFile         func(r FileSave) string
@@ -362,6 +380,10 @@ type App struct {
 	// Shares are the shares the app asked for, oldest first; each sheet
 	// shows.
 	Shares []Share
+	// CaptureSurface answers headless core.Scope.Capture requests with PNG bytes
+	// or an error. target is the captured *View, or nil for the whole surface.
+	// When nil, headless capture answers core.CodeUnavailable.
+	CaptureSurface func(target *View) ([]byte, error)
 	// LookUps are the dictionary panels the app showed (desktop.LookUp), oldest first, where the environment sets CanLookUp.
 	LookUps []LookUp
 	// ReviewRequests counts the in-app store rating prompts the app asked for (core.Scope.RequestReview), where the environment sets CanRequestReview.
@@ -375,7 +397,7 @@ type App struct {
 	InstallPackage  func(path string) error
 	InstallAllowed  bool
 	InstallSettings int
-	// Notifications are the notifications showing, oldest first, one of an ID replacing the one before; Badge is the count on the app's icon. NotificationPermission is what the platform answers whether the app may show them with, the user not asked at first; a request while not asked makes it NotificationAnswer, the user granting it when that is zero. Only a granted app shows them. PendingNotifications are those scheduled for a later time, where the environment says ScheduledNotifications, each At the next time it shows: Advance and FastForward show them as the clock's wall time reaches it, and a repeated one stays for its next time.
+	// Notifications are the notifications showing, oldest first, one of an ID replacing the one before; Badge is the count on the app's icon. NotificationPermission is what the platform answers whether the app may show them with, the user not asked at first; a request while not asked makes it NotificationAnswer, the user granting it when that is zero. Only a granted app shows them. Under `nsgo test -target` the platform answers and shows them, unless the test answers notifications' permission (Permissions): then the model does, as headless, and the platform shows none. PendingNotifications are those scheduled for a later time, where the environment says ScheduledNotifications, each At the next time it shows: Advance and FastForward show them as the clock's wall time reaches it, and a repeated one stays for its next time.
 	Notifications        []core.Notification
 	PendingNotifications []core.Notification
 	Badge                int
@@ -397,7 +419,7 @@ type App struct {
 	AppleSignIns          []AppleSignInRequest
 	AppleSignIn           func(r AppleSignInRequest) (core.AppleCredential, error)
 	AppleCredentialStates map[string]core.AppleCredentialState
-	// Products are what the store sells where the environment says Purchases. PurchaseRequests are the in-app purchase requests the app made, oldest first. PurchaseAnswer answers each purchase with the transaction the user buys, or an error, core.PurchaseCancelled for a user who closes the sheet and core.PurchasePending for one waiting for approval; without it a product among Products is bought and any other fails. A transaction bought joins Unfinished, and Entitlements unless consumable; FinishTransaction takes it out of Unfinished into Finished, by ID, and CurrentEntitlements answers Entitlements. SyncAnswer is what SyncPurchases answers, nil by default. UpdatePurchase delivers a transaction as the store does one made outside the app, and UnfinishedTransactions those the store hands the app as it starts.
+	// Products are what the store sells where the environment says Purchases. PurchaseRequests are the in-app purchase requests the app made, oldest first. PurchaseAnswer answers each purchase with the transaction the user buys, or an error, core.PurchaseCancelled for a user who closes the sheet and core.PurchasePending for one waiting for approval; without it a product among Products is bought and any other fails. A transaction bought joins Unfinished, and Entitlements unless consumable; FinishTransaction takes it out of Unfinished into Finished, by ID, and CurrentEntitlements answers Entitlements. SyncAnswer is what SyncPurchases answers, nil by default; ManageSubscriptionsError answers ManageSubscriptions, nil by default; RefundError fails RequestRefund and otherwise RefundStatus answers it, core.RefundSuccess by default. UpdatePurchase delivers a transaction as the store does one made outside the app, and UnfinishedTransactions those the store hands the app as it starts.
 	Products                 []core.Product
 	PurchaseRequests         []PurchaseRequest
 	PurchaseAnswer           func(r PurchaseRequest) (core.Transaction, error)
@@ -407,9 +429,10 @@ type App struct {
 	SyncAnswer               error
 	ManageSubscriptionsError error
 	RefundStatus             core.RefundStatus
+	RefundError              error
 	// transactions numbers the transactions the model's store makes.
 	transactions int
-	// Permissions is each permission's status as the platform answers it, PermissionNotAsked for one it does not hold; a request while not asked makes it PermissionAnswers' for it, the user granting it when that has none. Start makes both maps. PermissionSettings are the permissions whose settings the app opened, oldest first, and Guide the permission a guide shows, "" for none: GrantPermission and CloseGuide end it.
+	// Permissions is each permission's status as the platform answers it, PermissionNotAsked for one it does not hold; a request while not asked makes it PermissionAnswers' for it, the user granting it when that has none. Start makes both maps. Under `nsgo test -target` the platform answers a permission's requests, asking the user where it does, unless the test answers it: once PermissionAnswers has an answer for it, NotificationAnswer one for notifications, or GrantPermission turned it on, the model answers its requests as headless, from the next step or settle on, and the platform never sees them. PermissionSettings are the permissions whose settings the app opened, oldest first, and Guide the permission a guide shows, "" for none: GrantPermission and CloseGuide end it.
 	Permissions        map[core.Permission]core.PermissionStatus
 	PermissionAnswers  map[core.Permission]core.PermissionStatus
 	PermissionSettings []core.Permission
@@ -472,12 +495,17 @@ type App struct {
 	Menu     []MenuItem
 	DockMenu []MenuItem
 	Window   []WindowRequest
+	// WindowBackground is the color a window's default title bar takes, the opaque color along the top of its content as the window that sent it last shows it, or 0 for the system's colors.
+	WindowBackground core.Color
 
 	// Opened are the surfaces the app opened, oldest first, as it opened them: with a desktop environment its windows, panels and tray views, a window's transparency, shadow and taskbar button among what it asked for, and on Android its overlays.
 	Opened []SurfaceConfig
 	// ImageSizes are the pixel sizes of the images the model's platform
 	// loads, by URI, which answer Scope.ImageSize; others fail to load.
 	ImageSizes map[string]driver.Size
+	// RenderDrawing, when set in a headless test, answers Scope.RenderDrawing
+	// instead of calling Render.
+	RenderDrawing func(d *core.Drawing, size core.Size, scale float64) (*image.RGBA, error)
 	// ImageBytes are the encoded byte sizes of URI images the model's platform loads, by URI or ImageSource.Key, used when modeling SetImageCacheLimit. Inline ImageSource.Data sources automatically count len(Data) bytes.
 	ImageBytes map[string]int64
 	// ImageCacheLimit is the encoded image cache memory budget last set with core.Scope.SetImageCacheLimit, defaulting to core.DefaultImageCacheLimit.
@@ -516,9 +544,12 @@ type App struct {
 	// cloud is the app's isolated in-memory cloud store for package cloud; cloudInit is what CloudAvailable sets before Start.
 	cloud     *memoryCloudStore
 	cloudInit *bool
-	// responseTree is the surface whose batch is being applied, which the platform's answers to what it asked go back to; guideTree the one that asked for the permission guide shown.
+	// responseTree is the surface whose batch is being applied, which the platform's answers to what it asked go back to; guideAnswer answers the permission guide shown, to the surface that asked for it (answerer).
 	responseTree *core.Tree
-	guideTree    *core.Tree
+	guideAnswer  func(driver.Event)
+	// granted are the permissions GrantPermission turned on, which on a target the test answers from then on (target.syncAnswers); notificationPress is how PressNotification reaches the app there, set once the test showed a notification in the platform's place.
+	granted           map[core.Permission]bool
+	notificationPress func(driver.Event)
 	// menus are the application menus the surfaces set, by tree, nil under a target; menuBar is the surface that sent one last, menuTree the one Menu came from, dockTree the one that set DockMenu and popupTree the one that shows PopupMenu, where choosing their items goes.
 	menus map[*core.Tree][]driver.MenuEntry
 	// Menu entries keep the handler IDs used by steps and automation.
@@ -541,7 +572,7 @@ type App struct {
 	LayoutAnimation *driver.LayoutAnimation
 
 	mu    sync.Mutex
-	posts []func()
+	posts []queuedPost
 	// frameWanted is set while the graph waits for a display frame.
 	frameWanted bool
 
@@ -551,15 +582,24 @@ type App struct {
 	anim       *driver.Animator
 	start      time.Time
 	alerts     []driver.AlertConfig
-	rootID     driver.NodeID
-	edits      map[driver.NodeID]uint32
-	env        *driver.Environment
+	// alertsShown are when each alert showed, alongside them: alertCount's count then, which orders the alerts of separate apps, as an agent following several windows lists them.
+	alertsShown []uint64
+	// reported are the counts a live model's next batch gives the alerts it shows, taken as the surface reported the batch (target.observe) rather than as the model applies it, which the agent does surface by surface in no set order.
+	reported []uint64
+	rootID   driver.NodeID
+	edits    map[driver.NodeID]uint32
+	env      *driver.Environment
 	// idiom is the Idiom option's, which a headless start applies over env.
 	idiom *driver.Idiom
 	// verticalBarEdge is the VerticalBarEdge option's, applied over env.
 	verticalBarEdge *driver.VerticalBarEdge
+	// locale is the Locale option's, applied over env.
+	locale *string
+	// envGiven is set by the Environment option: env is then the test's whole, and a headless start keeps the defaults only of an env the other options made.
+	envGiven bool
 	// keyBindings is the keymap as the platform matches it, which Key reads.
 	keyBindings []driver.KeyBinding
+	keyMatcher  driver.KeyMatcher
 	// heldKeys is whether the keymap asked for every key going down and up (driver.MountItem.HeldKeys).
 	heldKeys bool
 	// held are the keys KeyDown holds, by the name the platforms report (KeyEvent.Key).
@@ -576,6 +616,10 @@ type App struct {
 	// blocked is set while the touch responder keeps native drags from
 	// starting (ItemBlockNative).
 	blocked bool
+	// nextFingerID numbers fingers put down by Touch, starting at 1.
+	nextFingerID int
+	// fingers holds the fingers Touch currently has down, in the order they went down.
+	fingers []*finger
 	// hovered are the views the mouse is over, innermost first.
 	hovered []*View
 	// mouse is where it is in the surface; mouseIn says the pointer is inside.
@@ -602,6 +646,9 @@ type App struct {
 	noCaretMoves bool
 	// hotKeyStates are the headless platform's configured registration answers.
 	hotKeyStates map[string]core.HotKeyState
+	// lastInput is when the user last made an input, which SetIdleTime sets; idleTimeSet says it did.
+	lastInput   time.Time
+	idleTimeSet bool
 	// textEngine measures text; core.ApproxTextEngine when nil.
 	textEngine driver.TextEngine
 	// lastPress and lastPressAt are the view pressed last and when;
@@ -682,7 +729,14 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		driver.TraceCauses, devtools.Enabled = true, true
 	}
 	a.stepName = "start"
-	if !onTarget() && a.localServices != nil {
+	if onTarget() {
+		if a.manualFrames {
+			t.Skip("nsgotest: ManualFrames steps the clock, which runs headless only")
+		}
+		a.startTarget(view, fn)
+		return a
+	}
+	if a.localServices != nil {
 		var env driver.Environment
 		if a.env != nil {
 			env = *a.env
@@ -698,12 +752,13 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		env.VerticalBarEdge = *a.verticalBarEdge
 		a.env = &env
 	}
-	if onTarget() && a.manualFrames {
-		t.Skip("nsgotest: ManualFrames steps the clock, which runs headless only")
-	}
-	if onTarget() {
-		a.startTarget(view, fn)
-		return a
+	if a.locale != nil {
+		env := driver.Environment{}
+		if a.env != nil {
+			env = *a.env
+		}
+		env.Locale = *a.locale
+		a.env = &env
 	}
 	if a.idiom != nil {
 		// On a copy, as one Environment option may start other apps too.
@@ -758,12 +813,8 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	a.root = core.NewRoot(core.RootOptions{
 		// Tests check that each commit sends all that changed; a running app the automation follows lays each commit out once, as its users' does.
 		CheckCommits: !automationBuild,
-		Post: func(fn func()) {
-			a.mu.Lock()
-			a.posts = append(a.posts, fn)
-			a.mu.Unlock()
-		},
-		Clock: a.Clock,
+		Post:         a.postFromCaller,
+		Clock:        a.Clock,
 		Report: func(err error) {
 			if a.report != nil {
 				a.report(err)
@@ -801,9 +852,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	a.seed()
 	a.start = a.Clock.Now()
 	a.anim = driver.NewAnimator(func(ev driver.Event) {
-		a.mu.Lock()
-		a.posts = append(a.posts, func() { a.tree.Dispatch(ev) })
-		a.mu.Unlock()
+		a.postTest(func() { a.tree.Dispatch(ev) })
 	})
 	var engine driver.TextEngine = core.ApproxTextEngine{}
 	if a.textEngine != nil {
@@ -818,6 +867,10 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	if a.env != nil {
 		env = *a.env
 	}
+	// Idiom, Locale and the other options that set one part keep the rest as it would be without them.
+	if !a.envGiven {
+		env.CanRenderDrawings = canRenderDrawings()
+	}
 	if !a.noGPU {
 		env.GPU = true
 	} else {
@@ -825,6 +878,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	}
 	a.env = &env
 	env.ClipboardItems = true
+	env.ClipboardFiles = true
 	a.tree.SetEnvironment(env)
 	if desktop {
 		// The app's own surface runs the app's function, as on a desktop; a root view is one showing it as the main view, as nsgo.Run makes it.
@@ -862,7 +916,7 @@ func (a *App) Storage() core.Storage {
 	return a.root.Storage()
 }
 
-// Settle runs what the app's goroutines posted and applies the commits that follow, until nothing is left. On a target it first waits for the engine to hand its pending commits to the platform, then until no batch came and nothing finite animated for 100 ms, checking the engine again before it returns, five seconds at most in all.
+// Settle runs what the app's goroutines posted and applies the commits that follow, until nothing is left. Headless it stops after a bounded number of passes, logging where the busiest poster called from and leaving remaining callbacks queued. On a target it first waits for the engine to hand its pending commits to the platform, then until no batch came and nothing finite animated for 100 ms, checking the engine again before it returns, five seconds at most in all.
 func (a *App) Settle() {
 	if a.owner != nil {
 		a.owner.Settle()
@@ -872,13 +926,24 @@ func (a *App) Settle() {
 		a.target.settle()
 		return
 	}
-	for {
+	var sites map[uintptr]int
+	var busiest uintptr
+	for range settlePassLimit {
 		a.mu.Lock()
 		posts := a.posts
 		a.posts = nil
 		a.mu.Unlock()
-		for _, fn := range posts {
-			fn()
+		for _, post := range posts {
+			if post.pc != 0 {
+				if sites == nil {
+					sites = make(map[uintptr]int)
+				}
+				sites[post.pc]++
+				if sites[post.pc] > sites[busiest] {
+					busiest = post.pc
+				}
+			}
+			post.run()
 		}
 		began := time.Now()
 		var batches int
@@ -951,6 +1016,13 @@ func (a *App) Settle() {
 			}
 		}
 	}
+	a.t.Helper()
+	poster := ""
+	if busiest != 0 {
+		frame, _ := runtime.CallersFrames([]uintptr{busiest}).Next()
+		poster = fmt.Sprintf("; busiest poster: %s:%d (%d callbacks)", frame.File, frame.Line, sites[busiest])
+	}
+	a.t.Logf("nsgotest: Settle reached its %d-pass limit; remaining callbacks stay queued%s", settlePassLimit, poster)
 }
 
 // yieldToPage lets the page's engine run what it queued, as the reactions
@@ -963,13 +1035,12 @@ func (a *App) yieldToPage() bool {
 	return len(a.posts) > 0
 }
 
-// Post runs fn on the app's graph goroutine as the next step or wait settles: the test goroutine headless, the engine goroutine on a target. It is safe to call from any goroutine, fn may read or set the app's signals and post more, and the step settles what they post too. As fn may run off the test goroutine, it takes no steps and does not call t.Fatal or t.FailNow: check what it did after the step.
+// Post runs fn on the app's graph goroutine as the next step or wait settles: the test goroutine headless, the engine goroutine on a target. It is safe to call from any goroutine, fn may read or set the app's signals and post more, and the step processes those posts within its Settle limit. As fn may run off the test goroutine, it takes no steps and does not call t.Fatal or t.FailNow: check what it did after the step.
 func (a *App) Post(fn func()) {
 	if a.owner != nil {
-		a.owner.Post(fn)
-		return
+		a = a.owner
 	}
-	a.postTest(func() { a.postGraph(fn) })
+	a.postFromCaller(func() { a.postGraph(fn) })
 }
 
 // postGraph hands a queued test function to the graph on its owning goroutine.
@@ -981,16 +1052,39 @@ func (a *App) postGraph(fn func()) {
 	fn()
 }
 
+type queuedPost struct {
+	run func()
+	pc  uintptr // return PC of the poster, when recorded headless
+}
+
+// postFromCaller records where Scope.Post, App.Post or Surface.Post was called
+// without collecting stacks in the runtime or resolving source locations on every post.
+func (a *App) postFromCaller(fn func()) {
+	var pc [1]uintptr
+	if a.target == nil {
+		runtime.Callers(3, pc[:]) // skip Callers, postFromCaller and the public Post wrapper
+	}
+	a.enqueuePost(queuedPost{run: fn, pc: pc[0]})
+}
+
 // postTest queues fn to run on the test goroutine as the next step or wait settles, also on a target.
 func (a *App) postTest(fn func()) {
+	a.enqueuePost(queuedPost{run: fn})
+}
+
+func (a *App) enqueuePost(post queuedPost) {
 	a.mu.Lock()
-	a.posts = append(a.posts, fn)
+	a.posts = append(a.posts, post)
 	a.mu.Unlock()
 }
 
 // settleLimit is how long of the clock's time a step waits for the app
 // to be quiet.
 const settleLimit = 2 * time.Second
+
+// A headless Settle gets one pass for each frame in the step's settle budget,
+// without moving the app's clock or depending on how long a commit takes.
+const settlePassLimit = int((settleLimit + driver.FrameInterval - 1) / driver.FrameInterval)
 
 // step starts the step name: the alerts the last one left unanswered get
 // their default answer.
@@ -1000,6 +1094,9 @@ func (a *App) step(format string, args ...any) {
 	if a.owner != nil {
 		a.owner.step(format, args...)
 		return
+	}
+	if a.target != nil {
+		a.target.syncAnswers()
 	}
 	for len(a.alerts) > 0 && !a.pendingAlerts {
 		index, err := defaultAnswer(a.alerts[0])
@@ -1161,11 +1258,16 @@ func (a *App) runFrame() {
 	}
 }
 
-// WaitFor settles until selector matches a view, failing the test after
-// timeout of real time. Use it for work on other goroutines.
+// WaitFor settles until selector matches exactly one visible view and returns it, failing the test after timeout of real time. Use it for work on other goroutines. A selector still matching several views when the time is up fails naming how many and how to narrow it; to wait for any number of matches, use WaitUntil with Exists.
 func (a *App) WaitFor(selector string, timeout time.Duration) *View {
 	a.t.Helper()
-	a.WaitUntil(timeout, func() bool { return len(a.Query(selector)) == 1 })
+	if !a.waitUntil(timeout, func() bool { return len(a.Query(selector)) == 1 }) {
+		if n := len(a.Query(selector)); n > 1 {
+			a.t.Fatalf("nsgotest: %q still matches %d views after %v: WaitFor waits for one, so say which (%q), or look inside a view around it (\"id:list >> %s\")\n%s",
+				selector, n, timeout, selector+" >> nth=0", selector, a.Dump())
+		}
+		a.t.Fatalf("nsgotest: no view matches %q after %v\n%s", selector, timeout, a.Dump())
+	}
 	return a.Find(selector)
 }
 
@@ -1179,6 +1281,14 @@ func (a *App) WaitForGone(selector string, timeout time.Duration) {
 // WaitUntil settles until cond holds, failing the test after timeout of real time. Headless it advances one frame between checks unless ManualFrames was set; on a target it takes a step's frames between checks, moving the clock only while a style transition waits for its OnTransitionEnd.
 func (a *App) WaitUntil(timeout time.Duration, cond func() bool) {
 	a.t.Helper()
+	if !a.waitUntil(timeout, cond) {
+		a.t.Fatalf("nsgotest: the condition did not hold after %v\n%s", timeout, a.Dump())
+	}
+}
+
+// waitUntil is WaitUntil reporting whether cond held before timeout instead of failing, so a caller can say why it did not.
+func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
+	a.t.Helper()
 	deadline := time.Now().Add(timeout)
 	clockApp := a
 	if a.owner != nil {
@@ -1187,7 +1297,7 @@ func (a *App) WaitUntil(timeout time.Duration, cond func() bool) {
 	a.Settle()
 	for !cond() {
 		if time.Now().After(deadline) {
-			a.t.Fatalf("nsgotest: the condition did not hold after %v\n%s", timeout, a.Dump())
+			return false
 		}
 		time.Sleep(time.Millisecond)
 		switch {
@@ -1199,12 +1309,15 @@ func (a *App) WaitUntil(timeout time.Duration, cond func() bool) {
 			a.Settle()
 		}
 	}
+	return true
 }
 
-// surfaceEnv is the app's environment env as the platform reports it to surface: a window or a panel that is transparent reports it, as on a compositing desktop, and a window SetWindowEnvironment changed reports its own state.
+// surfaceEnv is the app's environment env as the platform reports it to surface: a window or a panel that is transparent reports it, as on a compositing desktop, and a window SetWindowEnvironment changed reports its own state. A native window handle is each window's own, so the app's is not every window's: one only SetWindowEnvironment gives.
 func (a *App) surfaceEnv(surface *core.Tree, env driver.Environment) driver.Environment {
 	env.ClipboardItems = true
+	env.ClipboardFiles = true
 	env.WindowTransparent = a.clear[surface.ID()]
+	env.NativeWindow = driver.NativeHandle{}
 	for _, change := range a.own[surface.ID()] {
 		change(&env)
 	}
@@ -1244,12 +1357,14 @@ func (a *App) SetEnvironment(env driver.Environment) {
 	}
 	env.AudioPlaybackControls = env.Audio
 	env.ClipboardItems = true
+	env.ClipboardFiles = true
 	if a.cloud != nil {
 		a.cloud.setAvailable(env.CloudStorage)
 	}
 	if a.appTree != nil {
-		// Every window shares the app's environment, and those it opens later start from it.
+		// Every window shares the app's environment, and those it opens later start from it. The app's own surface is in no window here, as where a platform hides it, so it has no native handle.
 		a.own = nil
+		env.NativeWindow = driver.NativeHandle{}
 		a.appTree.SetEnvironment(env)
 		for _, surface := range a.appTree.Surfaces() {
 			if !surface.Closed() {
@@ -1519,10 +1634,19 @@ func (a *App) Answer(index int) {
 	a.done()
 }
 
+// alertCount counts the alerts every app showed, numbering each as it shows.
+var alertCount atomic.Uint64
+
+// removeAlert removes the alert at i in Alerts, which nothing answers any more.
+func (a *App) removeAlert(i int) {
+	a.alerts = slices.Delete(slices.Clone(a.alerts), i, i+1)
+	a.alertsShown = slices.Delete(slices.Clone(a.alertsShown), i, i+1)
+}
+
 // answerAt chooses the button at index of the alert at i in Alerts, headless on the surface that showed it, as each numbers its alerts itself.
 func (a *App) answerAt(i, index int) {
 	alert := a.alerts[i]
-	a.alerts = slices.Delete(slices.Clone(a.alerts), i, i+1)
+	a.removeAlert(i)
 	if a.target != nil {
 		a.target.answer(alert, index)
 		return

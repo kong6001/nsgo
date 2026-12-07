@@ -30,6 +30,7 @@ type canvasOps struct {
 	keepImage        func(*window, string)
 	releaseImage     func(*window, string)
 	releaseOffscreen func(*window, uint64)
+	renderDrawing    func(*window, uint32, *driver.RenderDrawingRequest)
 	releaseView      func(*view)
 	closeWindow      func(*window)
 }
@@ -59,16 +60,23 @@ type nativeOps struct {
 	closeAll       func(*window)
 }
 
+type gpuOps struct {
+	set   func(*window, *view, driver.GPUViewConfig)
+	close func(*window, *view)
+}
+
 var (
 	shaderOnce sync.Once
 	videoOnce  sync.Once
 	webOnce    sync.Once
+	gpuOnce    sync.Once
 
 	shaders  atomic.Pointer[shaderOps]
 	canvases atomic.Pointer[canvasOps]
 	videos   atomic.Pointer[videoOps]
 	webViews atomic.Pointer[webViewOps]
 	natives  atomic.Pointer[nativeOps]
+	gpus     atomic.Pointer[gpuOps]
 )
 
 func (*window) EnableShaders() {
@@ -113,6 +121,7 @@ func (*window) EnableCanvas() {
 		keepImage:        (*window).keepCanvasImage,
 		releaseImage:     (*window).releaseCanvasImage,
 		releaseOffscreen: (*window).releaseOffscreen,
+		renderDrawing:    (*window).renderDrawing,
 		releaseView: func(v *view) {
 			v.releaseCanvasParts()
 			v.canvas.raster.release()
@@ -219,4 +228,18 @@ func (w *window) focusedWeb() *view {
 		return wh.focused(w)
 	}
 	return nil
+}
+
+func (*window) EnableGPU() {
+	gpuOnce.Do(func() {
+		cbGPURealize = newCallback(gpuRealizeCallback)
+		cbGPUResize = newCallback(gpuResizeCallback)
+		cbGPURender = newCallback(gpuRenderCallback)
+		cbGPUUnrealize = newCallback(gpuUnrealizeCallback)
+		cbGPUFlush = newCallback(gpuFlushCallback)
+		gpus.Store(&gpuOps{
+			set:   (*window).setGPU,
+			close: (*window).closeGPU,
+		})
+	})
 }

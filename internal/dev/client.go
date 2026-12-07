@@ -49,6 +49,7 @@ var start = sync.OnceFunc(func() {
 	if server == "" {
 		return
 	}
+	startDevState(server)
 	if devTrace == "1" {
 		traceTo(server)
 	}
@@ -62,6 +63,7 @@ var start = sync.OnceFunc(func() {
 		startDevOverlay(devHighlight == "1", parseDevLayout(devLayout))
 	}
 	startAutomation(server)
+	startDevReady(server)
 })
 
 // Wrap runs app under nsgo dev: build failures the server reports and the app's own render failures show in an overlay over it, in the language the app shows, and with -trace the server prints each commit. On the web the page is served from the server and shows build failures itself, in the words the app gives it in that language (showPageMessages).
@@ -104,6 +106,7 @@ func WrapApp(app func(*core.Scope)) func(*core.Scope) {
 		return app
 	}
 	Start()
+	go listenDev(server, nil)
 	return func(cx *core.Scope) {
 		cx.OnKeyWith("mod+r", core.KeyOptions{OverModals: true, YieldsToMenu: true, AllSurfaces: true}, reloadFunc(server))
 		app(cx)
@@ -149,11 +152,17 @@ func listenDev(server string, report func(devFailure)) {
 				}
 				switch kind, rest, _ := strings.Cut(data, " "); kind {
 				case "error":
-					if text, err := strconv.Unquote(rest); err == nil {
-						report(devFailure{kind: devBuildFailed, Text: text})
+					if report != nil {
+						if text, err := strconv.Unquote(rest); err == nil {
+							report(devFailure{kind: devBuildFailed, Text: text})
+						}
 					}
 				case "ok":
-					report(devFailure{})
+					if report != nil {
+						report(devFailure{})
+					}
+				case "handoff":
+					go ackHandoff(server, rest)
 				}
 			}
 			resp.Body.Close()
@@ -178,12 +187,12 @@ func devOverlay(cx *core.Scope, f devFailure, dismiss, reload func()) core.Node 
 			Style: core.Style{FlexGrow: 1, Padding: core.Symmetric(48, 24), JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter,
 				Background: core.RGBA(0x111111, 0.6)},
 			Children: []core.Node{core.View{
-				Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(720), MaxHeight: core.Pct(100), FlexShrink: 1, Padding: core.All(20), Gap: 16,
+				Style: core.Style{Width: core.Pct(100), MaxWidth: core.Pt(720), MaxHeight: core.Pct(100), FlexShrink: core.Shrink(1), Padding: core.All(20), Gap: 16,
 					CornerRadius: 12, Background: core.RGB(0x1c1c1c), BorderWidth: 1, BorderColor: core.RGBA(0xffffff, 0.1)},
 				Children: []core.Node{
 					core.Text{ContentFunc: title, Style: core.Style{Color: core.RGB(0xff5c5c), FontSize: 18, FontWeight: core.FontWeightBold}},
-					core.View{Style: core.Style{MaxHeight: core.Pt(360), FlexShrink: 1, CornerRadius: 8, Background: core.RGBA(0x000000, 0.35)},
-						Children: []core.Node{core.Scroll{Style: core.Style{FlexShrink: 1}, Children: []core.Node{
+					core.View{Style: core.Style{MaxHeight: core.Pt(360), FlexShrink: core.Shrink(1), CornerRadius: 8, Background: core.RGBA(0x000000, 0.35)},
+						Children: []core.Node{core.Scroll{Style: core.Style{FlexShrink: core.Shrink(1)}, Children: []core.Node{
 							core.View{Style: core.Style{Padding: core.All(12)}, Children: []core.Node{
 								core.Text{Content: f.Text, Style: core.Style{Color: label.Color, FontSize: 12, FontFamily: core.FontMonospace}},
 							}},

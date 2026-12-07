@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall/js"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -36,6 +37,7 @@ var apple = func() bool {
 func (s *surface) setKeymap(keys []driver.KeyBinding, held, heldMouse bool) {
 	started := held && !s.heldKeys
 	s.keys, s.heldKeys, s.heldMouse = keys, held, heldMouse
+	s.keyMatcher.SetKeymap(keys)
 	if started {
 		s.readKeyboardLayout()
 	}
@@ -135,6 +137,17 @@ func keyModifiers(e js.Value) driver.Modifiers {
 	return driver.Modifiers{Control: e.Get("ctrlKey").Bool(), Alt: e.Get("altKey").Bool(), Shift: e.Get("shiftKey").Bool(), Platform: e.Get("metaKey").Bool()}
 }
 
+// fieldOf returns the input view whose field el is, or nil.
+func (s *surface) fieldOf(el js.Value) *view {
+	if !el.Truthy() {
+		return nil
+	}
+	if v := s.viewOf(el.Get("parentElement")); v != nil && v.kind == driver.KindInput && v.inner.Equal(el) {
+		return v
+	}
+	return nil
+}
+
 // focusKeyDown offers a key going down to the focused view that hears keys (View.OnKeyDown), before the keymap and the view's own keys, and reports whether it consumed the key, which then goes no further in the page. A modifier alone is reported but never consumed, as no binding takes one. Where no such view has the focus and the app asked for every key held (MountItem.HeldKeys), it reports the down with ID 0 and consumes nothing. Either way it records the physical key with the view and the name, which focusKeyUp reports when the key comes up, also for a down the browser calls a repeat, as a key held before the page heard it. It leaves out keys typed while a text input has the focus or an input method composes.
 func (s *surface) focusKeyDown(e js.Value) bool {
 	el := s.doc.Get("activeElement")
@@ -187,7 +200,21 @@ func (s *surface) focusKeyDown(e js.Value) bool {
 		s.engine.Dispatch(ev)
 		return false
 	}
-	if !s.engine.DispatchKeyDown(ev) || modifier {
+	// The browser normally needs the handler's answer in this callback.
+	// If the engine needs IndexedDB, it cannot answer until we return
+	// to the event loop. In that case give the focused view the key.
+	var waiting <-chan struct{}
+	if s.indexedStorage != nil {
+		waiting = s.indexedStorage.waiting()
+	}
+	select {
+	case consumed := <-s.engine.DispatchKeyDownAsync(ev):
+		if !consumed {
+			return false
+		}
+	case <-waiting:
+	}
+	if modifier {
 		return false
 	}
 	e.Call("preventDefault")
@@ -212,6 +239,9 @@ func (s *surface) focusKeyUp(e js.Value) {
 
 // releaseKeys reports the keys focusKeyDown recorded coming up, with mods held, and forgets them, as when the page loses the focus and hears no more ups. With modifiers false it leaves the modifier keys recorded, whose own ups the page still hears.
 func (s *surface) releaseKeys(mods driver.Modifiers, modifiers bool) {
+	if modifiers {
+		s.keyMatcher.Reset()
+	}
 	for _, code := range slices.Sorted(maps.Keys(s.keysHeld)) {
 		held := s.keysHeld[code]
 		if !modifiers && modifierName(held.name) {
@@ -235,7 +265,11 @@ func modifierName(name string) bool {
 // with "mod" or with the literal modifier, and reports it, as
 // driver.FindKey decides for the focused element and a held key.
 func (s *surface) shortcut(e js.Value) {
-	if len(s.keys) == 0 || len(s.alerts) > 0 || e.Get("isComposing").Bool() {
+	if e.Get("isComposing").Bool() {
+		s.keyMatcher.Reset()
+		return
+	}
+	if len(s.keys) == 0 || len(s.alerts) > 0 {
 		return
 	}
 	name := keyName(e)
@@ -262,7 +296,7 @@ func (s *surface) shortcut(e js.Value) {
 	case !apple && ctrl:
 		names = append([]string{join(true, false, alt, shift, meta)}, names...)
 	}
-	id, consumed := driver.FindKey(s.keys, names, s.focusKeyUse(), e.Get("repeat").Bool())
+	id, consumed := s.keyMatcher.Match(names, s.focusKeyUse(), e.Get("repeat").Bool(), time.Now())
 	if !consumed {
 		return
 	}

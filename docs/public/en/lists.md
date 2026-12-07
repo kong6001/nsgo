@@ -50,7 +50,7 @@ core.List{
 }
 ```
 
-`Row` runs once per recycled cell and updates `r.Index()` when that cell is reused for another row, so read `r.Index()` and item signals inside reactive functions (`ContentFunc`, `StyleFunc`, `NewMemo`) rather than capturing a one-time value while building the row. Idle cells are parked so their computations wait until the cell is bound to a live row again.
+`Row` runs once per recycled cell and updates `r.Index()` when that cell is reused for another row, so read `r.Index()` and item signals inside reactive functions (`ContentFunc`, `StyleFunc`, `NewMemo`) rather than capturing a one-time value while building the row. Idle cells are parked so their computations wait until the cell is bound to a live row again. A parked cell's `Cleanup`s do not run, so what its row registered outside the cell stays: `cx.Spare()`, read from outside, reports that the cell went spare, for a group the row joined to leave it out until the cell shows a row again.
 
 `Header`, `Footer`, `Empty` and `Separator` hold the content around and between rows. `NumColumns` places rows side by side, `Gap` and `ColumnGap` separate them, and `Horizontal` scrolls across. `StickyHeaderIndices` pins those rows to the start of the viewport until the next one pushes them out, and `StickyHeaderOffset` keeps a header above them clear.
 

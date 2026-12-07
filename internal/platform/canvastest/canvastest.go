@@ -139,6 +139,18 @@ func Samples(text driver.TextEngine, logo []byte) []*Sample {
 	}})
 
 	d = driver.NewDrawing(text)
+	d.SetFillColor(driver.RGB(0x0000ff)).BeginPath().
+		Ellipse(16, 16, 8, 5).Ellipse(44, 16, -8, 5).Ellipse(72, 16, 8, -5).
+		Arc(100, 16, -8, 0, 2*math.Pi, false).Fill()
+	p := (&driver.Path{}).Ellipse(16, 42, 8, 5).Ellipse(44, 42, -8, 5).Ellipse(72, 42, 8, -5).
+		Arc(100, 42, -8, 0, 2*math.Pi, false)
+	d.FillPath(p, driver.NonZero)
+	out = append(out, &Sample{Name: "negative-radii", Width: 116, Height: 58, Drawing: d, Probes: []Probe{
+		pt(16, 16, "valid drawing ellipse", blue), pt(16, 42, "valid path ellipse", blue),
+		{X: 30, Y: 7, W: 82, H: 45, What: "negative radii draw nothing", OK: white, All: true},
+	}})
+
+	d = driver.NewDrawing(text)
 	d.SetStrokeColor(driver.RGB(0)).SetLineWidth(2)
 	d.BeginPath().LineTo(10, 10).LineTo(90, 10).Stroke()
 	d.BeginPath().MoveTo(10, 40).QuadTo(50, 80, 90, 40).Stroke()
@@ -239,12 +251,17 @@ func Split(text driver.TextEngine) []*Sample {
 
 // Differ counts the pixels of a and b that differ by more than
 // anti-aliasing may, and returns the first.
-func Differ(a, b *image.RGBA) (int, image.Point) {
+func Differ(a, b *image.RGBA) (int, image.Point) { return DifferBy(a, b, 3) }
+
+// DifferBy counts the pixels of a and b with a channel that differs by
+// more than tolerance, and returns the first.
+func DifferBy(a, b *image.RGBA, tolerance uint8) (int, image.Point) {
+	off := func(c, d uint8) bool { return int(c) > int(d)+int(tolerance) || int(d) > int(c)+int(tolerance) }
 	n, first := 0, image.Point{}
 	for y := a.Rect.Min.Y; y < a.Rect.Max.Y; y++ {
 		for x := a.Rect.Min.X; x < a.Rect.Max.X; x++ {
 			c, d := a.RGBAAt(x, y), b.RGBAAt(x, y)
-			if far(c.R, d.R) || far(c.G, d.G) || far(c.B, d.B) || far(c.A, d.A) {
+			if off(c.R, d.R) || off(c.G, d.G) || off(c.B, d.B) || off(c.A, d.A) {
 				if n == 0 {
 					first = image.Pt(x, y)
 				}

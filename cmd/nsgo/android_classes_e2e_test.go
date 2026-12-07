@@ -47,17 +47,53 @@ func TestAndroidNativePackagedView(t *testing.T) {
 	if err := d.run(ctx, "shell", "am", "start", "-W", "-n", p.ID+androidComponent); err != nil {
 		t.Fatal(err)
 	}
-	wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+	// A cold emulator draws the packaged view slowly: wait up to 45 seconds,
+	// and keep the last UI tree for the failure message.
+	wait, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	var lastUI string
 	for wait.Err() == nil {
 		if _, err := d.output(wait, "shell", "uiautomator", "dump", tree); err == nil {
 			ui, err := d.output(wait, "shell", "cat", tree)
-			if err == nil && strings.Contains(ui, `package="`+p.ID+`"`) &&
-				strings.Contains(ui, `text="Android view: Packaged DEX"`) {
-				return
+			if err == nil {
+				lastUI = ui
+				if strings.Contains(ui, `package="`+p.ID+`"`) &&
+					strings.Contains(ui, `text="Android view: Packaged DEX"`) {
+					return
+				}
+				if androidErrorDialogShows(ui) {
+					break
+				}
 			}
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	t.Fatal("the packaged Android view did not show the caption from its Java setter")
+	logCtx, cancelLog := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelLog()
+	logcat, _ := d.output(logCtx, "logcat", "-d", "-v", "brief", "-s", "nsgo:V", "AndroidRuntime:E", "libc:F", "DEBUG:F")
+	if androidErrorDialogShows(lastUI) {
+		t.Fatalf("a system error dialog covered the packaged Android view\nlast UI tree:\n%s\nlogcat:\n%s", lastUI, logcat)
+	}
+	t.Fatalf("the packaged Android view did not show the caption from its Java setter\nlast UI tree:\n%s\nlogcat:\n%s", lastUI, logcat)
+}
+
+// androidErrorDialog is the resource ID prefix of Android's system error
+// dialogs, such as "Pixel Launcher isn't responding". The dialog hides the view
+// under test and stays until it is dismissed, so waiting cannot show the view.
+const androidErrorDialog = "android:id/aerr_"
+
+// androidErrorDialogShows reports whether a uiautomator dump holds a system
+// error dialog that hides the view under test.
+func androidErrorDialogShows(ui string) bool {
+	return strings.Contains(ui, androidErrorDialog)
+}
+
+func TestAndroidErrorDialogShows(t *testing.T) {
+	dialog := `<node text="Pixel Launcher isn't responding" resource-id="android:id/alertTitle" /><node text="Close app" resource-id="android:id/aerr_close" />`
+	if !androidErrorDialogShows(dialog) {
+		t.Fatal("a system error dialog was not recognized")
+	}
+	if androidErrorDialogShows(`<node package="dev.nsgo.test" text="Android view: Packaged DEX" />`) {
+		t.Fatal("a view without a system error dialog was taken for one")
+	}
 }

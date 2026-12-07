@@ -12,8 +12,8 @@ func parseCommand(fs *flag.FlagSet, args []string, paths int) error {
 		return err
 	}
 	if paths < 0 {
-		dir, rest := splitTestArgs(fs.Args())
-		if err := misplacedFlags(fs, dir, rest, goTestOwnFlags); err != nil {
+		patterns, rest := splitTestArgs(fs.Args())
+		if err := misplacedFlags(fs, patterns, rest, goTestOwnFlags); err != nil {
 			return err
 		}
 		return testPathError(rest)
@@ -22,26 +22,35 @@ func parseCommand(fs *flag.FlagSet, args []string, paths int) error {
 		return nil
 	}
 	if paths > 0 {
-		if err := misplacedFlags(fs, fs.Arg(0), fs.Args()[paths:], nil); err != nil {
+		// The positional arguments are those before the first flag left after them, up to paths of them.
+		n := 0
+		for n < paths && !strings.HasPrefix(fs.Arg(n), "-") {
+			n++
+		}
+		if err := misplacedFlags(fs, fs.Args()[:n], fs.Args()[n:], nil); err != nil {
 			return err
 		}
-		return fmt.Errorf("%s: takes one path, not %q as well", fs.Name(), fs.Arg(paths))
+		if paths == 1 {
+			return fmt.Errorf("%s: takes one path, not %q as well", fs.Name(), fs.Arg(paths))
+		}
+		return fmt.Errorf("%s: takes at most %d arguments, not %q as well", fs.Name(), paths, fs.Arg(paths))
 	}
 	return fmt.Errorf("%s: takes no positional arguments, got %q", fs.Name(), fs.Arg(0))
 }
 
+// testPathError refuses a package among the flags a run forwards: patterns go before the first flag, as go test's do.
 func testPathError(args []string) error {
 	if packages := packageArgs(args); len(packages) > 0 {
-		return fmt.Errorf("test: takes one directory, not %q as well; test their common parent or one directory at a time, and pass only go test flags after --", packages[0])
+		return fmt.Errorf("test: takes package patterns before its flags, not %q after them", packages[0])
 	}
 	return nil
 }
 
-// goTestOwnFlags are test's flags that go test defines too. After the directory they are go test's: headless runs forward them, and a target run refuses them in parseTargetTestFlags with its own hint.
-var goTestOwnFlags = map[string]bool{"run": true, "timeout": true, "bench": true, "trace": true, "ldflags": true}
+// goTestOwnFlags are test's flags that go test defines too. After the directory they are go test's: headless runs forward them, and a target run handles or refuses them in parseTargetTestFlags.
+var goTestOwnFlags = map[string]bool{"run": true, "timeout": true, "bench": true, "failfast": true, "trace": true, "ldflags": true}
 
-// misplacedFlags refuses one of the command's own flags written after its path, unless forwarded names it as an argument the command hands on.
-func misplacedFlags(fs *flag.FlagSet, dir string, args []string, forwarded map[string]bool) error {
+// misplacedFlags refuses one of the command's own flags written after its path or patterns, unless forwarded names it as an argument the command hands on.
+func misplacedFlags(fs *flag.FlagSet, paths, args []string, forwarded map[string]bool) error {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "-args" || a == "--args" || a == "--" {
@@ -61,10 +70,14 @@ func misplacedFlags(fs *flag.FlagSet, dir string, args []string, forwarded map[s
 					option += " " + fmt.Sprintf("%q", args[i+1])
 				}
 			}
-			if dir == "" {
-				dir = "."
+			if len(paths) == 0 {
+				paths = []string{"."}
 			}
-			return fmt.Errorf("%s: flags go before the directory: %s %s %s %q", fs.Name(), nsgoCommand(), fs.Name(), option, dir)
+			quoted := make([]string, len(paths))
+			for j, p := range paths {
+				quoted[j] = fmt.Sprintf("%q", p)
+			}
+			return fmt.Errorf("%s: flags go before the directory: %s %s %s %s", fs.Name(), nsgoCommand(), fs.Name(), option, strings.Join(quoted, " "))
 		}
 		if !hasValue && !goTestBoolFlags[name] && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 			i++

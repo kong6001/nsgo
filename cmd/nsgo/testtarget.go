@@ -53,6 +53,9 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	if err != nil {
 		return err
 	}
+	if opts.failfast {
+		flags = withTargetFailFast(flags)
+	}
 	if flags.count <= 0 {
 		plain("no tests run (-count=%d)", flags.count)
 		return (&testRun{out: os.Stderr}).finish(opts, nil)
@@ -134,8 +137,7 @@ tests:
 			code, err := runner.run(tctx, args, env, w)
 			timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded)
 			cancel()
-			var lost *targetDeviceLostError
-			if errors.As(err, &lost) {
+			if _, ok := errors.AsType[*targetDeviceLostError](err); ok {
 				// The tests that ran still get their summary and JUnit report; the rest did not run.
 				return errors.Join(err, r.finish(opts, nil))
 			}
@@ -159,7 +161,7 @@ tests:
 			r.results = append(r.results, t)
 			r.print(t)
 			for _, s := range saved {
-				fmt.Fprintf(r.out, "%s  → %s\n", margin, rel(s))
+				io.WriteString(r.out, formatSavedScreenshot(s))
 			}
 			if flags.failfast && t.Status == "fail" {
 				break tests
@@ -167,6 +169,20 @@ tests:
 		}
 	}
 	return r.finish(opts, nil)
+}
+
+// withTargetFailFast enables fail-fast both between target test invocations and inside the test process itself, so library repetitions and sibling subtests stop at the first failure too.
+func withTargetFailFast(flags targetTestFlags) targetTestFlags {
+	flags.failfast = true
+	flags.args = slices.Clone(flags.args)
+	for i, arg := range flags.args {
+		if strings.HasPrefix(arg, "-test.failfast=") {
+			flags.args[i] = "-test.failfast=true"
+			return flags
+		}
+	}
+	flags.args = append(flags.args, "-test.failfast=true")
+	return flags
 }
 
 // needsTestHost reports whether target runs a test only through the platform's test host, which nsgotest.Main starts: Android's runtime reads its protocol from the test process's standard output, where go test would otherwise write its own lines, and the tool reads the test's output and exit code on Android and an iPhone between the marks the host writes (readMarkedRun).
@@ -212,7 +228,7 @@ func linksPlatform(ctx context.Context, p *project, target string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	for _, dep := range strings.Fields(string(out)) {
+	for dep := range strings.FieldsSeq(string(out)) {
 		if dep == "github.com/nsgo-dev/nsgo" || slices.Contains(hostBackends, dep) {
 			return true, nil
 		}
@@ -220,17 +236,18 @@ func linksPlatform(ctx context.Context, p *project, target string) (bool, error)
 	return false, nil
 }
 
-// hostBackends are the backends that register their platform's test host (internal/testhost.Register) when built with the nsgotest tag.
+// hostBackends are the backends that register their platform's test host
+// (internal/testhost.Register) in init when built with the nsgotest tag.
+// Linux and Windows register theirs from internal/backend instead because
+// nsgotest imports them for windowless rendering and text measurement.
 var hostBackends = []string{
 	"github.com/nsgo-dev/nsgo/internal/platform/android",
 	"github.com/nsgo-dev/nsgo/internal/platform/harmonyos",
 	"github.com/nsgo-dev/nsgo/internal/platform/ios",
-	"github.com/nsgo-dev/nsgo/internal/platform/linux",
 	"github.com/nsgo-dev/nsgo/internal/platform/macos",
 	"github.com/nsgo-dev/nsgo/internal/platform/tui",
 	"github.com/nsgo-dev/nsgo/internal/platform/watchos",
 	"github.com/nsgo-dev/nsgo/internal/platform/web",
-	"github.com/nsgo-dev/nsgo/internal/platform/windows",
 }
 
 // goListFor runs go list with args on the package as target's test build
@@ -301,7 +318,7 @@ func listTests(ctx context.Context, p *project, target, run string, extra ...str
 		return nil, fmt.Errorf("go test -list: %w\n%s%s", err, out, stderr.Bytes())
 	}
 	var names []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if strings.HasPrefix(line, "Test") || strings.HasPrefix(line, "Example") {
 			names = append(names, strings.TrimSpace(line))
 		}
@@ -457,8 +474,21 @@ func isTestName(name string) bool {
 	return rest == "" || !unicode.IsLower(r)
 }
 
+// savedScreenshot is a screenshot saved from a target test run.
+type savedScreenshot struct {
+	path     string
+	fallback bool
+}
+
+func formatSavedScreenshot(s savedScreenshot) string {
+	if s.fallback {
+		return fmt.Sprintf("%s  → %s (fallback)\n", margin, rel(s.path))
+	}
+	return fmt.Sprintf("%s  → %s\n", margin, rel(s.path))
+}
+
 // targetResult turns one test process's output into its result and saves the screenshots it carries in dir, returning the files written.
-func targetResult(name string, depth int, out string, code int, runErr error, dir string, seen map[string]bool) (*testResult, []string) {
+func targetResult(name string, depth int, out string, code int, runErr error, dir string, seen map[string]bool) (*testResult, []savedScreenshot) {
 	text, saved, saveErr := saveScreenshots(out, dir, seen)
 	t := parseTestOutput(name, depth, text, code, runErr)
 	// A screenshot the tool cannot save, as one whose path an earlier one took, fails its test, and the run goes on.
@@ -484,7 +514,7 @@ func parseTestOutput(name string, depth int, out string, code int, runErr error)
 	outputs := map[string]string{}
 	current := ""
 	var subtests []string
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		// Each of Go's own lines, RUN, PAUSE, CONT, NAME and the rest, names the test the lines after it belong to, as its verbose printer tracks it.
 		if fields := strings.Fields(line); len(fields) >= 3 && fields[0] == "===" {
 			current = fields[2]
@@ -557,21 +587,22 @@ func parseTestOutput(name string, depth int, out string, code int, runErr error)
 	return t
 }
 
-// screenshotLine is how nsgotest hands the tool a screenshot: its encoded name, the chunk's number and count, the PNG's length and CRC-32, then the PNG in base64, in chunks a device's log keeps whole.
-var screenshotLine = regexp.MustCompile(`nsgo-screenshot (\S+) (\d+)/(\d+) (\d+):([0-9a-f]{8}) (\S*)`)
+// screenshotLine is how nsgotest hands the tool a screenshot: its encoded name, the chunk's number and count, the PNG's length and CRC-32 (with optional :fallback when taken through a degraded capture path), then the PNG in base64, in chunks a device's log keeps whole.
+var screenshotLine = regexp.MustCompile(`nsgo-screenshot (\S+) (\d+)/(\d+) (\d+):([0-9a-f]{8})(?::(fallback))? (\S*)`)
 
 // saveScreenshots saves the screenshots out carries in dir and returns out without them, the files written and an error for each shot whose chunks are missing, repeated, inconsistent or do not add up to the PNG they declare, or whose path is invalid, taken before or cannot be written, which it skips.
-func saveScreenshots(out, dir string, seen map[string]bool) (string, []string, error) {
+func saveScreenshots(out, dir string, seen map[string]bool) (string, []savedScreenshot, error) {
 	var kept strings.Builder
 	// Each Screenshot call is a shot of its own, so a name taken twice in one process is a duplicate rather than one image's chunks overwritten.
 	type shot struct {
 		name  string
 		total int
 		// sum is the PNG's length and CRC-32 as its first chunk declares them.
-		sum   string
-		parts []string
-		got   []bool
-		errs  []error
+		sum      string
+		fallback bool
+		parts    []string
+		got      []bool
+		errs     []error
 	}
 	var shots []*shot
 	current := map[string]*shot{}
@@ -585,8 +616,8 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []string, e
 			continue
 		}
 		name := m[1]
-		if strings.HasPrefix(name, "~") {
-			decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(name, "~"))
+		if after, ok := strings.CutPrefix(name, "~"); ok {
+			decoded, err := base64.RawURLEncoding.DecodeString(after)
 			if err != nil {
 				kept.WriteString("screenshot: invalid name encoding\n")
 				continue
@@ -595,10 +626,11 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []string, e
 		}
 		i, iErr := strconv.Atoi(m[2])
 		n, nErr := strconv.Atoi(m[3])
+		fallback := m[6] == "fallback"
 		// A first chunk starts a new shot of the name.
 		s := current[name]
 		if s == nil || i == 1 {
-			s = &shot{name: name, total: n, sum: m[4] + ":" + m[5]}
+			s = &shot{name: name, total: n, sum: m[4] + ":" + m[5], fallback: fallback}
 			if n > 0 {
 				s.parts = make([]string, n)
 				s.got = make([]bool, n)
@@ -610,7 +642,7 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []string, e
 			s.errs = append(s.errs, fmt.Errorf("screenshot %q: invalid chunk %q/%q", name, m[2], m[3]))
 			continue
 		}
-		if n != s.total || m[4]+":"+m[5] != s.sum {
+		if n != s.total || m[4]+":"+m[5] != s.sum || fallback != s.fallback {
 			s.errs = append(s.errs, fmt.Errorf("screenshot %q: chunk %d declares %d parts of %s, want %d of %s", name, i, n, m[4]+":"+m[5], s.total, s.sum))
 			continue
 		}
@@ -619,13 +651,13 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []string, e
 				s.errs = append(s.errs, fmt.Errorf("screenshot %q: chunk %d was repeated", name, i))
 				continue
 			}
-			s.parts[i-1] = m[6]
+			s.parts[i-1] = m[7]
 			s.got[i-1] = true
 		} else {
 			s.errs = append(s.errs, fmt.Errorf("screenshot %q: chunk %d is outside 1/%d", name, i, s.total))
 		}
 	}
-	var saved []string
+	var saved []savedScreenshot
 	var errs []error
 	for _, s := range shots {
 		name := s.name
@@ -676,7 +708,7 @@ func saveScreenshots(out, dir string, seen map[string]bool) (string, []string, e
 			errs = append(errs, fmt.Errorf("screenshot %q: %w", name, err))
 			continue
 		}
-		saved = append(saved, path)
+		saved = append(saved, savedScreenshot{path: path, fallback: s.fallback})
 	}
 	return kept.String(), saved, errors.Join(errs...)
 }
@@ -696,12 +728,7 @@ func sameFileAsSeen(path string, seen map[string]bool) bool {
 }
 
 func screenshotPathHasParent(name string) bool {
-	for _, part := range strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }) {
-		if part == ".." {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }), "..")
 }
 
 // targetFor builds the tests as opts.target's package and returns how to

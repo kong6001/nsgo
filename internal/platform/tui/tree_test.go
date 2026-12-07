@@ -63,6 +63,7 @@ func TestCellFocusKeymapAndDisabledControls(t *testing.T) {
 		t.Fatal("first Tab did not focus editor")
 	}
 	tr.keys = []driver.KeyBinding{{Key: "enter", ID: 7, Yields: driver.KeyUsePress}, {Key: "mod+k", ID: 9, InText: true}}
+	tr.keyMatcher.SetKeymap(tr.keys)
 	tr.key("k", "k", driver.Modifiers{Control: true}, false)
 	if last := (*events)[len(*events)-1]; last.Kind != driver.EventKey || last.Count != 9 {
 		t.Fatalf("Control mod binding: %+v", last)
@@ -76,6 +77,7 @@ func TestCellFocusKeymapAndDisabledControls(t *testing.T) {
 		t.Fatalf("KeyAuto did not yield to button: %+v", last)
 	}
 	tr.keys = append(tr.keys, driver.KeyBinding{Key: "enter", ID: 10})
+	tr.keyMatcher.SetKeymap(tr.keys)
 	tr.key("enter", "", driver.Modifiers{}, false)
 	if last := (*events)[len(*events)-1]; last.Kind != driver.EventKey || last.Count != 10 {
 		t.Fatalf("KeyAlways did not win: %+v", last)
@@ -89,6 +91,19 @@ func TestCellFocusKeymapAndDisabledControls(t *testing.T) {
 	tr.replace(tr.views[2], "bad")
 	if tr.views[2].value != "" {
 		t.Fatal("readonly field changed")
+	}
+	// Multi-stroke sequence works in the TUI backend.
+	tr.keys = []driver.KeyBinding{{Key: "ctrl+k ctrl+c", ID: 11, InText: true}}
+	tr.keyMatcher.SetKeymap(tr.keys)
+	before := len(*events)
+	if !tr.key("k", "k", driver.Modifiers{Control: true}, false) || len(*events) != before {
+		t.Fatalf("first stroke should be consumed without dispatching: events=%+v", (*events)[before:])
+	}
+	if !tr.key("c", "c", driver.Modifiers{Control: true}, false) {
+		t.Fatal("second stroke not consumed")
+	}
+	if last := (*events)[len(*events)-1]; last.Kind != driver.EventKey || last.Count != 11 {
+		t.Fatalf("second stroke event = %+v, want EventKey 11", last)
 	}
 }
 
@@ -201,5 +216,28 @@ func TestCellRenderWideClippingAndReordering(t *testing.T) {
 	tr.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{{Kind: driver.ItemDelete, ID: 4}, {Kind: driver.ItemCreate, ID: 4, View: driver.KindView}}})
 	if tr.views[4].text != nil || tr.views[4].parent != nil {
 		t.Fatal("recycled node retained text or parent")
+	}
+}
+
+func TestCellAnimationReadsReportZero(t *testing.T) {
+	tr, events := fixture()
+	*events = nil
+	tr.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{{
+		Kind: driver.ItemAnimation,
+		Animation: []driver.AnimationOp{
+			{Kind: driver.AnimCreateValue, Node: 1, Value: 100},
+			{Kind: driver.AnimRead, Node: 1, ID: 7},
+			{Kind: driver.AnimSet, Node: 1, Value: 40},
+			{Kind: driver.AnimRead, Node: 1, ID: 8},
+		},
+	}}})
+	if len(*events) != 2 {
+		t.Fatalf("animation read events = %+v, want 2", *events)
+	}
+	for i, wantID := range []uint32{7, 8} {
+		ev := (*events)[i]
+		if ev.Kind != driver.EventAnimation || ev.Count != wantID || ev.Value != 0 || !ev.Finished {
+			t.Fatalf("event[%d] = %+v, want finished zero EventAnimation for ID %d", i, ev, wantID)
+		}
 	}
 }

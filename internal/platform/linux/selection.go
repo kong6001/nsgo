@@ -34,7 +34,7 @@ func (w *window) areaAt(p driver.Point) *view {
 		case v.kind == driver.KindInput || v.kind == driver.KindWeb || v.native != nil:
 			return textselect.Keeps
 		case v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
-			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan):
+			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) || v.dragsFiles():
 			return textselect.Keeps
 		case v.props.SelectionArea:
 			return textselect.Area
@@ -180,6 +180,9 @@ func (w *window) selectionEdit(role driver.MenuRole) bool {
 		return false
 	case role == driver.MenuCopy && !sl.Model.IsEmpty():
 		w.listSelection()
+		if item, ok := sl.Model.ClipboardItem(sl); ok && w.setClipboardItem(item) {
+			return true
+		}
 		w.setClipboard(sl.Model.Text(sl))
 	case role == driver.MenuSelectAll:
 		w.listSelection()

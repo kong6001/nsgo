@@ -30,7 +30,8 @@ import (
 // buildAll writes one directory per target: <output>/<name>-<version>-<target>.
 func buildAll(ctx context.Context, p *project) error {
 	p.Release = true
-	p.packageLicenses = !p.Build.embed
+	p.buildReleaseTags = p.buildReleaseTags || p.channel() == channelStore || p.channel() == channelSteam
+	p.packageLicenses = !p.buildEmbed
 	if err := p.readReleaseNotes(); err != nil {
 		return err
 	}
@@ -41,7 +42,7 @@ func buildAll(ctx context.Context, p *project) error {
 	if err := p.checkSteamTargets(buildTargets); err != nil {
 		return err
 	}
-	if p.Build.embed {
+	if p.buildEmbed {
 		if buildTargets, err = embedOnly(buildTargets); err != nil {
 			return err
 		}
@@ -57,7 +58,7 @@ func buildAll(ctx context.Context, p *project) error {
 	}
 	started := time.Now()
 	header(p.Name, p.Version, strings.Join(buildTargets, ", "))
-	if p.Build.all {
+	if p.buildAll {
 		// Say what all left out that the build does not add.
 		var out []string
 		if !slices.Contains(buildTargets, "android_x64") && !slices.Contains(buildTargets, "android_universal") {
@@ -65,6 +66,9 @@ func buildAll(ctx context.Context, p *project) error {
 		}
 		if !slices.ContainsFunc(buildTargets, func(t string) bool { return strings.HasPrefix(t, "miniprogram_") }) {
 			out = append(out, "the mini programs, which take Go apps of 2 MB (miniprogram)")
+		}
+		if !slices.ContainsFunc(buildTargets, func(t string) bool { return strings.HasPrefix(t, "minigame_") }) {
+			out = append(out, "the mini games, whose main package holds 4 MB and whole game 30 MB on WeChat or 20 MB on Douyin (minigame)")
 		}
 		if len(out) > 0 {
 			detail("all leaves out %s", strings.Join(out, " and "))
@@ -76,7 +80,7 @@ func buildAll(ctx context.Context, p *project) error {
 	if err := p.checkSigningWindows(buildTargets); err != nil {
 		return err
 	}
-	if err := p.prepareCatalogs(ctx, ".", false); err != nil {
+	if err := p.prepareCatalogs(ctx, false, "."); err != nil {
 		return err
 	}
 	if p.channel() != channelSteam {
@@ -101,7 +105,7 @@ func buildAll(ctx context.Context, p *project) error {
 	if p.openOutput() {
 		openDir(p.Build.Output)
 	}
-	if p.Build.run {
+	if p.buildRun {
 		for _, target := range buildTargets {
 			if runnable(target) {
 				return runPackage(ctx, p, target, p.packageDir(target))
@@ -345,15 +349,18 @@ func universalStoreTargets(targets []string) []string {
 }
 
 func buildTarget(ctx context.Context, p *project, target, dir string) error {
-	if strings.HasPrefix(target, "tui_") && !p.Build.embed {
+	if strings.HasPrefix(target, "tui_") && !p.buildEmbed {
 		return buildTUI(ctx, p, dir, target)
 	}
 	_, arch, _ := strings.Cut(target, "_")
-	if p.Build.embed {
+	if p.buildEmbed {
 		switch target {
 		case "ios", "ios_simulator":
 			// One framework holds both.
-			return buildIOSFramework(ctx, p, dir)
+			return buildAppleFramework(ctx, p, iOS, dir)
+		case "tvos", "tvos_simulator":
+			// One framework holds both.
+			return buildAppleFramework(ctx, p, tvOS, dir)
 		case "android_arm64", "android_x64":
 			return buildAndroidAAR(ctx, p, dir, goArch(arch))
 		}
@@ -429,8 +436,15 @@ func buildTarget(ctx context.Context, p *project, target, dir string) error {
 		}
 		return p.releaseInstaller(target, setup)
 	case "watchos":
-		_, err := buildWatchApp(ctx, p, dir, false)
-		return err
+		app, err := buildWatchApp(ctx, p, dir, false)
+		if err != nil {
+			return err
+		}
+		ipa, err := packageWatchStoreIPA(ctx, p, app, dir)
+		if err != nil {
+			return err
+		}
+		return p.releaseCopy(ipa, p.releaseName(target, ".ipa"))
 	case "ios", "tvos":
 		sys, _, _ := appleOSOf(target)
 		app, err := buildIOSApp(ctx, p, sys, dir, false)
@@ -529,6 +543,12 @@ func buildTarget(ctx context.Context, p *project, target, dir string) error {
 			return err
 		}
 		return p.releaseTree(dir, "miniprogram/"+mp.name)
+	}
+	if mg, ok := miniGamePlatformOf(target); ok {
+		if err := buildMiniGame(ctx, p, mg, dir); err != nil {
+			return err
+		}
+		return p.releaseTree(dir, "minigame/"+mg.name)
 	}
 	return fmt.Errorf("unknown target %q; use all or one of %s", target, strings.Join(targets, ", "))
 }
@@ -643,6 +663,9 @@ func signUniversalAdHoc(ctx context.Context, p *project, app string) error {
 			return err
 		}
 	}
+	if err := signMacQuickLooks(ctx, p, app, "-"); err != nil {
+		return err
+	}
 	err := filepath.WalkDir(filepath.Join(app, "Contents"), func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() || !strings.HasSuffix(path, ".dylib") {
 			return walkErr
@@ -700,7 +723,14 @@ func goBuildWith(ctx context.Context, p *project, out string, env []string, extr
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("go %s failed\n%s", cmd.Args[1], strings.TrimSpace(output.String()))
+		msg := strings.TrimSpace(output.String())
+		if extra := annotateCopyFailure(p.Dir, msg); extra != "" {
+			if msg != "" {
+				msg += "\n"
+			}
+			msg += extra
+		}
+		return fmt.Errorf("go %s failed\n%s", cmd.Args[1], msg)
 	}
 	return nil
 }
@@ -723,9 +753,7 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 		return nil, nil, err
 	}
 	files := map[string]string{}
-	for k, v := range extra.files {
-		files[k] = v
-	}
+	maps.Copy(files, extra.files)
 	stage(ctx, "preparing Go overlay")
 	if p.testBinary {
 		// nsgo test -target: the package's tests, with the backend's test
@@ -743,7 +771,7 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 		// rather than compiling as it starts, which a phone or a page
 		// takes seconds for; the tests still link the compiler for their
 		// own files.
-		bundle, err := p.bundleFile()
+		bundle, err := p.bundleFile(ctx, env, tags, extra.flags)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -751,7 +779,7 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 			files["zz_nsgo_bundle.go"] = bundle
 		}
 	} else {
-		bundle, err := p.bundleFile()
+		bundle, err := p.bundleFile(ctx, env, tags, extra.flags)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -763,9 +791,9 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 	if p.Release {
 		args = append(args, "-trimpath", "-buildvcs=false")
 	}
-	if p.Dev.Client {
+	if p.devClient {
 		tags = append(tags, "nsgodev")
-		if p.Dev.Automation {
+		if p.devAutomation {
 			tags = append(tags, "nsgoautomation")
 		}
 	}
@@ -791,10 +819,17 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 		done = func() { os.Remove(token) }
 		files["zz_nsgo_devtoken.go"] = token
 	}
-	overlay, err := p.buildOverlay(ctx, extra.target, env, tags, extra.flags, files)
+	overlay, cleanOverlay, err := p.buildOverlay(ctx, extra.target, env, tags, extra.flags, files)
 	if err != nil {
 		done()
 		return nil, nil, err
+	}
+	if cleanOverlay != nil {
+		cleanBuild := done
+		done = func() {
+			cleanOverlay()
+			cleanBuild()
+		}
 	}
 	if err := rejectDesktopCgo(ctx, p, env, tags, extra.flags, overlay); err != nil {
 		done()
@@ -896,13 +931,13 @@ func rejectDesktopCgo(ctx context.Context, p *project, env, tags, flags []string
 	return nil
 }
 
-func (p *project) buildOverlay(ctx context.Context, target string, env, tags, flags []string, files map[string]string) (string, error) {
+func (p *project) buildOverlay(ctx context.Context, target string, env, tags, flags []string, files map[string]string) (string, func(), error) {
 	var overlay string
 	if len(files) > 0 {
 		var err error
 		overlay, err = p.overlay(files)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if !p.packageLicenses || p.testBinary {
@@ -910,20 +945,76 @@ func (p *project) buildOverlay(ctx context.Context, target string, env, tags, fl
 		p.nativeLinuxDeps = map[string][]nativeLinuxDeps{}
 		if nativeTarget(target) != "" {
 			_, err := p.listLicenseSources(ctx, target, env, tags, flags, overlay, map[string]*licenseSource{})
-			return overlay, err
+			return overlay, nil, err
 		}
-		return overlay, nil
+		return overlay, nil, nil
 	}
 	stage(ctx, "collecting license notices")
-	noticeFile, err := p.licenseNoticesFile(ctx, target, env, tags, flags, overlay)
+	hasCore, err := p.collectLicenseNotices(ctx, target, env, tags, flags, overlay)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if noticeFile == "" {
-		return overlay, nil
+	if !hasCore {
+		return overlay, nil, nil
 	}
-	files["zz_nsgo_notices.go"] = noticeFile
-	return p.overlay(files)
+	return p.licenseOverlay(files)
+}
+
+func (p *project) licenseOverlay(files map[string]string) (overlay string, done func(), err error) {
+	// Go's -trimpath rewrites the package directory before exact overlay file
+	// paths. Stage outside the package so the exact rewrite gives the linked
+	// file its in-package name. Go hashes the overlay source's contents.
+	temp, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", nil, err
+	}
+	temp, err = filepath.EvalSymlinks(temp)
+	if err != nil {
+		return "", nil, err
+	}
+	appDir, err := filepath.Abs(p.Dir)
+	if err != nil {
+		return "", nil, err
+	}
+	appDir, err = filepath.EvalSymlinks(appDir)
+	if err != nil {
+		return "", nil, err
+	}
+	if rel, err := filepath.Rel(appDir, temp); err == nil && filepath.IsLocal(rel) {
+		temp = filepath.Dir(appDir)
+		if temp == appDir {
+			return "", nil, errors.New("license overlay needs a temporary directory outside the app package")
+		}
+	}
+	dir, err := os.MkdirTemp(temp, "nsgo-notices-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { os.RemoveAll(dir) }
+	defer func() {
+		if err != nil {
+			cleanup()
+		}
+	}()
+	source := filepath.Join(dir, noticesSourceName)
+	data := fmt.Appendf(nil, "// Written by nsgo: the app's third-party notices.\n\npackage main\n\nimport %q\n\nfunc init() { core.SetBundledThirdPartyNotices(%q) }\n",
+		corePath, p.thirdPartyNotices)
+	if err := os.WriteFile(source, data, 0o600); err != nil {
+		return "", nil, err
+	}
+	if files == nil {
+		files = map[string]string{}
+	}
+	files[noticesSourceName] = source
+	data, err = p.overlayJSON(files)
+	if err != nil {
+		return "", nil, err
+	}
+	overlay = filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlay, data, 0o600); err != nil {
+		return "", nil, err
+	}
+	return overlay, cleanup, nil
 }
 
 // devTokenFile writes the file a build for a target that passes the app no environment adds to its main package: it gives the app the run's token in NSGO_DEV_TOKEN as main initializes (devtools.Token). With -ldflags -X, the token would be on go build's command line and the linker's, which every user of the machine may read, and in the binary's build information; this file only its user reads, and goBuildCommand's done removes it.
@@ -1064,6 +1155,9 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 		return "", err
 	}
 	if err := addMacWidgets(ctx, p, app, arch); err != nil {
+		return "", err
+	}
+	if err := addMacQuickLook(ctx, p, app, arch); err != nil {
 		return "", err
 	}
 	if err := addMacStoreKit(ctx, p, app, arch); err != nil {
@@ -1329,6 +1423,7 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		return err
 	}
 	wasm := filepath.Join(dir, "app.wasm")
+	env := []string{"GOOS=js", "GOARCH=wasm"}
 	offline := !dev && p.Web.Offline
 	var published []string
 	publish := func(name string) {
@@ -1341,7 +1436,18 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		// import() names when the import runs. Its files hold the scripts
 		// the page's realm runs, wrapped so the runtime finds them by name.
 		stage(ctx, "compiling TSX")
-		split, err := compileSplit(p.Dir, func(file, name string, data []byte) (string, error) {
+		var tags []string
+		if len(p.Build.ReleaseTags) > 0 {
+			tags, err = goTags(ctx, p, env)
+			if err != nil {
+				return err
+			}
+		}
+		entries, err := p.buildTSXEntries(ctx, env, tags, nil)
+		if err != nil {
+			return err
+		}
+		split, err := compileSplit(p.Dir, entries, func(file, name string, data []byte) (string, error) {
 			data = []byte(websrc.Bundle(name, string(data)))
 			file = hashedName(file, data)
 			publish(file)
@@ -1361,7 +1467,7 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		p.split = split
 		defer func() { p.split = nil }()
 	}
-	if err := goBuild(ctx, p, wasm, []string{"GOOS=js", "GOARCH=wasm"}); err != nil {
+	if err := goBuild(ctx, p, wasm, env); err != nil {
 		return err
 	}
 	stage(ctx, "writing the site")
@@ -1384,7 +1490,7 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	if err != nil {
 		return err
 	}
-	app := webApp{Version: p.Version, Release: !dev, UpdateChannel: p.Updates.Channel, Wasm: "app.wasm", WasmSize: info.Size(), Base: base}
+	app := webApp{Version: p.Version, Release: !dev, UpdateChannel: p.Updates.Channel, Wasm: "app.wasm", WasmSize: info.Size(), Base: base, Storage: p.Web.Storage}
 	// write puts data in dir, by its content's name in a release, and
 	// returns the name.
 	write := func(name string, data []byte) (string, error) {
@@ -1395,6 +1501,9 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		return name, os.WriteFile(filepath.Join(dir, name), data, 0o644)
 	}
 	if app.Exec, err = write("wasm_exec.js", js); err != nil {
+		return err
+	}
+	if app.Worker, err = write("nsgo-worker.js", workerJS); err != nil {
 		return err
 	}
 	if p.split != nil {
@@ -1467,6 +1576,11 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 			return err
 		}
 	}
+	launch, err := p.webLaunchScreen(write)
+	if err != nil {
+		return err
+	}
+	page["Launch"] = launch
 	if !dev {
 		var icons []webIcon
 		for _, size := range []int{192, 512} {
@@ -1506,7 +1620,7 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	// The page's own files: its style, and the module that runs the app, so
 	// a policy that runs none of its scripts inline still runs it.
 	page["Exec"] = app.Exec
-	if page["Style"], err = write("page.css", pageCSS(p)); err != nil {
+	if page["Style"], err = write("page.css", pageCSS(p, launch.Style)); err != nil {
 		return err
 	}
 	if page["Module"], err = write("mount.js", mountJS(app.Loader, string(data), offline)); err != nil {
@@ -1536,8 +1650,10 @@ type webApp struct {
 	Wasm          string `json:"wasm"`
 	WasmSize      int64  `json:"wasmSize"`
 	Exec          string `json:"exec"`
+	Worker        string `json:"worker,omitempty"`
 	Loader        string `json:"loader"`
 	Host          string `json:"host,omitempty"`
+	Storage       string `json:"storage,omitempty"`
 	// Runtime is the script that gives the page's realm the runtime's
 	// programs, and Scripts the app's bundles: the loader runs them in the
 	// realm before the app starts, so a Content-Security-Policy needs no
@@ -1550,10 +1666,20 @@ type webApp struct {
 	Resources map[string]string `json:"resources,omitzero"`
 }
 
-// loaderJS is nsgo.js, which runs an app in a page.
-//
+//go:embed web/atlas.js
+var atlasJS []byte
+
 //go:embed web/nsgo.js
-var loaderJS []byte
+var loaderSource []byte
+
+// loaderJS ships the shared atlas player in the same static module as the DOM helpers.
+var loaderJS = slices.Concat(loaderSource, []byte("\n"), atlasJS)
+
+// workerJS is nsgo-worker.js, which boots the compiled WebAssembly module in a
+// dedicated Web Worker for background tasks such as formula font parsing.
+//
+//go:embed web/worker.js
+var workerJS []byte
 
 // webHost reads nsgo.yaml's host module, which must be inside the app's
 // directory once symbolic links are resolved.
@@ -1572,17 +1698,16 @@ func (p *project) webHost() ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// pageCSS is the page's style: the app fills the window, and the page
-// never zooms, as an app's window does not; views that zoom take pinches
-// themselves.
-func pageCSS(p *project) []byte {
-	css := "* { touch-action: pan-x pan-y; }\nhtml, body { margin: 0; height: 100%;"
-	if color := appearanceColor(p.Appearance); color != "" {
+// pageCSS is the page's style: the app fills the window, never zooms, and
+// disables page overscroll so pull-to-refresh and rubber-banding do not
+// interrupt drags; views that zoom or bounce handle them themselves.
+func pageCSS(p *project, launchStyle string) []byte {
+	css := "* { touch-action: pan-x pan-y; }\nhtml, body { margin: 0; height: 100%; overscroll-behavior: none;"
+	// A custom launch background is also the page's.
+	if color := appearanceColor(p.Appearance); color != "" && (p.LaunchScreen == nil || p.LaunchScreen.Background == "") {
 		css += " background: " + color + ";"
 	}
-	return []byte(css + ` }
-body > .nsgo-load-progress { position: absolute; inset: 0; margin: auto; width: min(16rem, 70%); }
-`)
+	return []byte(launchStyle + css + " }\n")
 }
 
 // mountJS is the module that runs the app, and says so when the app cannot
@@ -1603,7 +1728,7 @@ mount(null, null, { config: ` + config + ` })` + register + `.catch((e) => {
   console.error(e);
   const message = document.createElement("pre");
   message.textContent = "The app could not be loaded: " + e.message;
-  message.style.cssText = "margin:20px;white-space:pre-wrap;font:13px ui-monospace,monospace";
+  message.style.cssText = "margin:20px;white-space:pre-wrap;font:13px ui-monospace,monospace;color:var(--nsgo-launch-ink)";
   document.body.append(message);
 });
 `)
@@ -1631,10 +1756,33 @@ var indexHTML = template.Must(template.New("index").Parse(`<!doctype html>
 {{- if .Manifest}}
 <link rel="manifest" href="{{.Manifest}}">
 {{- end}}
+{{- with .Launch}}
+{{- if .Image}}
+<link rel="preload" as="image" href="{{.Image}}"{{if .DarkImage}} media="(prefers-color-scheme: light)"{{end}}>
+{{- end}}
+{{- if .DarkImage}}
+<link rel="preload" as="image" href="{{.DarkImage}}" media="(prefers-color-scheme: dark)">
+{{- end}}
+{{- end}}
 <link rel="stylesheet" href="{{.Style}}">
 <script src="{{.Exec}}"></script>
 </head>
 <body>
+{{- with .Launch}}
+<div class="nsgo-launch">
+{{- if .Image}}
+<picture>
+{{- if .DarkImage}}<source srcset="{{.DarkImage}}" media="(prefers-color-scheme: dark)">{{end -}}
+<img class="nsgo-launch-image" src="{{.Image}}" alt=""></picture>
+{{- else}}
+{{- if $.Icon}}
+<img class="nsgo-launch-icon" src="{{$.Icon}}" alt="">
+{{- end}}
+<div class="nsgo-launch-name">{{.Name}}</div>
+{{- end}}
+<progress class="nsgo-load-progress" aria-label="Loading application"></progress>
+</div>
+{{- end}}
 <script type="module" src="{{.Module}}"></script>
 {{- if .Reload}}
 <script type="module">

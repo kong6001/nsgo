@@ -204,8 +204,8 @@ func TestAppClipProject(t *testing.T) {
 	if c.AppClip != nil || c.Widgets != nil {
 		t.Error("the clip has the app's clip or widgets")
 	}
-	if c.IOSMinimum() != "17.0" || p.AppClip.limit() != clipDigitalSize {
-		t.Errorf("minimum %s, limit %d", c.IOSMinimum(), p.AppClip.limit())
+	if c.IOSMinimum() != "17.0" || clipLimit(p.AppClip) != clipDigitalSize {
+		t.Errorf("minimum %s, limit %d", c.IOSMinimum(), clipLimit(p.AppClip))
 	}
 	want := "<key>NSAppClip</key><dict><key>NSAppClipRequestEphemeralUserNotification</key><false/><key>NSAppClipRequestLocationConfirmation</key><true/></dict>"
 	if got := c.clipPlist(); got != want {

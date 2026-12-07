@@ -42,6 +42,7 @@ const (
 // through edits.
 type mark struct {
 	from, to pos
+	after    bool
 	diag     *Diagnostic
 	deco     *Decoration
 }
@@ -82,9 +83,10 @@ type ed struct {
 	font                                      core.Font
 	charW, lh                                 float32
 	widest                                    int
+	widestPx                                  float32
 	// The last text OnChange reported, to know its echo.
 	reported string
-	version  int
+	langName string
 	// Search.
 	search Search
 	re     *regexp.Regexp
@@ -93,11 +95,28 @@ type ed struct {
 	matches   []span
 	scope     []span
 	marks     []mark
-	// strip says the gutter holds its strip of marks.
-	strip   bool
-	comp    completion
-	compSel int
-	nextID  int
+	// strip says the gutter holds its strip of marks, hasShapes that a
+	// decoration hides or replaces its inline range, hasInlays that one
+	// has an Inlay.
+	strip, hasShapes, hasInlays bool
+	// inlayCache is each line's inlays, inlayText their texts' widths by
+	// font and inlayFixes the widths their views laid out at when their
+	// classes made them other than measured.
+	inlayCache map[int][]inlay
+	inlayText  map[inlayKey]float32
+	inlayFixes map[inlayKey]inlayFix
+	// Variable row geometry: block decorations, per-line font/height metrics,
+	// measured block heights and prefix-sum row tops (nil while uniform).
+	blocks      []blockSpec
+	blockH      map[*Decoration]float32
+	blockPosH   map[blockPosKey]float32
+	lineMetrics map[int]lineMetric
+	fontWidths  []fontWidthEntry
+	tops        []float32
+	uniform     bool
+	comp        completion
+	compSel     int
+	nextID      int
 	// nextInline numbers the inline completion requests apart.
 	nextInline int
 	// The pending definition request and the hover.
@@ -144,15 +163,10 @@ func newEd(cx *core.Scope, p Editor) *ed {
 		composing: core.NewSignal(cx, ""), sink: core.NewSignal(cx, ""),
 		link: core.NewSignalFunc(cx, span{}, func(a, b span) bool { return a == b }), hasLink: core.NewSignal(cx, false),
 		inline:  core.NewSignal(cx, ""),
-		sinkRef: &core.Ref{}, vs: &core.Ref{}, hs: &core.Ref{}, box: &core.Ref{}, win: window.New(4, 16)}
-	lang := languageOf(p.Language)
-	e.st.lang = lang
-	e.st.tab, e.st.hard = lang.tabSize, lang.hardTabs
-	if p.TabSize > 0 {
-		e.st.tab = p.TabSize
-	}
-	if p.HardTabs {
-		e.st.hard = true
+		sinkRef: &core.Ref{}, vs: &core.Ref{}, hs: &core.Ref{}, box: &core.Ref{}, win: window.New(4, 16), uniform: true}
+	initialLang := p.Language
+	if p.LanguageFunc != nil {
+		cx.Untrack(func() { initialLang = p.LanguageFunc() })
 	}
 	e.st.autoClose, e.st.autoIndent = !p.NoAutoClose, !p.NoAutoIndent
 	e.font = core.Font{Family: p.FontFamily, Size: p.FontSize}
@@ -167,14 +181,8 @@ func newEd(cx *core.Scope, p Editor) *ed {
 		e.lh = 20
 	}
 	e.charW = max(cx.MeasureText("0000000000", e.font).Width/10, 1)
-	if p.Highlighter != nil {
-		if app := p.Highlighter(p.Language); app != nil {
-			e.hl = &highlighter{app: app, tokens: make([][]tok, e.st.r().lines()), fresh: make([]bool, e.st.r().lines())}
-		}
-	}
-	if e.hl == nil && !p.NoHighlighting {
-		e.hl = newHighlighter(lang, e.st.r().lines())
-	}
+	e.st.lineInlays = e.inlaysIn
+	e.setLanguage(initialLang, false)
 	if p.Ref != nil {
 		p.Ref.e = e
 	}
@@ -184,8 +192,55 @@ func newEd(cx *core.Scope, p Editor) *ed {
 	return e
 }
 
+// setLanguage resolves name into language rules and a fresh highlighter.
+func (e *ed) setLanguage(name string, notify bool) {
+	prevTab := e.st.tab
+	e.langName = name
+	lang := languageOf(name)
+	e.st.lang = lang
+	e.st.tab, e.st.hard = lang.tabSize, lang.hardTabs
+	if e.p.TabSize > 0 {
+		e.st.tab = e.p.TabSize
+	}
+	if e.p.HardTabs {
+		e.st.hard = true
+	}
+	e.hl = nil
+	if e.p.Highlighter != nil {
+		if app := e.p.Highlighter(name); app != nil {
+			e.hl = &highlighter{app: app, tokens: make([][]tok, e.st.r().lines()), fresh: make([]bool, e.st.r().lines())}
+		}
+	}
+	if e.hl == nil && !e.p.NoHighlighting {
+		e.hl = newHighlighter(lang, e.st.r().lines())
+	}
+	if notify {
+		if e.st.tab != prevTab {
+			e.st.candOK = false
+			e.syncLayout(true)
+			e.measure()
+		}
+		e.cx.Batch(func() {
+			e.hlRev.Update(inc)
+			e.textRev.Update(inc)
+			e.selRev.Update(inc)
+		})
+	}
+}
+
 // follow keeps the editor following its props.
 func (e *ed) follow() {
+	if e.p.LanguageFunc != nil {
+		e.cx.Effect(func() {
+			name := e.p.LanguageFunc()
+			e.cx.Untrack(func() {
+				if name == e.langName {
+					return
+				}
+				e.setLanguage(name, true)
+			})
+		})
+	}
 	if e.p.Value != nil {
 		e.cx.Effect(func() {
 			v := e.p.Value()
@@ -194,7 +249,8 @@ func (e *ed) follow() {
 					return
 				}
 				e.reported = v
-				e.changed(e.st.replaceText(v), false)
+				// The app's text is not the user's edit: undo keeps its own steps.
+				e.changed(e.st.replaceText(v, false), false)
 			})
 		})
 	}
@@ -232,6 +288,15 @@ func (e *ed) follow() {
 			e.cx.Untrack(func() { e.setMarks(diags, decos) })
 		})
 	}
+	// Inlays measure in the parts' styles.
+	e.cx.Effect(func() {
+		e.looks.Get()
+		e.cx.Untrack(func() {
+			if e.hasInlays {
+				e.inlaysChanged()
+			}
+		})
+	})
 	// Soft wrap follows the width.
 	if e.p.SoftWrap {
 		e.cx.Effect(func() {
@@ -244,7 +309,7 @@ func (e *ed) follow() {
 		})
 	}
 	// Highlighting runs jobs for the rows in view.
-	if e.hl != nil {
+	if e.hl != nil || (e.p.LanguageFunc != nil && (!e.p.NoHighlighting || e.p.Highlighter != nil)) {
 		e.cx.Effect(func() {
 			e.textRev.Get()
 			s, end := e.windowRows()
@@ -260,12 +325,21 @@ func (e *ed) wrapToWidth() bool {
 		return false
 	}
 	w := e.viewport.GetUntracked().Width
-	cols := max(int((float32(w)-e.gutterWidth()-2*pad)/e.charW), 8)
-	if cols == e.st.wrap {
+	avail := float32(w) - e.gutterWidth() - 2*pad
+	cols := max(int(avail/e.charW), 8)
+	if len(e.lineMetrics) > 0 {
+		e.st.lineWrap = func(line int) int {
+			return max(int(avail/e.lineCharW(line)), 8)
+		}
+	} else {
+		e.st.lineWrap = nil
+	}
+	if cols == e.st.wrap && len(e.lineMetrics) == 0 {
 		return false
 	}
 	e.st.wrap = cols
 	e.st.relayout()
+	e.rebuildGeometry()
 	return true
 }
 
@@ -298,10 +372,22 @@ func (e *ed) changed(changes []change, report bool) {
 	e.selHist, e.selAt, e.grown = nil, 0, nil
 	e.recordSelections()
 	e.hideInline()
+	e.dropDeletedInlays(changes)
 	for i := 0; i < len(e.marks); i++ {
 		m := &e.marks[i]
-		m.from, m.to = mapThrough(changes, m.from, true), mapThrough(changes, m.to, false)
+		before := true
+		if m.deco != nil && m.deco.Inlay != "" && m.deco.InlaySide == InlayAfter {
+			// What is typed at an inlay after its place goes before it.
+			before = false
+		}
+		m.from, m.to = mapThrough(changes, m.from, before), mapThrough(changes, m.to, false)
 	}
+	if e.hasInlays {
+		// Inlays after their places moved past marks inserted at them.
+		sort.SliceStable(e.marks, func(i, j int) bool { return e.marks[i].from.less(e.marks[j].from) })
+		e.inlayCache = nil
+	}
+	e.syncLayout(e.hasInlays && e.p.SoftWrap)
 	if len(e.scope) > 0 {
 		for i := range e.scope {
 			e.scope[i] = span{mapThrough(changes, e.scope[i].from, true), mapThrough(changes, e.scope[i].to, false)}
@@ -368,13 +454,27 @@ func (e *ed) selMoved() {
 func (e *ed) measure() {
 	r := e.st.r()
 	if r.lines() > measureAll {
+		e.widestPx = max(e.widestPx, float32(e.widest)*e.charW)
 		return
 	}
 	w := 0
+	var wpx float32
 	for i := range r.lines() {
-		w = max(w, colAt(r.line(i), len(r.line(i)), e.st.tab))
+		cols := colAt(r.line(i), len(r.line(i)), e.st.tab)
+		if e.hasInlays {
+			cols += e.inlaySum(i)
+		}
+		w = max(w, cols)
+		if e.lineMetrics != nil {
+			wpx = max(wpx, float32(cols)*e.lineCharW(i))
+		}
 	}
 	e.widest = w
+	if e.lineMetrics == nil {
+		e.widestPx = float32(w) * e.charW
+	} else {
+		e.widestPx = wpx
+	}
 }
 
 func (e *ed) measureChanged(changes []change) {
@@ -385,7 +485,9 @@ func (e *ed) measureChanged(changes []change) {
 	}
 	for _, c := range changes {
 		for l := c.from.line; l <= c.newEnd.line && l < r.lines(); l++ {
-			e.widest = max(e.widest, colAt(r.line(l), len(r.line(l)), e.st.tab))
+			cols := e.lineCols(l)
+			e.widest = max(e.widest, cols)
+			e.widestPx = max(e.widestPx, float32(cols)*e.lineCharW(l))
 		}
 	}
 }
@@ -473,10 +575,15 @@ func (e *ed) clearSink() {
 // run runs a command.
 func (e *ed) run(c Command) {
 	s := e.st
-	page := max(int(float32(e.viewport.GetUntracked().Height)/e.lh)-1, 1)
 	move := func(extend bool, f func(p pos) pos) { s.moveBy(extend, f); e.moved() }
 	vert := func(extend bool, n int) {
 		s.move(extend, func(sel selection) selection { return s.vertical(sel, n) })
+		e.moved()
+	}
+	pageVert := func(extend bool, dir int) {
+		s.move(extend, func(sel selection) selection {
+			return s.vertical(sel, e.pageStep(s.disp.rowOf(sel.head), dir))
+		})
 		e.moved()
 	}
 	switch c {
@@ -491,9 +598,9 @@ func (e *ed) run(c Command) {
 	case MoveDown, SelectDown:
 		vert(c == SelectDown, 1)
 	case MovePageUp, SelectPageUp:
-		vert(c == SelectPageUp, -page)
+		pageVert(c == SelectPageUp, -1)
 	case MovePageDown, SelectPageDown:
-		vert(c == SelectPageDown, page)
+		pageVert(c == SelectPageDown, 1)
 	case MoveWordLeft, SelectWordLeft:
 		move(c == SelectWordLeft, s.wordLeft)
 	case MoveWordRight, SelectWordRight:
@@ -825,11 +932,12 @@ func (e *ed) keys(cx *core.Scope) {
 // with center.
 func (e *ed) reveal(p pos, center bool) {
 	vp := e.viewport.GetUntracked()
-	if vp.Height == 0 {
+	if vp.Height == 0 || e.st.disp.count() == 0 {
 		return
 	}
 	row := e.st.disp.rowOf(p)
-	top := float32(row) * e.lh
+	top := e.rowTop(row)
+	rh := e.rowHeight(row)
 	y := float32(e.scrollY.GetUntracked())
 	h := float32(vp.Height)
 	around := e.p.CursorSurroundingLines
@@ -840,11 +948,11 @@ func (e *ed) reveal(p pos, center bool) {
 	to := y
 	switch {
 	case center:
-		to = top - h/2 + e.lh/2
+		to = top - h/2 + rh/2
 	case top-margin < y:
 		to = top - margin
-	case top+e.lh+margin > y+h:
-		to = top + e.lh + margin - h
+	case top+rh+margin > y+h:
+		to = top + rh + margin - h
 	}
 	to = max(min(to, e.contentHeight()-h), 0)
 	if to != y {
@@ -853,14 +961,15 @@ func (e *ed) reveal(p pos, center bool) {
 	}
 	if !e.p.SoftWrap {
 		x := e.xOf(p)
+		cw := e.lineCharW(p.line)
 		sx := float32(e.scrollX.GetUntracked())
 		w := float32(vp.Width) - e.gutterWidth()
 		toX := sx
 		switch {
-		case x-e.charW < sx:
-			toX = max(x-4*e.charW, 0)
-		case x+2*e.charW > sx+w:
-			toX = x + 4*e.charW - w
+		case x-cw < sx:
+			toX = max(x-4*cw, 0)
+		case x+2*cw > sx+w:
+			toX = x + 4*cw - w
 		}
 		if toX != sx {
 			e.hs.ScrollTo(core.Point{X: core.Points(toX)}, false)
@@ -871,30 +980,46 @@ func (e *ed) reveal(p pos, center bool) {
 
 // xOf is where p is across its row, in the rows' box.
 func (e *ed) xOf(p pos) float32 {
-	l := e.st.line(p.line)
+	if e.st.disp.count() == 0 {
+		return pad
+	}
 	d := e.st.disp.row(e.st.disp.rowOf(p), e.st.r())
-	return pad + float32(colAt(l, p.col, e.st.tab)-colAt(l, d.start, e.st.tab))*e.charW
+	if d.block != nil {
+		return pad
+	}
+	return pad + float32(e.colAtEdge(p.line, p.col, edgeCaret)-e.colAtEdge(p.line, d.start, edgeStart))*e.lineCharW(p.line)
 }
 
 // posAt is the place at pt in the rows' box.
 func (e *ed) posAt(pt core.Point) pos {
 	n := e.st.disp.count()
-	row := min(max(int(float32(pt.Y)/e.lh), 0), n-1)
-	if float32(pt.Y) < 0 {
+	if n == 0 || float32(pt.Y) < 0 {
 		return pos{}
 	}
-	if int(float32(pt.Y)/e.lh) >= n {
+	row := e.rowAtY(float32(pt.Y))
+	if row < 0 {
+		return pos{}
+	}
+	if row >= n {
 		return e.st.r().end()
 	}
 	d := e.st.disp.row(row, e.st.r())
+	if d.block != nil {
+		line := min(max(d.block.startLine, 0), e.st.r().lines()-1)
+		return pos{line, 0}
+	}
 	l := e.st.line(d.line)
 	end := d.end
-	if row+1 < n && e.st.disp.row(row+1, e.st.r()).line == d.line && end > d.start {
-		_, w := utf8.DecodeLastRuneInString(l[:end])
-		end -= w
+	if row+1 < n {
+		next := e.st.disp.row(row+1, e.st.r())
+		if next.block == nil && next.line == d.line && end > d.start {
+			_, w := utf8.DecodeLastRuneInString(l[:end])
+			end -= w
+		}
 	}
-	col := int((float32(pt.X) - pad + e.charW/2) / e.charW)
-	return pos{d.line, byteAtCol(l, d.start, end, colAt(l, d.start, e.st.tab)+max(col, 0), e.st.tab)}
+	cw := e.lineCharW(d.line)
+	col := e.colAtEdge(d.line, d.start, edgeStart) + int((float32(pt.X)-pad+cw/2)/cw)
+	return pos{d.line, e.byteAtShownCol(d.line, d.start, end, col)}
 }
 
 func (e *ed) gutterWidth() float32 {
@@ -912,7 +1037,7 @@ func (e *ed) gutterWidth() float32 {
 }
 
 func (e *ed) contentHeight() float32 {
-	rows := float32(e.st.disp.count()) * e.lh
+	rows := e.totalRowsHeight()
 	switch {
 	case e.autoHeight() || e.p.ScrollBeyondLastLine < 0:
 		return rows
@@ -930,13 +1055,23 @@ func (e *ed) autoHeight() bool { return e.p.MinRows > 0 || e.p.MaxRows > 0 }
 // within MinRows and MaxRows.
 func (e *ed) rootHeight() float32 {
 	n := e.st.disp.count()
+	if e.uniform {
+		if e.p.MinRows > 0 {
+			n = max(n, e.p.MinRows)
+		}
+		if e.p.MaxRows > 0 {
+			n = min(n, e.p.MaxRows)
+		}
+		return float32(n) * e.lh
+	}
+	h := e.totalRowsHeight()
+	if e.p.MaxRows > 0 && n > e.p.MaxRows {
+		h = e.rowTop(e.p.MaxRows)
+	}
 	if e.p.MinRows > 0 {
-		n = max(n, e.p.MinRows)
+		h = max(h, float32(e.p.MinRows)*e.lh)
 	}
-	if e.p.MaxRows > 0 {
-		n = min(n, e.p.MaxRows)
-	}
-	return float32(n) * e.lh
+	return h
 }
 
 // windowRows is the rows made (tracked).
@@ -945,25 +1080,29 @@ func (e *ed) windowRows() (int, int) {
 	vp := e.viewport.Get()
 	y := float32(e.scrollY.Get())
 	n := e.st.disp.count()
-	first := min(max(int(y/e.lh), 0), n)
-	last := min(int((y+max(float32(vp.Height), 40*e.lh))/e.lh)+1, n)
+	if n == 0 {
+		return 0, 0
+	}
+	first := e.rowAtYClamped(y)
+	last := min(e.rowAtYClamped(y+max(float32(vp.Height), 40*e.lh))+1, n)
 	return e.win.Span(first, max(last, first), n)
 }
 
 // highlight hands the next job to a goroutine of its own.
 func (e *ed) highlight(from, to int) {
-	if e.hlRunning || e.hl == nil {
+	if e.hlRunning || e.hl == nil || e.st.disp.count() == 0 {
 		return
 	}
 	r := e.st.r()
 	lineFrom := e.st.disp.row(min(from, max(e.st.disp.count()-1, 0)), r).line
 	lineTo := e.st.disp.row(min(max(to-1, 0), max(e.st.disp.count()-1, 0)), r).line + 1
-	start, end, ok := e.hl.next(r, lineFrom, lineTo)
+	hl := e.hl
+	start, end, ok := hl.next(r, lineFrom, lineTo)
 	if !ok {
 		return
 	}
 	version := e.st.buf.version
-	lexer, app := e.hl.lexer, e.hl.app
+	lexer, app := hl.lexer, hl.app
 	var lines []string
 	if app != nil {
 		// The app's highlighter sees the whole text.
@@ -987,8 +1126,8 @@ func (e *ed) highlight(from, to int) {
 		}
 		e.cx.Post(func() {
 			e.hlRunning = false
-			if e.st.buf.version == version {
-				e.hl.take(start, toks)
+			if e.hl == hl && e.st.buf.version == version {
+				hl.take(start, toks)
 				e.hlRev.Update(inc)
 			}
 			var s, end int
@@ -1129,18 +1268,38 @@ func (e *ed) setMarks(diags []Diagnostic, decos []Decoration) {
 		}
 		e.marks = append(e.marks, mark{from: from, to: to, diag: &d})
 	}
+	hasShapes, hasInlays := false, false
+	lines := e.st.r().lines()
+	oldInlays := e.inlayMarks()
 	for i := range decos {
 		d := decos[i]
-		e.marks = append(e.marks, mark{from: e.pos(d.Range.Start), to: e.pos(d.Range.End), deco: &d})
+		if d.Inlay != "" {
+			hasInlays = true
+		} else if !d.Block && (d.Hidden || d.Replace != nil) {
+			hasShapes = true
+		}
+		after := d.Range.Start.Column > 0 || d.Range.Start.Line >= lines
+		e.marks = append(e.marks, mark{from: e.pos(d.Range.Start), to: e.pos(d.Range.End), after: after, deco: &d})
 	}
+	e.hasShapes, e.hasInlays = hasShapes, hasInlays
 	sort.SliceStable(e.marks, func(i, j int) bool { return e.marks[i].from.less(e.marks[j].from) })
 	strip := e.hasGutterMarks()
+	inlaysChanged := !slices.Equal(oldInlays, e.inlayMarks())
+	e.inlayCache = nil
+	layoutChanged := e.syncLayout(inlaysChanged && e.p.SoftWrap)
+	if inlaysChanged {
+		e.measure()
+		e.measureInlays()
+		layoutChanged = true
+	}
 	e.cx.Batch(func() {
 		e.marksRev.Update(inc)
 		if strip != e.strip {
 			// The text moves over or back, and may wrap otherwise.
 			e.strip = strip
 			e.wrapToWidth()
+			e.textRev.Update(inc)
+		} else if layoutChanged {
 			e.textRev.Update(inc)
 		}
 	})
@@ -1185,6 +1344,7 @@ func (e *ed) fold(line int, fold bool) {
 
 func (e *ed) foldsChanged() {
 	e.st.relayout()
+	e.rebuildGeometry()
 	e.textRev.Update(inc)
 	e.selRev.Update(inc)
 	if e.p.OnFoldChange != nil {

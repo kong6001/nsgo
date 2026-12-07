@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"structs"
+	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -61,6 +62,12 @@ var (
 	cgPathCreateWithRoundedRect  func(r CGRect, rw, rh float64, transform uintptr) uintptr
 
 	cgContextSetInterpolationQuality func(ctx uintptr, quality int32)
+)
+
+// Whether CoreGraphics may and should snap glyph positions: bools, 0 or 1.
+var (
+	cgContextSetAllowsFontSubpixelQuantization func(ctx uintptr, allows int32)
+	cgContextSetShouldSubpixelQuantizeFonts    func(ctx uintptr, should int32)
 )
 
 // Runs of points and rectangles go by pointer, in one call. The
@@ -124,6 +131,8 @@ func loadCanvas(cg uintptr) {
 	reg(&cgContextFillRect, cg, "CGContextFillRect")
 	reg(&cgContextSetTextMatrix, cg, "CGContextSetTextMatrix")
 	registerSyscall(&cgContextSetTextDrawingMode, cg, "CGContextSetTextDrawingMode")
+	registerSyscall(&cgContextSetAllowsFontSubpixelQuantization, cg, "CGContextSetAllowsFontSubpixelQuantization")
+	registerSyscall(&cgContextSetShouldSubpixelQuantizeFonts, cg, "CGContextSetShouldSubpixelQuantizeFonts")
 	registerSyscall(&cgContextBeginTransparency, cg, "CGContextBeginTransparencyLayer")
 	registerSyscall(&cgContextEndTransparency, cg, "CGContextEndTransparencyLayer")
 	addLines, addRects := symbol(cg, "CGContextAddLines"), symbol(cg, "CGContextAddRects")
@@ -241,23 +250,24 @@ type CanvasHost struct {
 // Play draws ops into ctx, a view's context with its y axis pointing
 // down, as a web canvas would: CoreGraphics adds path points through the
 // transform current when they are added, as the canvas does, and a fill,
-// stroke or clip keeps the path.
-func Play(ctx uintptr, ops []driver.DrawOp, host CanvasHost) {
-	PlayOver(ctx, ops, driver.CanvasSplit{}, host)
+// stroke or clip keeps the path. d supplies image and atlas buffers when
+// ops reference them.
+func Play(ctx uintptr, d *driver.Drawing, ops []driver.DrawOp, host CanvasHost) {
+	PlayOver(ctx, d, ops, driver.CanvasSplit{}, host)
 }
 
 // PlayOver plays ops as Play does, but over their static part drawn
 // already (a CanvasLayer): the ops before split.At that split skips set
 // only the state.
-func PlayOver(ctx uintptr, ops []driver.DrawOp, split driver.CanvasSplit, host CanvasHost) {
+func PlayOver(ctx uintptr, d *driver.Drawing, ops []driver.DrawOp, split driver.CanvasSplit, host CanvasHost) {
 	if ctx == 0 {
 		return
 	}
-	newPlayer(ctx, ops, split, host).run()
+	newPlayer(ctx, d, ops, split, host).run()
 }
 
-func newPlayer(ctx uintptr, ops []driver.DrawOp, split driver.CanvasSplit, host CanvasHost) *player {
-	return &player{ctx: ctx, ops: ops, split: split, base: cgContextGetCTM(ctx), host: host,
+func newPlayer(ctx uintptr, d *driver.Drawing, ops []driver.DrawOp, split driver.CanvasSplit, host CanvasHost) *player {
+	return &player{ctx: ctx, drawing: d, ops: ops, split: split, base: cgContextGetCTM(ctx), host: host,
 		stack: []canvasState{{fill: 0x000000ff, stroke: 0x000000ff, alpha: 1}}}
 }
 
@@ -291,9 +301,10 @@ func (p *player) run() {
 // asked only where the ops cannot tell (open), and the path the web's
 // fill, stroke and clip keep copied only when a later op uses it (keep).
 type player struct {
-	ctx   uintptr
-	ops   []driver.DrawOp
-	split driver.CanvasSplit // what PlayOver leaves out
+	ctx     uintptr
+	drawing *driver.Drawing
+	ops     []driver.DrawOp
+	split   driver.CanvasSplit // what PlayOver leaves out
 	// waited is set when an image the ops draw had not loaded.
 	waited bool
 	base   affine // the canvas's own coordinates
@@ -461,11 +472,17 @@ func (p *player) play(at int) {
 		cgContextAddRects(ctx, p.rects)
 		p.moveTo(f(op.X), f(op.Y))
 	case driver.DrawRoundRect:
+		// From the top edge clockwise on screen, as the web's roundRect
+		// goes, so dashes start where they do on the other targets.
+		x, y := f(op.X), f(op.Y)
 		w, h := max(f(op.W), 0), max(f(op.H), 0)
 		r := min(max(f(op.R), 0), w/2, h/2)
-		path := cgPathCreateWithRoundedRect(Rect(f(op.X), f(op.Y), w, h), r, r, 0)
-		cgContextAddPath(ctx, path)
-		Release(path)
+		cgContextMoveToPoint(ctx, x+r, y)
+		cgContextAddArc(ctx, x+w-r, y+r, r, -math.Pi/2, 0, 0)
+		cgContextAddArc(ctx, x+w-r, y+h-r, r, 0, math.Pi/2, 0)
+		cgContextAddArc(ctx, x+r, y+h-r, r, math.Pi/2, math.Pi, 0)
+		cgContextAddArc(ctx, x+r, y+r, r, math.Pi, 3*math.Pi/2, 0)
+		cgContextClosePath(ctx)
 		p.path = pathUnknown
 	case driver.DrawEllipse:
 		cgContextAddEllipseInRect(ctx, Rect(f(op.X-op.R), f(op.Y-op.RY), 2*f(op.R), 2*f(op.RY)))
@@ -531,7 +548,7 @@ func (p *player) play(at int) {
 		cgContextSetShadowWithColor(ctx, shadowOffset(f(op.X), f(op.Y), p.host.BaseUp), f(op.R), p.cgColor(op.Color))
 		p.st().shadow = op.Color&0xff != 0
 	case driver.DrawClear:
-		cgContextClearRect(ctx, Rect(f(op.X), f(op.Y), f(op.W), f(op.H)))
+		p.draw(func() { cgContextClearRect(ctx, Rect(f(op.X), f(op.Y), f(op.W), f(op.H))) })
 	case driver.DrawFillText, driver.DrawStrokeText:
 		p.text(op)
 	case driver.DrawImage:
@@ -567,6 +584,23 @@ func (p *player) setDash(lengths []float64, phase float64) {
 	cgContextSetLineDash(p.ctx, st.phase, &st.dash[0], uintptr(len(st.dash)))
 }
 
+// drawing lets one canvas draw at a time across threads. Core Graphics
+// shares something between contexts while it draws, so draws in other
+// contexts on other threads at the same time take wrong shadow colors,
+// clips and stray marks (#3030), and without any shadow, a translucent
+// stroke followed by a translucent fill comes out dashed and in other
+// draws' colors (#3036). Recording, image decoding and pixel copies stay
+// parallel.
+var drawing sync.Mutex
+
+// draw runs fn, which draws into the player's context, alone across
+// threads. It never nests.
+func (p *player) draw(fn func()) {
+	drawing.Lock()
+	defer drawing.Unlock()
+	fn()
+}
+
 // layered runs draw in a transparency layer when what it draws must be
 // composited as a whole: under an operator that clears outside the
 // shape, or a gradient under a shadow. The layer takes the shadow, alpha
@@ -574,17 +608,19 @@ func (p *player) setDash(lengths []float64, phase float64) {
 func (p *player) layered(gradient bool, draw func()) {
 	st := p.st()
 	if !st.composite.Unbounded() && !(gradient && st.shadow) {
-		draw()
+		p.draw(draw)
 		return
 	}
-	cgContextBeginTransparency(p.ctx, 0)
-	cgContextSaveGState(p.ctx)
-	cgContextSetBlendMode(p.ctx, 0)
-	cgContextSetAlpha(p.ctx, 1)
-	cgContextSetShadowWithColor(p.ctx, CGSize{}, 0, 0)
-	draw()
-	cgContextRestoreGState(p.ctx)
-	cgContextEndTransparency(p.ctx)
+	p.draw(func() {
+		cgContextBeginTransparency(p.ctx, 0)
+		cgContextSaveGState(p.ctx)
+		cgContextSetBlendMode(p.ctx, 0)
+		cgContextSetAlpha(p.ctx, 1)
+		cgContextSetShadowWithColor(p.ctx, CGSize{}, 0, 0)
+		draw()
+		cgContextRestoreGState(p.ctx)
+		cgContextEndTransparency(p.ctx)
+	})
 }
 
 func (p *player) fillPath(evenOdd bool) {
@@ -734,10 +770,12 @@ func (p *player) text(op *driver.DrawOp) {
 	if stroke {
 		color, grad = st.stroke, st.strokeGrad
 	}
-	str := attributed(&driver.AttributedText{Text: op.Text, Style: driver.TextStyle{Font: op.Font, Color: color}}, nil, nil)
+	t := driver.AttributedText{Text: op.Text, Style: driver.TextStyle{Font: op.Font, Color: color}}
+	str := attributed(&t, t.Text, nil, nil)
 	line := ctLineCreateWithAttrString(str)
 	Release(str)
 	defer Release(line)
+	precise := op.TextRendering == driver.TextRenderingGeometricPrecision
 	show := func() {
 		// Glyphs draw upright in a context whose y axis points down.
 		cgContextSetTextMatrix(p.ctx, affine{A: 1, D: -1})
@@ -745,7 +783,18 @@ func (p *player) text(op *driver.DrawOp) {
 		if stroke {
 			cgContextSetTextDrawingMode(p.ctx, textStroke)
 		}
-		ctLineDraw(line, p.ctx)
+		if precise {
+			// Filled glyphs otherwise snap to quarter pixels across and
+			// whole pixels down, where stroked ones never do. The
+			// settings are the graphics state's, which restoring resets.
+			cgContextSaveGState(p.ctx)
+			cgContextSetAllowsFontSubpixelQuantization(p.ctx, 0)
+			cgContextSetShouldSubpixelQuantizeFonts(p.ctx, 0)
+			ctLineDraw(line, p.ctx)
+			cgContextRestoreGState(p.ctx)
+		} else {
+			ctLineDraw(line, p.ctx)
+		}
 		cgContextSetTextDrawingMode(p.ctx, textFill)
 	}
 	p.layered(grad != nil, func() {
@@ -766,7 +815,8 @@ func (p *player) text(op *driver.DrawOp) {
 
 // image draws op's image once it is loaded.
 func (p *player) image(op *driver.DrawOp) {
-	if op.Image == nil {
+	imgSrc := p.drawing.Image(op)
+	if imgSrc == nil {
 		return
 	}
 	var cgImg uintptr
@@ -774,21 +824,21 @@ func (p *player) image(op *driver.DrawOp) {
 	var points driver.Size
 	var loaded *loadedImage
 	if p.host.image != nil {
-		img := p.host.image(*op.Image, p.host.Ratio)
+		img := p.host.image(*imgSrc, p.host.Ratio)
 		if img == nil || img.image == 0 {
 			return
 		}
 		cgImg, imgWidth, points, loaded = img.image, img.width, img.points, img
-	} else if op.Image.Offscreen != nil {
+	} else if imgSrc.Offscreen != nil {
 		var waited bool
-		cgImg, imgWidth, _, points, waited = offscreenImage(*op.Image, p.host)
+		cgImg, imgWidth, _, points, waited = offscreenImage(*imgSrc, p.host)
 		p.waited = p.waited || waited
 		if cgImg == 0 {
 			return
 		}
 		defer Release(cgImg)
 	} else {
-		img := canvasImage(*op.Image, p.host)
+		img := canvasImage(*imgSrc, p.host)
 		if img == nil || img.image == 0 {
 			p.waited = p.waited || img == nil || !img.failed
 			return
@@ -800,8 +850,25 @@ func (p *player) image(op *driver.DrawOp) {
 	if w == 0 && h == 0 {
 		w, h = float64(points.Width), float64(points.Height)
 	}
+	tint := untinted
+	if op.Tinted {
+		tint = op.Color
+	}
+	part := op.X2 != 0 || op.Y2 != 0
+	if part && loaded != nil {
+		// A sprite-sheet frame drawn again reuses its crop rather than cutting a new CGImage at every draw (#2814).
+		tile, temporary := loaded.crop(driver.Bounds{Origin: driver.Point{X: driver.Points(op.X1), Y: driver.Points(op.Y1)}, Size: driver.Size{Width: driver.Points(op.X2), Height: driver.Points(op.Y2)}}, tint)
+		if tile == 0 {
+			return
+		}
+		if temporary {
+			defer Release(tile)
+		}
+		p.drawImage(tile, f(op.X), f(op.Y), w, h, op.Sampling)
+		return
+	}
 	src := cgImg
-	if op.Tinted && op.Color != 0xffffffff {
+	if tint != untinted {
 		if loaded != nil {
 			src = loaded.tinted(op.Color)
 		} else if src = tintedImage(cgImg, op.Color); src != 0 {
@@ -811,7 +878,7 @@ func (p *player) image(op *driver.DrawOp) {
 			return
 		}
 	}
-	if op.X2 != 0 || op.Y2 != 0 {
+	if part {
 		// The part named in points of the image, in its pixels.
 		k := imgWidth / max(float64(points.Width), 1e-9)
 		src = cgImageCreateWithImageInRect(src, Rect(f(op.X1)*k, f(op.Y1)*k, f(op.X2)*k, f(op.Y2)*k))
@@ -849,31 +916,55 @@ var (
 
 // loadedImage is an image canvases draw, or one loading.
 type loadedImage struct {
-	canvasTint      uintptr
-	canvasTintColor driver.Color
-	image           uintptr
-	width, height   float64 // pixels
-	points          driver.Size
-	bytes           int64  // encoded image bytes
-	meshPixels      []byte // BGRA, fetched only when a mesh uses the image
-	failed          bool
-	waiting         map[any]func()
-	atlasCrops      map[driver.Bounds]uintptr
-	atlasPixels     int
+	// tints are the tinted copies drawn lately, the least recently drawn first.
+	tints         []imageTint
+	image         uintptr
+	width, height float64 // pixels
+	points        driver.Size
+	bytes         int64  // encoded image bytes
+	meshPixels    []byte // BGRA, fetched only when a mesh uses the image
+	failed        bool
+	waiting       map[any]func()
+	crops         map[cropKey]uintptr // parts of the image drawn by DrawImageFrom and DrawAtlas
+	cropPixels    int
 	// metal is the image's Metal texture, made once a shaded op reads it.
 	metal  objc.ID
 	used   uint64
 	cancel context.CancelFunc
 }
 
-// tinted keeps one premultiplied sRGB copy of the image.
+type imageTint struct {
+	color driver.Color
+	image uintptr
+}
+
+// An image keeps the tinted copies drawn lately, so a sprite drawn in a few colors, such as team colors, hit flashes and effects, tints its bitmap once per color rather than at every draw: as many as fit in maxImageTintPixels, between minImageTints for large images and maxImageTints for small ones (#2814).
+const (
+	minImageTints      = 4
+	maxImageTints      = 16
+	maxImageTintPixels = 4 << 20
+)
+
+// tinted returns a premultiplied sRGB copy of the image multiplied by tint, or 0, which the image owns: it keeps the last few drawn, and drops the crops of one it lets go.
 func (img *loadedImage) tinted(tint driver.Color) uintptr {
-	if img.canvasTint != 0 && img.canvasTintColor == tint {
-		return img.canvasTint
+	for i, t := range img.tints {
+		if t.color == tint {
+			img.tints = append(append(img.tints[:i], img.tints[i+1:]...), t)
+			return t.image
+		}
 	}
-	Release(img.canvasTint)
-	img.canvasTint, img.canvasTintColor = tintedImage(img.image, tint), tint
-	return img.canvasTint
+	tinted := tintedImage(img.image, tint)
+	if tinted == 0 {
+		return 0
+	}
+	limit := min(maxImageTints, max(minImageTints, maxImageTintPixels/max(cgImageGetWidth(img.image)*cgImageGetHeight(img.image), 1)))
+	for len(img.tints) >= limit {
+		Release(img.tints[0].image)
+		img.dropCrops(img.tints[0].color)
+		img.tints = append(img.tints[:0], img.tints[1:]...)
+	}
+	img.tints = append(img.tints, imageTint{tint, tinted})
+	return tinted
 }
 
 // tintedImage returns a new premultiplied sRGB copy of image with its channels multiplied by tint, or 0; the caller releases it.
@@ -893,10 +984,11 @@ func tintedImage(image uintptr, tint driver.Color) uintptr {
 	return rgbaImage(pix, w, h)
 }
 
-// canvasImageUse counts the images drawn; canvasPass is its value when the last pass of drawing ended, so images used since are the current pass's, which eviction keeps; canvasPassPosted says an endCanvasPass is posted.
+// canvasImageUse counts the images drawn; canvasPass is its value when the last pass of drawing ended, so images used since are the current pass's, which eviction keeps, and canvasLastPass its value when the pass before ended; canvasPassPosted says an endCanvasPass is posted.
 var (
 	canvasImageUse        uint64
 	canvasPass            uint64
+	canvasLastPass        uint64
 	canvasPassPosted      bool
 	canvasImageBytesLimit int64 = driver.DefaultImageCacheLimit
 )
@@ -918,7 +1010,8 @@ func SetImageCacheLimit(maxBytes int64) {
 // endCanvasPass ends the pass of drawing that used the images so far: they may be evicted from now on.
 func endCanvasPass() {
 	canvasPassPosted = false
-	canvasPass = canvasImageUse
+	canvasLastPass, canvasPass = canvasPass, canvasImageUse
+	trimCanvasFrames(0, 0)
 }
 
 // KeepCanvasImage pins key in the canvas and encoded image caches on behalf of owner so it is never evicted while kept; main thread only.
@@ -1028,6 +1121,16 @@ func evictCanvasImages(reserve int) {
 	}
 }
 
+// useCanvasImage counts an image drawn, in the pass under way.
+func useCanvasImage() {
+	canvasImageUse++
+	if !canvasPassPosted {
+		// Core Animation draws the layers a transaction changed before the main queue runs posted work.
+		canvasPassPosted = true
+		OnMain(endCanvasPass)
+	}
+}
+
 // canvasImage returns src's image, or nil while it loads, and has the
 // host draw again once it has loaded.
 func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
@@ -1035,12 +1138,7 @@ func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
 		return canvasFrame(src)
 	}
 	key := src.Key()
-	canvasImageUse++
-	if !canvasPassPosted {
-		// Core Animation draws the layers a transaction changed before the main queue runs posted work.
-		canvasPassPosted = true
-		OnMain(endCanvasPass)
-	}
+	useCanvasImage()
 	if im := canvasImages[key]; im != nil {
 		im.used = canvasImageUse
 		if im.image == 0 && !im.failed && host.Redraw != nil {
@@ -1095,15 +1193,17 @@ func canvasImage(src driver.ImageSource, host CanvasHost) *loadedImage {
 	return nil
 }
 
-// canvasFrames are the images canvases drew last from pixels, by the core's copy, the most recently drawn last: a few stay, so a canvas that draws again at the same versions makes none anew, and the rest go, as each version is a copy of its own; main thread only.
+// canvasFrames are the images canvases drew from pixels, by the core's copy, the least recently drawn first: those the last two passes of drawing drew all stay, so a canvas that draws again at the same versions makes none anew however many it draws, and of the others only a few, as each version is a copy of its own; main thread only.
 var canvasFrames []pixelFrame
 
 type pixelFrame struct {
 	pixels *image.RGBA
 	image  *loadedImage
+	// used is canvasImageUse as it was last drawn.
+	used uint64
 }
 
-// maxCanvasFrames and maxCanvasFramePixels bound the images kept from pixels, by count and by their pixels together (8 Mi, four 1920x1080 frames): a stream's older versions are never drawn again.
+// maxCanvasFrames and maxCanvasFramePixels bound the images kept from pixels, but for those the last two passes drew, by count and by the pixels of all of them together (8 Mi, four 1920x1080 frames): a stream's older versions are never drawn again. The bounds do not cap what the last two passes drew, so a canvas drawing more than they hold in a pass keeps two passes of its copies.
 const (
 	maxCanvasFrames      = 8
 	maxCanvasFramePixels = 1 << 23
@@ -1116,8 +1216,10 @@ func pixelCount(p *image.RGBA) int { return p.Rect.Dx() * p.Rect.Dy() }
 
 // canvasFrame returns the image of src's pixels, made at once.
 func canvasFrame(src driver.ImageSource) *loadedImage {
+	useCanvasImage()
 	for i, f := range canvasFrames {
 		if f.pixels == src.Pixels {
+			f.used = canvasImageUse
 			canvasFrames = append(append(canvasFrames[:i:i], canvasFrames[i+1:]...), f)
 			return f.image
 		}
@@ -1127,14 +1229,20 @@ func canvasFrame(src driver.ImageSource) *loadedImage {
 	if size := src.Size; size.Width > 0 && size.Height > 0 {
 		im.points = size
 	}
-	for len(canvasFrames) > 0 && (len(canvasFrames) >= maxCanvasFrames || canvasFramePixels+pixelCount(src.Pixels) > maxCanvasFramePixels) {
+	trimCanvasFrames(1, pixelCount(src.Pixels))
+	canvasFramePixels += pixelCount(src.Pixels)
+	canvasFrames = append(canvasFrames, pixelFrame{src.Pixels, im, canvasImageUse})
+	return im
+}
+
+// trimCanvasFrames releases the least recently drawn frames until frames more of pixels more fit the bounds, keeping those the last two passes drew: evicting one would make it again at the next pass, every pass, for a canvas that draws more than the bounds hold (#2743).
+func trimCanvasFrames(frames, pixels int) {
+	for len(canvasFrames) > 0 && canvasFrames[0].used <= canvasLastPass &&
+		(len(canvasFrames)+frames > maxCanvasFrames || canvasFramePixels+pixels > maxCanvasFramePixels) {
 		canvasFramePixels -= pixelCount(canvasFrames[0].pixels)
 		canvasFrames[0].image.release()
 		canvasFrames = slices.Delete(canvasFrames, 0, 1)
 	}
-	canvasFramePixels += pixelCount(src.Pixels)
-	canvasFrames = append(canvasFrames, pixelFrame{src.Pixels, im})
-	return im
 }
 
 // Tint paints c over what ctx holds in r, where it holds anything: a
@@ -1153,8 +1261,8 @@ func Tint(ctx uintptr, r CGRect, c driver.Color) {
 // arguments played before now play after (driver.CanvasDamage), 2 points
 // wider for anti-aliasing and rounded out to whole points; whole is set
 // where only drawing all of it is right. An empty area draws nothing.
-func Damaged(before, after []driver.DrawOp) (area CGRect, whole bool) {
-	d, ok := driver.CanvasDamage(before, after)
+func Damaged(drawing *driver.Drawing, before, after []driver.DrawOp) (area CGRect, whole bool) {
+	d, ok := driver.CanvasDamage(drawing, before, after)
 	if !ok {
 		return CGRect{}, true
 	}

@@ -7,7 +7,19 @@
 
 <p align="center">
   <strong>English</strong> |
-  <a href="README.zh-CN.md">简体中文</a>
+  <a href="docs/readme/README.zh-CN.md">简体中文</a> |
+  <a href="docs/readme/README.zh-TW.md">繁體中文</a> |
+  <a href="docs/readme/README.ja.md">日本語</a> |
+  <a href="docs/readme/README.ko.md">한국어</a> |
+  <a href="docs/readme/README.es.md">Español</a> |
+  <a href="docs/readme/README.fr.md">Français</a> |
+  <a href="docs/readme/README.de.md">Deutsch</a> |
+  <a href="docs/readme/README.pt.md">Português</a> |
+  <a href="docs/readme/README.ru.md">Русский</a> |
+  <a href="docs/readme/README.it.md">Italiano</a> |
+  <a href="docs/readme/README.vi.md">Tiếng Việt</a> |
+  <a href="docs/readme/README.id.md">Bahasa Indonesia</a> |
+  <a href="docs/readme/README.tr.md">Türkçe</a>
 </p>
 
 <p align="center">
@@ -72,10 +84,11 @@ Apps also embed in iOS, Android, Go desktop and web apps of their own. [ARCHITEC
 
 ## Getting started
 
-With [Go](https://go.dev/dl/) 1.27.3 or later, and Xcode for iOS, tvOS and watchOS, install `nsgo` ([other ways](docs/public/en/getting-started.md#install-nsgo)), then create an app and run it with hot reload:
+With [Go](https://go.dev/dl/) 1.27.4 or later, and Xcode for iOS, tvOS and watchOS, install `nsgo` ([other ways](docs/public/en/getting-started.md#install-nsgo)), then create an app and run it with hot reload:
 
 ```sh
 brew install nsgo-dev/tap/nsgo
+curl -fsSL https://nsgo.dev/install.sh | sh # or, without Homebrew, on macOS and Linux
 nsgo init -module example.com/hello hello   # -template tsx for a TSX app
 cd hello
 nsgo dev    # -target web, ios_simulator, tvos_simulator, watchos_simulator, android or miniprogram_wechat to run elsewhere
@@ -98,7 +111,13 @@ import (
 func Root(cx *core.Scope) core.Node {
 	count := core.NewSignal(cx, 0)
 	return core.View{Style: core.Style{Padding: core.All(24), Gap: 12}, Children: []core.Node{
-		core.Text{ContentFunc: func() string { return fmt.Sprintf("Pressed %d times", count.Get()) }},
+		core.Text{TestID: "presses", ContentFunc: func() string {
+			n := count.Get()
+			if n == 1 {
+				return "Pressed 1 time"
+			}
+			return fmt.Sprintf("Pressed %d times", n)
+		}},
 		ui.Button{Text: "Press me", OnPress: func() { count.Update(func(n int) int { return n + 1 }) }},
 	}}
 }
@@ -111,8 +130,11 @@ Its tests use the app as a user does, and `nsgo test` runs them headless or, wit
 ```go
 func TestPress(t *testing.T) {
 	app := nsgotest.Start(t, Root)
+	before := app.Find("id:presses").Text
 	app.Press("role:button Press me")
-	app.Find("text:Pressed 1 times")
+	if after := app.Find("id:presses").Text; after == before {
+		t.Fatalf("a press left the count at %q", after)
+	}
 }
 ```
 
@@ -128,6 +150,12 @@ The [docs](https://nsgo.dev/docs/) cover components and state, layout, styles, n
 
 Coding agents learn NSGo from its skill, `bunx skills add nsgo-dev/nsgo`, and read the docs as Markdown from [llms.txt](https://nsgo.dev/llms.txt).
 
+For games, [NSGo Game](https://github.com/nsgo-dev/game) builds 2D and 3D games on NSGo in Go, with a scene editor and project templates. Start from one, such as the 2D platformer, or pick another from [its templates](https://github.com/nsgo-dev/game/blob/main/docs/en/templates.md):
+
+```sh
+nsgo init platformer2d mygame
+```
+
 ## Development
 
 ```sh
@@ -135,6 +163,8 @@ go tool nsgo dev examples/gallery   # run the gallery
 go tool nsgo check                  # vet every package
 go tool nsgo test                   # every package's tests
 ```
+
+Run `go tool nsgo check` and `go tool nsgo test` on the commit you push, then fill the `Local CI` block in the pull request template, which `pr-triage.yml` turns into `local-ci-pass`, `local-ci-fail` or `local-ci-skipped`; [Making a change](https://nsgo.dev/docs/contributing/changes/) explains what the block needs.
 
 [Contributing](https://nsgo.dev/docs/contributing/) has the rest of the setup. Read [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](AGENTS.md) before changing code, and [CHANGELOG.md](CHANGELOG.md) for what changed since the last release.
 

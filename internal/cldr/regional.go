@@ -1,10 +1,6 @@
 package cldr
 
-import (
-	"strings"
-
-	"golang.org/x/text/language"
-)
+import "strings"
 
 // Regional is how a locale's region reads weeks, times and measures,
 // as CLDR 48's supplemental data has it, Intl's names for its values:
@@ -22,10 +18,10 @@ type Regional struct {
 // sets (-u-fw-, -u-hc-, -u-ms-, -u-mu-), else its region's, likely or
 // given, else its language's hours.
 func RegionalOf(locale string) Regional {
-	t, _ := language.Parse(strings.ReplaceAll(locale, "_", "-"))
-	region, _ := t.Region()
-	r := Regional{FirstDayOfWeek: firstDayOf(region.String()), HourCycle: cycleOf(hourLetter(dataAt(find(locale)))),
-		MeasurementSystem: measurementOf(region.String()), TemperatureUnit: temperatureOf(region.String())}
+	t, _ := ParseTag(locale)
+	region := t.CanonicalRegion()
+	r := Regional{FirstDayOfWeek: firstDayOf(region), HourCycle: cycleOf(hourLetter(dataAt(find(locale)))),
+		MeasurementSystem: measurementOf(region), TemperatureUnit: temperatureOf(region)}
 	if fw := weekdays[t.TypeForKey("fw")]; fw > 0 {
 		r.FirstDayOfWeek = fw
 	}
@@ -55,24 +51,16 @@ var weekdays = map[string]int{"mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, 
 // firstDayOf is CLDR's weekData firstDay of region, Monday where it
 // names none.
 func firstDayOf(region string) int {
-	switch {
-	case strings.Contains(sundayRegions, region) && len(region) == 2:
-		return 7
-	case strings.Contains(saturdayRegions, region) && len(region) == 2:
-		return 6
-	case region == "MV":
-		return 5
+	if len(region) != 2 {
+		return 1
+	}
+	for i := 0; i+3 < len(firstDays); i += 4 {
+		if firstDays[i:i+2] == region {
+			return int(firstDays[i+2] - '0')
+		}
 	}
 	return 1
 }
-
-// The regions whose weeks start on Sunday and on Saturday, CLDR 48's
-// weekData.
-const (
-	sundayRegions = "AG AS BD BR BS BT BW BZ CA CN CO DM DO ET GT GU HK HN ID IL IN JM JP KE KH KR LA MH MM MO MT MX MZ " +
-		"NI NP PA PE PH PK PR PT PY SA SG SV TH TT TW UM US VE VI WS YE ZA ZW"
-	saturdayRegions = "AE AF BH DJ DZ EG IQ IR JO KW LY OM QA SD SY"
-)
 
 // measurementOf is CLDR's measurementData of region.
 func measurementOf(region string) string {

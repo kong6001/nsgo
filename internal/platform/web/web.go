@@ -25,6 +25,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
+	"github.com/nsgo-dev/nsgo/internal/platform/wasmhost"
 	"github.com/nsgo-dev/nsgo/internal/platform/webstyle"
 	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
@@ -38,8 +39,10 @@ type Options struct {
 	// Mount is the CSS selector of the element the app fills; the body
 	// when empty.
 	Mount string
-	// ID names the app's entries in localStorage.
+	// ID names the app's browser storage.
 	ID string
+	// Storage selects the browser backend: localstorage (default) or indexeddb.
+	Storage string
 	// Components are the native components Native elements name.
 	Components driver.NativeComponents
 	// Fonts are font files under the app's resources, registered before
@@ -115,6 +118,9 @@ type surface struct {
 	notifications *webNotificationScheduler
 	doc           js.Value
 	host          js.Value
+
+	indexedStorage *indexedStorage
+
 	// envPin turns the page's environment into the app's, a test's pinned one under a test host; nil outside one.
 	envPin func(driver.Environment) driver.Environment
 	// simulate is the OS the page runs as (Options.OS).
@@ -123,6 +129,8 @@ type surface struct {
 	// their buttons out in.
 	rtl  bool
 	root *view
+	// drawn is whether the root's first batch is in the page, which the loader hears to take its launch screen away (announceDrawn).
+	drawn bool
 	// scrollsDue are the scroll views whose moves wait for reportScrolls
 	// (scrollSoon).
 	scrollsDue    []*view
@@ -178,7 +186,8 @@ type surface struct {
 	alerts         []*alert
 	scanner        *codeScanner
 	keys           []driver.KeyBinding // the keymap
-	live           js.Value            // the region announcements are read from
+	keyMatcher     driver.KeyMatcher
+	live           js.Value // the region announcements are read from
 	watch          watch
 	env            driver.Environment // as last sent
 	gestures       gestures
@@ -206,6 +215,7 @@ type surface struct {
 	selectedText   string
 	selectedRanges []driver.SelectedRange
 	scrollCSS      bool
+	barCSS         bool
 	stickyCSS      bool
 	// fieldCSS is whether fieldCSS is in the page.
 	fieldCSS bool
@@ -224,6 +234,8 @@ type surface struct {
 	closed   bool
 	// frameWanted is set while the app waits for a display frame.
 	frameWanted bool
+	// canvasRecoveryPending is set when the browser may have discarded its 2D backing buffers.
+	canvasRecoveryPending bool
 	// perf measures the surface when --nsgo-fps or nsgo test -fps asks.
 	perf       *engine.PerfMonitor
 	hud        *hud
@@ -278,30 +290,33 @@ type view struct {
 	textBoxOK bool
 	oneLine   bool
 	// placed is the frame place last set on el, while placedOK.
-	placed      driver.Bounds
-	placedOK    bool
-	elStyle     js.Value // el's style, once place has set it
-	events      driver.EventMask
-	input       *webInput    // a text field's
-	border      driver.Edges // the width of each side's border
-	size        driver.Size  // the frame's
-	scroll      driver.Size  // a scroll view's content size
-	sc          *scrollState
-	layout      *textLayout
-	image       *image
-	drawing     *driver.Drawing // a canvas's
-	gl          *glShader       // a shader view's
-	gpu         *gpuView        // a GPU view's
-	fx          *effect         // its effect, transition or navigation shader (effect.go)
-	glassActive bool            // Liquid Glass drawn via the HTML-in-Canvas shader (glass.go)
-	web         *webFrame       // a web view's
-	video       *video          // a video's
-	modal       driver.ModalAnimation
-	presented   bool     // a modal was inserted once
-	presentAnim js.Value // running entrance Web Animation, if any
-	cancelAnim  func()   // cancels presentAnim and releases its callbacks
-	hover       bool     // pointerenter and pointerleave are listened to
-	moves       bool     // pointermove is
+	placed        driver.Bounds
+	placedOK      bool
+	elStyle       js.Value // el's style, once place has set it
+	events        driver.EventMask
+	input         *webInput    // a text field's
+	border        driver.Edges // the width of each side's border
+	size          driver.Size  // the frame's
+	scroll        driver.Size  // a scroll view's content size
+	sc            *scrollState
+	bar           *webBar // its scroll bar, once it has shown
+	hoversBar     bool    // a multiline field's pointer moves show its bar
+	layout        *textLayout
+	image         *image
+	drawing       *driver.Drawing // a canvas's
+	canvasNodeEls []js.Value      // accessible DOM children for a canvas's nodes
+	gl            *glShader       // a shader view's
+	gpu           *gpuView        // a GPU view's
+	fx            *effect         // its effect, transition or navigation shader (effect.go)
+	glassActive   bool            // Liquid Glass drawn via the HTML-in-Canvas shader (glass.go)
+	web           *webFrame       // a web view's
+	video         *video          // a video's
+	modal         driver.ModalAnimation
+	presented     bool     // a modal was inserted once
+	presentAnim   js.Value // running entrance Web Animation, if any
+	cancelAnim    func()   // cancels presentAnim and releases its callbacks
+	hover         bool     // pointerenter and pointerleave are listened to
+	moves         bool     // pointermove is
 	// canvasRatio is the pixels per point of the last replay, including scroll zoom and style transforms.
 	canvasRatio float64
 	// canvasTile is the drawing-point rectangle painted in inner, and canvasSliced whether inner is positioned as a visible sub-rectangle.
@@ -368,26 +383,31 @@ type view struct {
 type listeners []listener
 
 type listener struct {
-	target js.Value
-	name   string
-	fn     js.Func
+	target  js.Value
+	name    string
+	fn      js.Func
+	capture bool
 }
 
 // on listens to name on target until the listeners are released.
 func (ls *listeners) on(target js.Value, name string, fn func(e js.Value)) {
+	ls.add(target, name, false, fn)
+}
+
+func (ls *listeners) add(target js.Value, name string, capture bool, fn func(e js.Value)) {
 	f := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		fn(args[0])
 		return nil
 	})
-	*ls = append(*ls, listener{target, name, f})
-	target.Call("addEventListener", name, f)
+	*ls = append(*ls, listener{target, name, f, capture})
+	target.Call("addEventListener", name, f, capture)
 }
 
 // release removes the listeners first, so no event queued for them can
 // call a released function.
 func (ls *listeners) release() {
 	for _, l := range *ls {
-		l.target.Call("removeEventListener", l.name, l.fn)
+		l.target.Call("removeEventListener", l.name, l.fn, l.capture)
 		l.fn.Release()
 	}
 	*ls = nil
@@ -422,14 +442,12 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 	host := doc.Get("body")
 	if opts.Mount != "" {
 		host = doc.Call("querySelector", opts.Mount)
+		setStyle(host, map[string]string{"position": "relative", "overflow": "hidden"})
+	} else {
+		setStyle(doc.Get("documentElement"), map[string]string{"width": "100%", "height": "100%"})
+		setStyle(host, map[string]string{"position": "relative", "overflow": "hidden", "margin": "0", "width": "100%", "height": "100%"})
 	}
-	setStyle(host, map[string]string{"position": "relative", "overflow": "hidden"})
-	if doc.Call("getElementById", "nsgo-base").IsNull() {
-		base := doc.Call("createElement", "style")
-		base.Set("id", "nsgo-base")
-		base.Set("textContent", baseCSS)
-		doc.Get("head").Call("appendChild", base)
-	}
+	pageStyle(doc, "nsgo-base", baseCSS)
 	s := &surface{doc: doc, host: host, components: opts.Components, unknown: map[string]bool{}, dom: newDOM(), effects: map[*view]bool{}}
 	s.animator = driver.NewAnimator(func(e driver.Event) { s.engine.Dispatch(e) })
 	// Inside the host, measured text inherits what drawn text does.
@@ -462,7 +480,12 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 		Updater:   s.initUpdates(opts),
 		ReadAsset: readAsset,
 		Size:      s.size(), Environment: s.env, NetworkWatcher: networkWatcher{}, Appearance: opts.Appearance,
-		Storage: engine.NewStorage(newLocalStorage(opts.ID)),
+	}
+	if opts.Storage == "indexeddb" {
+		s.indexedStorage = newIndexedStorage(opts.ID)
+		eopts.Storage = engine.NewStorageWithQuota(s.indexedStorage, indexedStorageQuota)
+	} else {
+		eopts.Storage = engine.NewStorage(newLocalStorage(opts.ID))
 	}
 	if opts.Perf || (test != nil && test.options.FPS) {
 		s.perf = engine.NewPerfMonitor()
@@ -713,14 +736,25 @@ func fontStyle(t driver.TextStyle) map[string]string {
 	if driver.KeepAllWords(t.Font.Language) {
 		wordBreak = "keep-all"
 	}
+	variations := "normal"
+	if v := driver.FontCSSVariationSettings(t.Font); v != "" {
+		variations = v
+	}
+	features := "normal"
+	if len(t.Font.Features) > 0 {
+		if f := driver.FontCSSFeatureSettings(t.Font); f != "" {
+			features = f
+		}
+	}
 	return map[string]string{
 		"font-family": family, "font-size": webstyle.Px(t.Font.Size), "font-weight": fmt.Sprint(t.Font.Weight),
 		"font-style": italic, "line-height": lineHeight, "letter-spacing": webstyle.Px(t.LetterSpacing),
 		"color": webstyle.Color(t.Color), "text-align": align, "text-decoration-line": decoration,
 		"text-decoration-style": webstyle.DecorationStyles[t.DecorationStyle], "text-decoration-color": decorationColor,
 		"text-decoration-thickness": thickness, "text-underline-offset": offset,
-		"font-variant-caps": caps, "font-variant-numeric": numeric, "direction": direction,
-		"word-break": wordBreak,
+		"font-variant-caps": caps, "font-variant-numeric": numeric,
+		"font-variation-settings": variations, "font-feature-settings": features,
+		"direction": direction, "word-break": wordBreak,
 	}
 }
 
@@ -743,6 +777,8 @@ type richText struct {
 	attachments []driver.TextAttachment
 	// copies are what a copy takes in place of each attachment (driver.TextSpan.Copy).
 	copies []string
+	// copyItems are extra clipboard representations for single-attachment copies (driver.TextSpan.CopyItem).
+	copyItems []*driver.ClipboardItem
 	// drawn is CSS over style for the element that draws the text: a
 	// clipped text is measured as clamped and drawn cut by its box.
 	drawn    map[string]string
@@ -943,18 +979,27 @@ func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 		at = end
 	}
 	var copies []string
+	var copyItems []*driver.ClipboardItem
 	for i, a := range t.Attachments {
 		for _, sp := range t.Spans {
-			if sp.Start == a.Offset && sp.Copy != "" {
-				if copies == nil {
-					copies = make([]string, len(t.Attachments))
+			if sp.Start == a.Offset {
+				if sp.Copy != "" {
+					if copies == nil {
+						copies = make([]string, len(t.Attachments))
+					}
+					copies[i] = sp.Copy
 				}
-				copies[i] = sp.Copy
+				if sp.CopyItem != nil && len(sp.CopyItem.Representations) > 0 {
+					if copyItems == nil {
+						copyItems = make([]*driver.ClipboardItem, len(t.Attachments))
+					}
+					copyItems[i] = sp.CopyItem
+				}
 			}
 		}
 	}
-	p := &preparedText{s: s, richText: richText{text: t.Text, language: t.Style.Font.Language, style: style, spans: spans,
-		attachments: t.Attachments, copies: copies, drawn: drawn, maxLines: t.MaxLines, para: ps}}
+	p := &preparedText{s: s, text: t.Text, language: t.Style.Font.Language, style: style, spans: spans,
+		attachments: t.Attachments, copies: copies, copyItems: copyItems, drawn: drawn, maxLines: t.MaxLines, para: ps}
 	if len(spans) == 0 && len(t.Attachments) == 0 && oneLine(t.Text) {
 		p.line = ps.line
 	}
@@ -1024,14 +1069,14 @@ type paragraphStyle struct {
 }
 
 type paragraphKey struct {
-	style     driver.TextStyle
+	style     driver.TextStyleKey
 	shadow    driver.TextShadow
 	maxLines  int
 	ellipsize driver.EllipsizeMode
 }
 
 func (s *surface) paragraphStyle(t *driver.AttributedText) *paragraphStyle {
-	key := paragraphKey{t.Style, t.Shadow, t.MaxLines, t.Ellipsize}
+	key := paragraphKey{driver.TextStyleKeyOf(t.Style), t.Shadow, t.MaxLines, t.Ellipsize}
 	if ps, ok := s.paragraphs[key]; ok {
 		return ps
 	}
@@ -1149,6 +1194,11 @@ func (r *richText) appendText(doc, el js.Value, start, end int) {
 		ph.Call("setAttribute", "data-attachment", i)
 		if i < len(r.copies) && r.copies[i] != "" {
 			ph.Call("setAttribute", "data-copy", r.copies[i])
+		}
+		if i < len(r.copyItems) && r.copyItems[i] != nil {
+			if encoded := encodeWebCopyItem(r.copyItems[i]); encoded != "" {
+				ph.Call("setAttribute", "data-copy-item", encoded)
+			}
 		}
 		setStyle(ph, map[string]string{
 			"display": "inline-block", "vertical-align": align,
@@ -1476,6 +1526,18 @@ func (s *surface) Mount(b *driver.MountBatch) {
 	done := s.perfWork(true)
 	driver.Apply(b, s.mount)
 	done()
+	s.announceDrawn()
+}
+
+// announceDrawn tells nsgo.js, the loader, once the app's first frame is in the page, so the page's launch screen fades away over it rather than leaving before the app draws.
+func (s *surface) announceDrawn() {
+	if s.drawn || s.root == nil {
+		return
+	}
+	s.drawn = true
+	if shown := wasmhost.Field("shown"); shown.Type() == js.TypeFunction {
+		shown.Invoke()
+	}
 }
 
 // mount applies b to the page at once, which runs on its one thread.
@@ -1589,6 +1651,9 @@ func (s *surface) mount(b *driver.MountBatch) {
 		case driver.ItemPickDirectories:
 			s.pickDirectories(it.Count)
 			continue
+		case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
+			continue
 		case driver.ItemPickScreenColor:
 			s.pickScreenColor(it.Count)
 			continue
@@ -1603,6 +1668,13 @@ func (s *surface) mount(b *driver.MountBatch) {
 			continue
 		case driver.ItemCapture:
 			s.capture(it.ID, it.Count)
+			continue
+		case driver.ItemRenderDrawing:
+			if ch := canvases.Load(); ch != nil {
+				ch.renderDrawing(s, it.Count, it.RenderDrawing)
+			} else {
+				s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
+			}
 			continue
 		case driver.ItemShare:
 			s.share(*it.Share, it.Count)
@@ -1745,6 +1817,9 @@ func (s *surface) mount(b *driver.MountBatch) {
 				v.sc.stopRaster()
 				v.sc.stopZoom()
 			}
+			if v.bar != nil {
+				v.bar.stop()
+			}
 			v.stopTransformRaster()
 			delete(s.slicedCanvases, v)
 			s.dom.forget(it.ID)
@@ -1788,11 +1863,13 @@ func (s *surface) mount(b *driver.MountBatch) {
 				v.gl.release()
 			}
 			if v.gpu != nil {
-				v.gpu.release()
+				if g := gpus.Load(); g != nil {
+					g.release(v.gpu)
+				}
 				v.gpu = nil
 			}
 			if v.web != nil {
-				v.web.closePort()
+				v.web.close()
 			}
 			if v.video != nil {
 				v.video.release()
@@ -1843,7 +1920,9 @@ func (s *surface) mount(b *driver.MountBatch) {
 					}
 				}
 				if v.kind == driver.KindGPU && v.gpu != nil {
-					s.resizeGPU(v)
+					if g := gpus.Load(); g != nil {
+						g.resize(s, v)
+					}
 				}
 				if v.kind == driver.KindScroll {
 					v.placeContent() // centering and snap points follow the size
@@ -1926,7 +2005,9 @@ func (s *surface) mount(b *driver.MountBatch) {
 			}
 		case driver.ItemGPU:
 			if v.gpu != nil && it.GPU != nil {
-				s.configureGPU(v, *it.GPU)
+				if g := gpus.Load(); g != nil {
+					g.configure(s, v, *it.GPU)
+				}
 			}
 		case driver.ItemScrollTo:
 			if v.kind == driver.KindScroll {
@@ -1971,7 +2052,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			}
 			setAttr(el, "aria-label", it.Value)
 		case driver.ItemAccessibilityFocus:
-			v.focusAccessibility()
+			v.focusAccessibilityNode(it.Value)
 		case driver.ItemViewProps:
 			v.disabled = it.ViewProps.Disabled
 			v.props = *it.ViewProps
@@ -2031,7 +2112,9 @@ func (s *surface) mount(b *driver.MountBatch) {
 			s.requestGlassPaint()
 		}
 	}
-	s.initPendingGPUs()
+	if g := gpus.Load(); g != nil {
+		g.initPending(s)
+	}
 	if s.animator.Running() || len(s.shading) > 0 || len(s.transitions) > 0 {
 		s.startTicking()
 	}
@@ -2115,7 +2198,9 @@ func (s *surface) create(id driver.NodeID, kind driver.ViewKind) *view {
 			sh.create(s, v)
 		}
 	case driver.KindGPU:
-		s.createGPU(v)
+		if g := gpus.Load(); g != nil {
+			g.create(s, v)
+		}
 	case driver.KindScroll:
 		v.css().set1("overflow", "auto")
 		v.content = s.element("div")
@@ -2155,7 +2240,9 @@ func (s *surface) setViewStyle(v *view, vs *driver.ViewStyle) {
 				sh.shadeLater(s, v)
 			}
 		case driver.KindGPU:
-			s.resizeGPU(v)
+			if g := gpus.Load(); g != nil {
+				g.resize(s, v)
+			}
 		}
 		if v.kind != driver.KindScroll {
 			kids := v.el.Get("children")
@@ -2444,7 +2531,9 @@ var roles = map[driver.Role]string{
 	driver.RoleGrid:         "grid",
 	driver.RoleRowGroup:     "rowgroup",
 	driver.RoleRow:          "row",
+	driver.RoleTreeGrid:     "treegrid",
 	driver.RoleColumnHeader: "columnheader",
+	driver.RoleRowHeader:    "rowheader",
 	driver.RoleCell:         "cell",
 
 	driver.RoleListbox:          "listbox",
@@ -2543,6 +2632,16 @@ func setViewProps(v *view, p *driver.ViewProps) {
 		level = strconv.Itoa(p.Level)
 	}
 	setAttr(el, "aria-level", level)
+	count := func(n int) string {
+		if n > 0 {
+			return strconv.Itoa(n)
+		}
+		return ""
+	}
+	setAttr(el, "aria-rowindex", count(p.Position.RowIndex))
+	setAttr(el, "aria-rowcount", count(p.Position.RowCount))
+	setAttr(el, "aria-posinset", count(p.Position.PosInSet))
+	setAttr(el, "aria-setsize", count(p.Position.SetSize))
 	var lo, hi, now string
 	if val := p.Value; val.IsRange() {
 		f := func(x float32) string { return strconv.FormatFloat(float64(x), 'g', -1, 32) }
@@ -2598,9 +2697,7 @@ func (s *surface) setPointer(v *view, p *driver.ViewProps) {
 			return
 		}
 		s.pointerCSS = true
-		el := s.doc.Call("createElement", "style")
-		el.Set("textContent", pointerCSS)
-		s.doc.Get("head").Call("appendChild", el)
+		pageStyle(s.doc, "nsgo-pointer", pointerCSS)
 	}
 	classes := v.el.Get("classList")
 	for pe, name := range pointerClasses {
@@ -2656,6 +2753,24 @@ func (v *view) focusAccessibility() {
 		v.setTabIndex()
 	}
 	el.Call("focus")
+}
+
+// focusAccessibilityNode moves focus to the named CanvasNode, or to v when
+// nodeID is empty.
+func (v *view) focusAccessibilityNode(nodeID string) {
+	if nodeID == "" {
+		v.focusAccessibility()
+		return
+	}
+	for _, el := range v.canvasNodeEls {
+		if el.Call("getAttribute", "data-canvas-node-id").String() == nodeID {
+			if !el.Call("hasAttribute", "tabindex").Bool() {
+				setAttr(el, "tabindex", "-1")
+			}
+			el.Call("focus")
+			return
+		}
+	}
 }
 
 // pressable reports whether v captures presses on its descendants.
@@ -2775,6 +2890,7 @@ func (s *surface) hostPagePoint(x, y float64) driver.Point {
 
 func (s *surface) mouseButtonDown(e js.Value) {
 	defer s.perfWork(false)()
+	s.keyMatcher.Reset()
 	btn := domMouseButton(e.Get("button").Int())
 	if btn == driver.MouseButtonNone || s.engine == nil {
 		return
@@ -2947,6 +3063,7 @@ func (s *surface) windowCommand(c *driver.WindowCommand) {
 		s.closeNotifications()
 		s.clearDisplayHolds()
 		s.losePointerLock()
+		s.classes.close(s.doc)
 	}
 }
 
@@ -2964,6 +3081,7 @@ var ignore = js.FuncOf(func(js.Value, []js.Value) any { return nil })
 // listeners see presses outside views and Escape anywhere.
 func (s *surface) listen() {
 	var ls listeners
+	s.listenCanvasRecovery(&ls)
 	for _, name := range []string{"pointerup", "touchend", "click"} {
 		ls.on(s.host, name, s.activateAudio)
 	}
@@ -3012,7 +3130,9 @@ func (s *surface) listen() {
 			if !modifierKey(args[0].Get("key").String()) {
 				s.engine.InputModality(driver.ModalityKeyboard)
 			}
-			if !s.focusKeyDown(args[0]) {
+			if s.focusKeyDown(args[0]) {
+				s.keyMatcher.Reset()
+			} else {
 				s.shortcut(args[0])
 			}
 		}
@@ -3265,9 +3385,7 @@ func (s *surface) pressOutside(e js.Value) {
 	}
 }
 
-// escape cancels the topmost alert, or clears a text selection, or
-// reports back unless a text field takes Escape. It also gives Select All
-// to text selections.
+// escape cancels the topmost alert, or clears a text selection, or reports back unless an element that edits, other than an input's field, takes Escape: Escape goes back from a field, as on the other platforms. It also gives Select All to text selections.
 func (s *surface) escape(e js.Value) {
 	if !s.owns() {
 		return
@@ -3297,7 +3415,7 @@ func (s *surface) escape(e js.Value) {
 		}
 		return
 	}
-	if !editing(s.doc.Get("activeElement")) {
+	if el := s.doc.Get("activeElement"); !editing(el) || s.fieldOf(el) != nil {
 		s.engine.Dispatch(driver.Event{Kind: driver.EventBack})
 	}
 }
@@ -3352,6 +3470,9 @@ func (s *surface) keyDown(e js.Value) {
 	defer s.perfWork(false)()
 	k := e.Get("key").String()
 	el := e.Get("target")
+	if s.canvasNodeKeyDown(e, el) {
+		return
+	}
 	v := s.target(el)
 	if v == nil || v.kind == driver.KindInput {
 		return

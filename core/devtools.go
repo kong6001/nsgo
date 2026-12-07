@@ -82,6 +82,7 @@ func (cx *Scope) devOwner() *Scope {
 func devSignal[T any](owner *Scope, s *Signal[T]) {
 	d := s.rt.dev
 	d.next++
+	s.setDevID(d.next)
 	w := weak.Make(s)
 	v := &devValue{id: d.next, site: callerSite(3), typ: reflect.TypeFor[T]().String(),
 		get: func() string {
@@ -324,6 +325,13 @@ func (s *devSurface) Post(fn func())             { s.t.root.Post(fn) }
 func (s *devSurface) Highlight(on bool)          { s.highlights(func(h *highlights) { h.updates = on }) }
 func (s *devSurface) Follow(f devtools.Follower) { s.t.follower = f }
 
+func (s *devSurface) Locale() string {
+	if l := s.t.reportedLocale.Load(); l != nil {
+		return *l
+	}
+	return ""
+}
+
 func (s *devSurface) highlights(fn func(*highlights)) {
 	if h := s.t.highlights; h != nil {
 		fn(h)
@@ -481,7 +489,7 @@ func (s *devSurface) element(n *node, walk func(*node) []devtools.Node, geometry
 	b, box := t.devBox(n, geometry)
 	e := devtools.Node{ID: uint32(n.id), Kind: kindNames[n.kind], TestID: n.props.TestID, Role: driver.RoleName(n.props.Role),
 		Label: n.props.Label, Bounds: [4]float32{float32(b.Origin.X), float32(b.Origin.Y), float32(b.Size.Width), float32(b.Size.Height)},
-		Hidden: n.hidden || n.style.Display == DisplayNone, Style: styleProps(n.style), Selector: selectorFor(n), Box: box}
+		Hidden: n.hidden || n.style.Display == DisplayNone, Style: styleProps(*n.style), Selector: selectorFor(n), Box: box}
 	if e.Kind == "" {
 		e.Kind = "View"
 	}
@@ -568,6 +576,7 @@ func (s *devSurface) Owners() devtools.Owner {
 	walk = func(o *Scope) (devtools.Owner, bool) {
 		count++
 		out := devtools.Owner{Name: "scope"}
+		s.fillOwnerCausal(o, &out)
 		if c, ok := d.components[o]; ok {
 			out.Name, out.Site = c.name, c.site
 		}
@@ -577,6 +586,7 @@ func (s *devSurface) Owners() devtools.Owner {
 			if dc := d.comps[o.comp]; dc != nil {
 				out.Site = d.siteOf(o.comp, dc)
 				c := devtools.Computation{Kind: kind, Site: out.Site, Runs: dc.runs}
+				s.fillCompCausal(o.comp, &c)
 				if dc.value != nil {
 					c.Value = clip(dc.value())
 					if o.comp.subs != nil {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/webstyle"
@@ -33,9 +34,12 @@ type mounter struct {
 	// dropped records once the kinds this mounter has no case for, so the
 	// missing view is said out loud instead of vanishing in a switch.
 	dropped map[driver.ItemKind]bool
+	// droppedNative records once the native component names this mounter has no renderer for.
+	droppedNative map[string]bool
 	// keys is the surface's keyboard shortcut table, which the page's
 	// physical key events are matched against here.
-	keys []driver.KeyBinding
+	keys       []driver.KeyBinding
+	keyMatcher driver.KeyMatcher
 	// focused is the view with the keyboard focus, for a shortcut that
 	// must not fire while an input edits text; reportedFocus is the last
 	// focus reported to the engine so focus changes always pair blur and
@@ -54,6 +58,10 @@ type mounter struct {
 	pending []driver.Event
 	// packedAtlas says the host draws an atlas from one canvas op.
 	packedAtlas bool
+	// clipboard mirrors the text last written to the system pasteboard by the app or the test host, since ordinary HarmonyOS HAPs cannot read back pasteboard.getData() without ohos.permission.READ_PASTEBOARD.
+	clipboard string
+	// cookieFilters tracks the filter of each in-flight WebCookiesList request so the host's reply can be filtered and ordered in Go.
+	cookieFilters map[uint32]driver.WebCookieFilter
 }
 
 // view is what the render layer keeps for a view.
@@ -63,17 +71,21 @@ type view struct {
 	// parent, frame, order and pressable are what a press at a point needs:
 	// the view's frame in its parent, the order it was inserted in, and
 	// whether it asks for a press.
-	parent    driver.NodeID
-	frame     driver.Bounds
-	order     uint32
-	pressable bool
-	disabled  bool
-	style     driver.ViewStyle
-	text      *driver.TextContent
-	value     string
-	selection driver.TextRange
-	selected  bool // a native selection callback has supplied selection
-	events    driver.EventMask
+	parent        driver.NodeID
+	frame         driver.Bounds
+	order         uint32
+	pressable     bool
+	disabled      bool
+	readonly      bool
+	masked        bool
+	maxLength     int
+	pasteBehavior driver.PasteBehavior
+	style         driver.ViewStyle
+	text          *driver.TextContent
+	value         string
+	selection     driver.TextRange
+	selected      bool // a native selection callback has supplied selection
+	events        driver.EventMask
 	// edits counts the user's edits, so a value the engine computed from an
 	// older edit is dropped instead of overwriting what was typed since.
 	edits   uint32
@@ -87,8 +99,12 @@ type view struct {
 	// screen is a screen's system header config, when it has one, and the last EventScreenInsets sent for it.
 	screen         *driver.ScreenConfig
 	reportedInsets *driver.Edges
-	content        driver.Size
-	offset         driver.Point
+	// web is a web view's current config, kept for host-side navigation policy checks such as OpenWindowEvent.
+	web *driver.WebConfig
+	// tabBar holds the accumulated props and reported size of a core.TabBar native view.
+	tabBar  *harmonyTabBar
+	content driver.Size
+	offset  driver.Point
 	// applied counts the scrolls the engine asked for, which its event
 	// answers carry.
 	applied   uint32
@@ -115,10 +131,12 @@ func (m *mounter) imagePixels(it *driver.MountItem) {
 
 func newMounter(s *surface) *mounter {
 	return &mounter{
-		s:       s,
-		views:   map[driver.NodeID]*view{},
-		scene:   newTouchScene(nil),
-		dropped: map[driver.ItemKind]bool{},
+		s:             s,
+		views:         map[driver.NodeID]*view{},
+		scene:         newTouchScene(nil),
+		dropped:       map[driver.ItemKind]bool{},
+		droppedNative: map[string]bool{},
+		cookieFilters: map[uint32]driver.WebCookieFilter{},
 	}
 }
 
@@ -157,6 +175,7 @@ func (m *mounter) mount(b *driver.MountBatch) {
 		}
 	}
 	m.reportScreenInsets()
+	m.reportTabBarSizes()
 	if m.anim != nil && m.anim.Running() {
 		m.s.RequestFrame()
 	}
@@ -220,6 +239,95 @@ func (m *mounter) reportScreenInsets() {
 	}
 }
 
+// emitTabBar writes op "tb" when v's serialized tab bar config changed.
+func (m *mounter) emitTabBar(v *view) bool {
+	if v == nil || v.tabBar == nil {
+		return false
+	}
+	raw := v.tabBar.marshal()
+	if raw == v.tabBar.lastJSON {
+		return false
+	}
+	v.tabBar.lastJSON = raw
+	m.o.op("tb", v.id).str(raw)
+	return true
+}
+
+// reportTabBarSizes updates each mounted core.TabBar's safe-area overlap and
+// dark appearance, flushes any changed "tb" op, and reports EventNativeSize
+// whenever the bar's natural size changes.
+func (m *mounter) reportTabBarSizes() {
+	var rw, rh driver.Points
+	if root := m.views[m.root]; root != nil {
+		rw, rh = root.frame.Size.Width, root.frame.Size.Height
+	}
+	var safe driver.Edges
+	var dark, rtl bool
+	if m.s != nil {
+		if rw <= 0 || rh <= 0 {
+			rw, rh = m.s.size0.Width, m.s.size0.Height
+		}
+		safe = m.s.env.SafeArea
+		dark = m.s.env.Dark
+		rtl = m.s.env.RTL
+	}
+	flushed := false
+	for _, v := range m.views {
+		if v == nil || v.tabBar == nil {
+			continue
+		}
+		var overlap driver.Edges
+		if !v.style.Hidden && rw > 0 && rh > 0 && v.frame.Size.Width > 0 && v.frame.Size.Height > 0 {
+			var ox, oy driver.Points
+			for p := v; p != nil && p.id != m.root; p = m.views[p.parent] {
+				ox += p.frame.Origin.X
+				oy += p.frame.Origin.Y
+				if p.parent == 0 {
+					break
+				}
+			}
+			overlap = driver.Edges{
+				Top:    max(0, safe.Top-oy),
+				Left:   max(0, safe.Left-ox),
+				Right:  max(0, safe.Right-max(0, rw-(ox+v.frame.Size.Width))),
+				Bottom: max(0, safe.Bottom-max(0, rh-(oy+v.frame.Size.Height))),
+			}
+		}
+		size, insetBottom, insetLeft, insetRight := v.tabBar.naturalSize(overlap, rtl)
+		if v.tabBar.spec.InsetBottom != insetBottom || v.tabBar.spec.InsetLeft != insetLeft ||
+			v.tabBar.spec.InsetRight != insetRight || v.tabBar.spec.Dark != dark {
+			v.tabBar.spec.InsetBottom = insetBottom
+			v.tabBar.spec.InsetLeft = insetLeft
+			v.tabBar.spec.InsetRight = insetRight
+			v.tabBar.spec.Dark = dark
+			if m.emitTabBar(v) {
+				flushed = true
+			}
+		}
+		if !v.tabBar.hasReportedSize || v.tabBar.reportedSize != size {
+			v.tabBar.hasReportedSize = true
+			v.tabBar.reportedSize = size
+			if m.s.canDispatch() {
+				m.s.dispatch(driver.Event{Kind: driver.EventNativeSize, ID: v.id, Size: size})
+			}
+		}
+	}
+	if flushed && m.s != nil && !m.s.bridge.IsUndefined() && !m.s.bridge.IsNull() {
+		m.flush()
+	}
+}
+
+// tabSelected dispatches EventNative "change" when the user taps tab index.
+func (m *mounter) tabSelected(id driver.NodeID, index int) {
+	v := m.views[id]
+	if v == nil || v.tabBar == nil || index < 0 || index >= len(v.tabBar.spec.Items) {
+		return
+	}
+	if m.s.canDispatch() {
+		m.s.dispatch(driver.Event{Kind: driver.EventNative, ID: id, Text: "change", Data: float64(index)})
+	}
+}
+
 // applyAnimated writes what the animator moved this frame: each view's
 // style with its animated values, and each canvas's drawing with its slots.
 // It reports whether it wrote anything, which is a frame the screen shows.
@@ -236,7 +344,7 @@ func (m *mounter) applyAnimated() bool {
 	})
 	m.anim.ChangedCanvases(func(id driver.NodeID) {
 		if v := m.views[id]; v != nil && v.drawing != nil {
-			m.o.op("cv", id).str(encodeCanvas(m.anim.CanvasOps(id, v.drawing), m.packedAtlas))
+			m.o.op("cv", id).str(encodeCanvas(v.drawing, m.anim.CanvasOps(id, v.drawing), m.packedAtlas))
 			changed = true
 		}
 	})
@@ -326,7 +434,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 				ops = m.anim.CanvasOps(it.ID, it.Drawing)
 			}
 		}
-		m.o.op("cv", it.ID).str(encodeCanvas(ops, m.packedAtlas))
+		m.o.op("cv", it.ID).str(encodeCanvas(it.Drawing, ops, m.packedAtlas))
 	case driver.ItemImage:
 		src, fit, data, nearest := "", "cover", "", false
 		if it.Image != nil {
@@ -444,9 +552,11 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 	case driver.ItemReadClipboard:
 		m.s.bridge.Call("clipread", int(it.Clipboard), int(it.Count))
 	case driver.ItemSetClipboard:
+		m.clipboard = it.Value
 		m.s.bridge.Call("clipset", it.Value)
 	case driver.ItemSetClipboardImage:
 		if data, ok := it.Data.([]byte); ok && len(data) > 0 {
+			m.clipboard = ""
 			m.s.bridge.Call("clipimage", base64.StdEncoding.EncodeToString(data))
 		}
 	case driver.ItemOpenURL:
@@ -469,6 +579,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 			limit = it.Directories.Limit
 		}
 		m.s.bridge.Call("pickdirectories", int(it.Count), limit)
+	case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
+		m.s.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
 	case driver.ItemSaveFile:
 		m.saveFile(it.Save, it.Count)
 	case driver.ItemVideo:
@@ -491,12 +603,55 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.o.op("vseek", it.ID).num(it.Time.Seconds())
 	case driver.ItemWeb:
 		if c := it.Web; c != nil {
-			m.o.op("web", it.ID).str(c.Source.Src).boolean(c.NoJavaScript).str(c.InjectedJavaScriptBeforeContent).str(c.InjectedJavaScript)
+			if v := m.views[it.ID]; v != nil {
+				v.web = cloneWebConfig(c)
+			}
+			if data, err := encodeWebConfig(c); err == nil {
+				m.o.op("web", it.ID).str(data)
+			}
 		}
 	case driver.ItemWebCookies:
-		m.s.dispatch(driver.NoWebCookies(it))
+		m.webCookies(it)
 	case driver.ItemWebCommand:
-		m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(it.Value)
+		switch it.WebCommand {
+		case driver.WebPostMessage:
+			m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(driver.WebMessageScript(it.Value))
+		case driver.WebLoad:
+			src, _ := it.Data.(*driver.WebSource)
+			if data, err := encodeWebLoad(src); err == nil {
+				m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(data)
+			}
+		case driver.WebSendInput:
+			// Env.CanSendInput is false on HarmonyOS.
+		default:
+			m.o.op("wcmd", it.ID).num(float64(it.WebCommand)).str(it.Value)
+		}
+	case driver.ItemNative:
+		if it.Native == nil {
+			break
+		}
+		if it.Native.Component != driver.TabBarComponent {
+			if m.droppedNative == nil {
+				m.droppedNative = map[string]bool{}
+			}
+			if !m.droppedNative[it.Native.Component] {
+				m.droppedNative[it.Native.Component] = true
+				log.Printf("nsgo harmony: native component %q has no renderer", it.Native.Component)
+			}
+			break
+		}
+		if v := m.views[it.ID]; v != nil {
+			if v.tabBar == nil {
+				v.tabBar = &harmonyTabBar{}
+			}
+			if m.s != nil {
+				v.tabBar.spec.Dark = m.s.env.Dark
+			}
+			v.tabBar.applyProps(it.Native.Props, func(d *driver.Drawing) string {
+				return canvasJSON(d, d.Ops, false)
+			})
+			m.emitTabBar(v)
+		}
 	case driver.ItemScreen:
 		if c := it.Screen; c != nil {
 			if v := m.views[it.ID]; v != nil {
@@ -516,6 +671,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.o.op("match", it.ID).num(float64(it.Before))
 	case driver.ItemKeymap:
 		m.keys = append([]driver.KeyBinding(nil), it.Keys...)
+		m.keyMatcher.SetKeymap(m.keys)
 		m.heldKeys = it.HeldKeys
 	case driver.ItemAppearance:
 		m.o.op("app", 0).num(float64(it.Appearance))
@@ -592,6 +748,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		m.s.dispatch(driver.Event{Kind: driver.EventNotification, Count: it.Count, Finished: false})
 	case driver.ItemCapture:
 		m.s.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
+	case driver.ItemRenderDrawing:
+		m.s.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 	case driver.ItemShare:
 		// The SDK has no share sheet, so the app hears that rather than
 		// waiting for an answer that never comes.
@@ -797,6 +955,11 @@ func (m *mounter) input(id driver.NodeID, c *driver.InputConfig) {
 	}
 	if v := m.views[id]; v != nil {
 		v.disabled = c.Disabled
+		v.multiline = c.Multiline
+		v.readonly = c.Readonly
+		v.masked = c.Masked
+		v.maxLength = c.MaxLength
+		v.pasteBehavior = c.PasteBehavior
 	}
 	f := c.Style.Font
 	if f.Size == 0 {
@@ -804,9 +967,6 @@ func (m *mounter) input(id driver.NodeID, c *driver.InputConfig) {
 	}
 	if f.Weight == 0 {
 		f.Weight = 400
-	}
-	if v := m.views[id]; v != nil {
-		v.multiline = c.Multiline
 	}
 	m.o.op("in", id).str(c.Placeholder).num(float64(f.Size)).num(float64(f.Weight)).
 		str(webstyle.Color(c.Style.Color)).str(webstyle.Fill(c.PlaceholderColor)).
@@ -889,6 +1049,7 @@ func (m *mounter) reportFocus(id driver.NodeID) {
 	}
 	m.focused = id
 	m.nativeFocused = id
+	m.keyMatcher.Reset()
 	if m.reportedFocus == id {
 		return
 	}
@@ -904,6 +1065,7 @@ func (m *mounter) reportBlur(id driver.NodeID) {
 	if m.nativeFocused == id {
 		m.nativeFocused = 0
 	}
+	m.keyMatcher.Reset()
 	if m.reportedFocus != id {
 		return
 	}
@@ -955,12 +1117,12 @@ func holds(b driver.Bounds, p driver.Point) bool {
 	return p.X >= b.Origin.X && p.Y >= b.Origin.Y && p.X < b.Origin.X+b.Size.Width && p.Y < b.Origin.Y+b.Size.Height
 }
 
-// inScrollViewports reports whether p is inside the viewport of every scroll view around v.
+// inScrollViewports reports whether p is inside the bounds of every scroll view or Overflow: Hidden clipping ancestor around v.
 func (m *mounter) inScrollViewports(v *view, p driver.Point) bool {
 	seen := map[driver.NodeID]bool{v.id: true}
 	for a := m.views[v.parent]; a != nil && !seen[a.id]; a = m.views[a.parent] {
 		seen[a.id] = true
-		if a.kind != driver.KindScroll {
+		if a.kind != driver.KindScroll && !a.style.Clip {
 			continue
 		}
 		if b, _ := m.surfaceBounds(a); !holds(b, p) {
@@ -1015,6 +1177,9 @@ func (m *mounter) scrollTarget(p driver.Point) driver.NodeID {
 
 // press reports a press on id at page.
 func (m *mounter) press(id driver.NodeID, kind driver.EventKind, page driver.Point, mods driver.Modifiers) {
+	if kind == driver.EventPressDown {
+		m.keyMatcher.Reset()
+	}
 	m.s.dispatch(driver.Event{Kind: kind, ID: id, Point: page, Page: page, Modifiers: mods})
 }
 
@@ -1052,7 +1217,7 @@ func (m *mounter) key(code driver.NodeID, action, mods int, text string) {
 	}()
 }
 
-func (m *mounter) matchKey(name string, mods int, repeat, editing bool) {
+func (m *mounter) matchKey(name string, mods int, repeat, editing bool) bool {
 	rest := ""
 	if mods&2 != 0 {
 		rest += "alt+"
@@ -1073,9 +1238,11 @@ func (m *mounter) matchKey(name string, mods int, repeat, editing bool) {
 	if editing {
 		focus = driver.KeyUseText
 	}
-	if id, _ := driver.FindKey(m.keys, names, focus, repeat); id != 0 {
+	id, consumed := m.keyMatcher.Match(names, focus, repeat, time.Now())
+	if id != 0 {
 		m.s.dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 	}
+	return consumed
 }
 
 // keyName returns the core's name for an OHOS KeyCode, or for the Linux
@@ -1151,4 +1318,37 @@ var linuxKeys = map[driver.NodeID]string{
 	66: "f8", 67: "f9", 68: "f10", 87: "f11", 88: "f12",
 	102: "home", 103: "up", 104: "pageup", 105: "left", 106: "right",
 	107: "end", 108: "down", 109: "pagedown", 111: "delete",
+}
+
+// webCookies forwards ItemWebCookies to the host's ArkWeb WebCookieManager and
+// WebStorage bridge, always dispatching EventWebCookies on any error or missing
+// bridge so callers never hang.
+func (m *mounter) webCookies(it *driver.MountItem) {
+	if !m.s.canDispatch() {
+		return
+	}
+	if it.Cookies == nil {
+		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count, Text: "harmonyos: empty web cookies request"})
+		return
+	}
+	if it.Cookies.Op == driver.WebCookiesSet && len(it.Cookies.Cookies) == 0 {
+		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count})
+		return
+	}
+	if !m.s.hasBridge("webcookies") {
+		m.s.dispatch(driver.NoWebCookies(it))
+		return
+	}
+	raw, err := encodeWebCookiesRequest(it.Cookies)
+	if err != nil {
+		m.s.dispatch(driver.Event{Kind: driver.EventWebCookies, Count: it.Count, Text: err.Error()})
+		return
+	}
+	if it.Cookies.Op == driver.WebCookiesList {
+		if m.cookieFilters == nil {
+			m.cookieFilters = map[uint32]driver.WebCookieFilter{}
+		}
+		m.cookieFilters[it.Count] = it.Cookies.Filter
+	}
+	m.s.bridge.Call("webcookies", int(it.Count), raw)
 }

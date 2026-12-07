@@ -53,7 +53,7 @@ func TestLinuxPackagesNative(t *testing.T) {
 					t.Fatalf("%s acceptance lacks %s:\n%s", tc.name, marker, out)
 				}
 			}
-			for _, line := range strings.Split(string(out), "\n") {
+			for line := range strings.SplitSeq(string(out), "\n") {
 				if strings.Contains(line, "NSGO_PACKAGE_") || strings.Contains(line, "total files") || strings.Contains(line, "altered files") {
 					t.Log(line)
 				}

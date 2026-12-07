@@ -11,7 +11,7 @@ order: 22
 nsgo build
 ```
 
-`build` writes a stripped release package for each target `nsgo.yaml` lists, into `dist/<name>-<version>-<target>`: an `.app`, an `.ipa`, an `.apk`, Windows' and Linux's directories, or a web site, whose page fetches each TSX module an `import()` names when the import runs. `-target` replaces the list, and `all` means every target that needs only Go and Xcode; add `android_x64` when an Android NDK is installed, and `miniprogram`, or `miniprogram_wechat`, `miniprogram_qq`, `miniprogram_alipay` or `miniprogram_douyin` alone, for [mini programs](#mini-programs), and `harmonyos` for a [HarmonyOS](#harmonyos) preview. `-run` starts the package built for this machine, or installs it on the iPhone, simulator or Android device `-device` picks.
+`build` writes a stripped release package for each target `nsgo.yaml` lists, into `dist/<name>-<version>-<target>`: an `.app`, an `.ipa`, an `.apk`, Windows' and Linux's directories, or a web site, whose page fetches each TSX module an `import()` names when the import runs. `-target` replaces the list, and `all` means every target that needs only Go and Xcode; add `android_x64` when an Android NDK is installed, and `miniprogram`, or `miniprogram_wechat`, `miniprogram_qq`, `miniprogram_alipay` or `miniprogram_douyin` alone, for [mini programs](#mini-programs), `minigame`, or `minigame_wechat` or `minigame_douyin` alone, for [mini games](#mini-games), and `harmonyos` for a [HarmonyOS](#harmonyos) preview. `-run` starts the package built for this machine, or installs it on the iPhone, simulator or Android device `-device` picks.
 
 Everything to hand out lands in `dist/releases`, the only directory to look in:
 
@@ -19,17 +19,35 @@ Everything to hand out lands in `dist/releases`, the only directory to look in:
 | --- | --- |
 | `*.dmg`, `*-setup.exe`, `*.deb`, `*.pkg.tar.gz`, `*.AppImage` | [Installers](#installers) for macOS, Windows and Linux |
 | `*.AppImage.zsync` | Delta update controls for AppImageUpdate and compatible launchers |
-| `*-ios.ipa`, `*-tvos.ipa`, `*.apk` | The iOS, tvOS and Android packages, for the stores or devices |
+| `*-ios.ipa`, `*-tvos.ipa`, `*-watchos.ipa`, `*.apk` | The iOS, tvOS, watchOS and Android packages, for the stores or devices |
 | `*.pkg`, `*.msix`, `*.aab`, `*.flatpak`, `*.tar.gz` and `flatpak/` | A `store` build's [store packages](#store-packages) |
 | `install.sh`, `install.ps1` | Scripts installing the app from [GitHub releases](#publish-on-github) |
 | `appcast-<target>.xml` | The feeds [updating](#updates) apps read |
 | `homebrew/<name>.rb`, `winget/` | Direct-release [Homebrew cask and winget manifests](#channels) |
 | `*-web.zip` | The site, to unpack and serve as it is |
 | `miniprogram/<platform>/` | Each mini program's project, to upload from its developer tool |
+| `minigame/<platform>/` | Each mini game's project, to upload from its developer tool |
 
-Each file is named `<name>-<version>-<system>-<arch>`, such as `hello-1.2.0-windows-x64-setup.exe`, so users find their system's on a release page, and has its `.sha256` beside it. A build of another version empties the directory first; builds of the same version, on other machines too, add to it. Simulators' and watchOS's packages stay in their `dist/<name>-<version>-<target>` directories.
+Each file is named `<name>-<version>-<system>-<arch>`, such as `hello-1.2.0-windows-x64-setup.exe`, so users find their system's on a release page, and has its `.sha256` beside it. A build of another version empties the directory first; builds of the same version, on other machines too, add to it. Simulators' packages stay in their `dist/<name>-<version>-<target>` directories.
 
 The web site includes `.wasm.br` and `.wasm.gz` when they are smaller than the original module. Enable precompressed files on hosts that support them. Serve them at the original `.wasm` URL with `Content-Type: application/wasm`, the matching `Content-Encoding`, and `Vary: Accept-Encoding`. The original module works on any static host. [Publishing on the web](web.md) covers semantic headings, browser links, per-page metadata and CDN loading.
+
+### Pinned packaging downloads
+
+Run `nsgo fetch -target linux_x64,macos_arm64,windows_x64` to list the tool's pinned packaging downloads. It accepts the same target names and groups as `build` and prints one tab-separated row per distinct file: cache filename, URL and SHA-256. It does not need a project, write files or download anything. Targets with no built-in packaging pins produce no rows. The list includes optional downloads: Linux's AppImage runtime is used when building AppImages, and Sparkle and WinSparkle are used for macOS and Windows self-updates.
+
+To seed the cache for offline CI, put the listed files under their cache filenames in a directory and set `NSGO_DOWNLOADS_DIR` to that directory. Otherwise NSGo uses `nsgo/downloads` under the OS user cache. NSGo checks the SHA-256 before using a cached file; a missing or invalid file is downloaded and replaced only after verification. Transient network failures are retried. This cache does not cover Go modules or [libraries from Go packages](#libraries-from-go-packages).
+
+### Web storage
+
+The default browser backend is `localStorage`, with the existing 5 MiB app quota. Set `web.storage` to `indexeddb` in `nsgo.yaml` to raise the app quota to 64 MiB, subject to the browser's own quota and storage policy. The setting applies to the standalone page and the web loader's embedded mounts.
+
+```yaml
+web:
+  storage: indexeddb
+```
+
+Data is tied to the page's origin and app ID. Switching backends does not migrate data; the former backend still holds its entries. See [Storage](services.md#storage) for handling read and write errors.
 
 ### Offline web packages
 
@@ -56,6 +74,8 @@ While `nsgo dev` owns the terminal, tool and application diagnostics go to `.nsg
 
 `nsgo` refuses unknown keys in this file, including misspellings nested under a section. Free-form maps such as `apple.info` and `macos.entitlements` remain open for platform-specific keys.
 
+Tools written in Go can read `nsgo.yaml` with the same schema, validation and defaults as `nsgo build` through `github.com/nsgo-dev/nsgo/project`: `project.Load(dir)` decodes the file strictly into a `*project.Config` and resolves paths such as `Build.Output` (defaulting to `dist`) against `dir` without making network or Git calls, and `(*project.Config).Channel()` returns the effective distribution channel (`updates.channel`, else `direct` when `updates.key` is set, else `none`).
+
 ```yaml
 name: Hello
 id: dev.example.hello   # the bundle ID; without it, dev.nsgo. and the name's letters and digits
@@ -78,12 +98,14 @@ icon:
     background: "#1F1F1F"                 # a color or a square PNG
     monochrome: assets/IconMonochrome.png  # optional: the shape Android 13's themed icons tint
 dev:
-  target: native        # native, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android, harmonyos or miniprogram_<platform>
+  target: native        # native, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android, harmonyos, miniprogram_<platform> or minigame_<platform>
   hot_reload: true      # false builds once, watching no files
   # icon: { png: assets/Icon-dev.png }  # replaces icon's files in dev's builds; defaults to assets/*-dev.*
 build:
   output: dist
   tags: []              # Go build tags every build, test and check of the app takes, such as timetzdata
+  release_tags: [release]  # additional Go build tags for release builds
+  # allow_resources: [resources/.well-known/]  # exact exceptions to the bundled asset checks
   ldflags: []           # the app's own linker flags, such as -X main.releaseDate=2026-11-17
   open: false           # true opens the output directory after building
   installers: true      # false leaves out the disk image, the Windows installer and the Linux packages
@@ -101,6 +123,7 @@ build:
 # android: { recording: true }  # the microphone service microphone.RecordWAV records in, with RECORD_AUDIO, the foreground-service permissions and POST_NOTIFICATIONS, which RecordWAV asks for so its notification shows from Android 13; a refusal still records
 # android: { uses_cleartext_traffic: true }  # allow plain HTTP to any host in the APK and App Bundle
 # android: { background_downloads: true }  # dataSync foreground service for cx.Download
+# android: { data_sync: true }  # generic dataSync foreground service for mobile.StartDataSync
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
@@ -114,10 +137,12 @@ build:
 # release: { github: me/hello }  # the GitHub repository the install scripts and updates install from, else the Git remote origin's; tag_prefix: v by default
 # updates: { key: <public key> }  # how the app updates, by platform and channel: see Updates
 # store: { dir: store }           # store listings directory (YAML and Markdown per language)
+# registries: { "@acme": https://nsgo.acme.example/registry.yaml, "@team": tools/registry.yaml }  # custom registries for nsgo add @name/item
 # miniprogram: { appid: { wechat: wx0123456789abcdef, alipay: "2021000000000000" }, custom_navigation: false }  # the mini programs'
+# minigame: { appid: { wechat: wx0123456789abcdef }, orientation: landscape, ios_high_performance: false, webgl: false, subpackages: [{ name: levels, resources: [levels], preload: false }] }  # the mini games'
 ```
 
-A bare OS name in `targets` — or in `nsgo build -target` and `nsgo check -target` — means its architectures (`windows` is `windows_arm64` and `windows_x64`; `android` is `android_arm64` only, as the x86_64 build needs an NDK). A tool that writes or checks `targets` shares the tool's own table through `github.com/nsgo-dev/nsgo/targets`: `targets.Names()` lists every accepted name, and `targets.Expand` replaces `all`, `tui`, `miniprogram` and a bare OS name as `nsgo build` does.
+A bare OS name in `targets` — or in `nsgo build -target` and `nsgo check -target` — means its architectures (`windows` is `windows_arm64` and `windows_x64`; `android` is `android_arm64` only, as the x86_64 build needs an NDK). A tool that writes or checks `targets` shares the tool's own table through `github.com/nsgo-dev/nsgo/targets`: `targets.Names()` lists every accepted name, and `targets.Expand` replaces `all`, `tui`, `miniprogram`, `minigame` and a bare OS name as `nsgo build` does.
 
 `macos_universal`, which `macos` and `all` leave out, builds both macOS architectures and joins them into one app, its libraries and widgets included. The Steam channel uses the universal app bundle. Installer builds wrap it in one disk image, with one Sparkle feed on the direct channel. `nsgo test -target` also takes the name of the architecture its tests run for: a desktop OS's on this machine's architecture and Android's on `arm64`, so `windows_x64` runs the `windows` target on an x64 Windows machine, while an architecture the target does not run for is refused with the name to use.
 
@@ -127,9 +152,15 @@ Flags replace the values they name, such as `-target`, `-version` or `-output`; 
 
 Every go command the tool runs for the app takes `build.tags`, in `dev` and its reloads, `build` with `-embed` too, `test` with `-target` too and `check`, on every target. NSGo's own tags, such as `nsgodev` in `dev` or `nsgotest` in target tests, are added to them, as are the tags of `-tags` in `GOFLAGS`, which would otherwise be replaced; the rest of `GOFLAGS` applies as it is.
 
+`build.release_tags` adds tags to `build.tags` for `nsgo build -release` (including with `-embed`) and builds using the `store` or `steam` channel, whether chosen by `-channel` or `updates.channel`. Plain builds without either channel, `nsgo dev` (even with `-release`) and `nsgo test` do not add them. `nsgo check` runs `go vet` with and without the extra tags for the host or each requested target. Both lists take one Go build tag per item.
+
+Publishing Go app artifacts does not rebuild them. Build first with `nsgo build -release` for direct distribution, or with the appropriate store channel. Signed TSX packages built by `nsgo publish` do not compile Go.
+
 `apple.info.LSMinimumSystemVersion` raises the macOS package's minimum, and `apple.info.MinimumOSVersion` raises the selected iOS, tvOS or watchOS package's. Write quoted version strings, such as `"14.2"` or `"18.0"`, with one to three numeric parts. The runtime floors are macOS 13.0 (Go 1.27), iOS 15.0, tvOS 17.0 and watchOS 26.0; lower or malformed values fail. The mobile key must meet every selected mobile target's floor. App Clips keep their own `app_clip.minimum`. The values reach package metadata, asset compilation, signing projects and the app's linker; embedded iOS frameworks use them too, with Mac Catalyst at least 16.0 for Go's macOS 13 runtime.
 
 `icon.windows` and `icon.linux` select square PNGs for their app packages, installer art and store logos. They default to `assets/IconWindows.png` and `assets/IconLinux.png`, then fall back to `icon.png`; `dev.icon` accepts the same settings and `-dev` default files. `icon.android.png` selects an Android bitmap independently, including when no adaptive layers are configured. Other targets keep the shared `icon.png` fallback.
+
+On macOS, an Icon Composer `.icon` needs Xcode 26 or later. With older Xcode, NSGo uses a sibling `.icns` if present, then the selected `icon.png` (`Icon-dev.png` when present in dev), and warns that the layered icon is unavailable.
 
 An Apple TV's icon is a layered card, not a square: `tvos` takes Xcode's `.brandassets`, its `App Icon` stacks and top shelf images, or a wide image such as 1280×768, which the tool draws to fit the card over its edge color and centers on the top shelf images. Without either, the PNG sits at three quarters of the card's height. An Apple Watch masks its icon to a circle, so `watchos` takes an `.icon` drawn for watchOS's circles or a square PNG; without it the app uses `apple`, then `png`. Both fall back to `assets/AppIconTV.*` and `assets/AppIconWatch.*`, as `apple` and `png` do.
 
@@ -141,18 +172,22 @@ Every build also takes NSGo's own flags as it starts, such as `--nsgo-fps` ([Run
 
 ### Launch screen
 
-Set `launch_screen` to show an opaque background, a centered PNG, or both on iOS and Android 12 or later. Image paths are relative to `nsgo.yaml`. The image fits proportionally inside 128 × 128 points or dp. A transparent PNG with a longest side of at least 512 pixels keeps it sharp on high-density screens.
+Set `launch_screen` to show an opaque background, a centered PNG, or both on iOS, Android 12 or later and the web. Image paths are relative to `nsgo.yaml`, and `nsgo check` reports a missing image. The image fits proportionally inside 128 × 128 points or dp. A transparent PNG with a longest side of at least 512 pixels keeps it sharp on high-density screens.
 
 ```yaml
 launch_screen:
   background: "#F5F1EA"
   image: assets/Launch.png
+  progress: "#C2410C"
   dark:
     background: "#201C26"
     image: assets/LaunchDark.png
+    progress: "#F2C14E"
 ```
 
-The system selects the appearance unless `appearance` pins it. Omit either `dark` field to reuse the corresponding value. An omitted background or image keeps the platform's default. Embedded apps get their launch screen from the host.
+The system selects the appearance unless `appearance` pins it. Omit any `dark` field to reuse the corresponding value. An omitted background or image keeps the platform's default. Embedded apps get their launch screen from the host.
+
+On the web, the launch screen is the page while the WebAssembly downloads and starts: the background from the first paint, the image or, without one, the app's icon and name, and a download bar in `progress`, which only the web shows, or in black or white, whichever reads on the background. It fades out once the app draws its first frame, at once for readers who ask for reduced motion. A published site names the image by its content and preloads it, like the icon, and an installed web app's splash screen takes the background.
 
 ## Android native classes
 
@@ -191,15 +226,22 @@ licenses:
 Add a library, a Go module, with `nsgo add`, which is `go get` with its plan shown first:
 
 ```sh
+nsgo add -list                           # list libraries and components in NSGo's built-in index
+nsgo add -list icons flags               # filter case-insensitively by words across name, description and tags
+nsgo add media                           # resolve a short name in NSGo's built-in index
 nsgo add github.com/acme/chart           # its newest release, unless go.mod has it already
 nsgo add github.com/acme/chart@v1.3.0    # this version, even one below go.mod's
 nsgo add -dry-run github.com/acme/chart  # print the plan and write nothing
 ```
 
+Bare names (without a dot in their first segment) resolve only in NSGo's built-in index (`cmd/nsgo/registry.yaml`, embedded in `nsgo` with nothing fetched or cached). A bare name plans the same way as its module path, using the entry's `version` when present else `@upgrade`, and refuses a module with no release tag (`<name> has no release; add its module by path with a version`). Unknown names suggest `nsgo add -list`. `nsgo add -list [words...]` prints each matching item's name, kind (`library` or `component`), module path and description, and works inside or outside a module. Items with kind `component` are listed in the index and refused by `nsgo add` until component copying lands.
+
 ```text
 github.com/acme/chart
   module     github.com/acme/chart v1.3.0, published 2026-11-20
   owner      github.com/acme, the first module from it in go.mod
+  licenses   github.com/acme/chart: MIT
+             example.com/units: MIT
   next       import "github.com/acme/chart"
 
 example.com/hello
@@ -211,7 +253,7 @@ example.com/hello
 Apply these changes? [y/N]
 ```
 
-For each module, the plan names its version and publication date, and its owner: the host, and on a code host such as github.com the account, marked when `go.mod` has no module from it yet. Retraction and deprecation notices, a version with no release tag, a `replace` of the module and the import line of its root package follow when they apply. Then come the lines of `go.mod` that change, `go` and `toolchain` included, the `go tool` commands that would run another version, the modules fetched from their own hosts and those `go.sum` takes unchecked by the checksum database. `go get` marks a module no package imports yet `// indirect`, and `go mod tidy` drops the mark once one does.
+For each module, the plan names its version and publication date, and its owner: the host, and on a code host such as github.com the account, marked when `go.mod` has no module from it yet. Retraction and deprecation notices, a version with no release tag, a `replace` of the module, the classified licenses of every module and native library it brings in (noting when a registry license differs from what was detected), each target's native libraries with their licenses and download hosts, any package that does not build for a target (such as when build constraints exclude every file), and the import line of its root package follow when they apply. Target inspection runs for each of the app's expanded `build.targets`, or the host's target without `nsgo.yaml`. When a module ships an [`nsgo-module.yaml`](authoring/shipping.md#module-manifest), the plan uses its declared `import` packages, names any of the app's `build.targets` its `targets` lack, lists its `components` with their `nsgo add <module>#<name>` commands, and prints the author's `notes` last and marked. Then come the lines of `go.mod` that change, `go` and `toolchain` included, the `go tool` commands that would run another version, the modules fetched from their own hosts and those `go.sum` takes unchecked by the checksum database. `go get` marks a module no package imports yet `// indirect`, and `go mod tidy` drops the mark once one does.
 
 In a terminal, `add` asks before writing, and `-y` applies the plan without asking; without a terminal and without `-y`, it writes nothing and exits with status 1. An interrupt, such as Ctrl+C, leaves `go.mod` and `go.sum` as they were and exits with status 130. A module `go.mod` already requires is left as it is, its version printed, unless a version is typed.
 
@@ -219,18 +261,75 @@ Planning runs nothing but the go command, on copies of `go.mod` and `go.sum`:
 
 - with the toolchain the module already uses and `GOTOOLCHAIN=local`, so no other toolchain is downloaded or run;
 - through the module proxies `GOPROXY` lists before its first `direct`, which becomes `off`, so only the modules `GOPRIVATE` or `GONOPROXY` marks are fetched from their own hosts, with `GONOSUMDB` and `GOAUTH` as they are;
-- with `GOWORK=off`, so in a workspace it plans `go.mod` for the module alone, as `GOWORK=off go get` writes it, and says so.
+- with `GOWORK=off` for `go get`, so in a workspace it plans `go.mod` for the module alone, as `GOWORK=off go get` writes it, and says so; per-target package listing reads the planned `go.mod` and `go.sum` through `-overlay` with `-mod=readonly`, so it also runs in a workspace and ignores a `vendor` directory.
 
 Whether or not `-y` is given, `add` refuses:
 
 - moving NSGo's requirement to a pseudo-version or a pre-release, as a library that requires a commit of NSGo would; `go get github.com/nsgo-dev/nsgo@<version>` moves it there on purpose first;
 - a module that needs a newer Go than the module's toolchain; `go get go@<version>` raises the module's first;
-- lowering a module through a query such as `@latest`; typing the version lowers it, and the plan calls it a downgrade.
+- lowering a module through a query such as `@latest`; typing the version lowers it, and the plan calls it a downgrade;
+- a module or native library whose license fails the app's `licenses` policy (unrecognized or missing license text by default, or copyleft text under `licenses.copyleft: error`), naming the `licenses.allow` entry or `warn` setting for `nsgo.yaml`; `add` never edits the policy.
 
 It writes `go.mod` and `go.sum` only when neither has changed since planning, each through a temporary file renamed over it, and puts both back on an error or an interrupt. In a module with a `vendor` directory, the plan names `go mod vendor` as the next step.
 
 `add` is new after NSGo 0.3.4. In a module that pins 0.3.4 or an earlier release, an installed `nsgo` does not run [the module's nsgo](#the-modules-nsgo) for it but prints the `go get github.com/nsgo-dev/nsgo@<version>` that brings `add`; there, `go tool nsgo add` runs the pinned nsgo, which does not know `add`.
 
+### Custom registries
+
+Teams can name their own libraries and forks in `nsgo.yaml` under `registries:` without shadowing NSGo's own names:
+
+```yaml
+registries:
+  "@acme": https://nsgo.acme.example/registry.yaml
+  "@team": tools/registry.yaml
+```
+
+Each key is `@` followed by 1 to 64 lowercase letters, digits or hyphens (not starting or ending with `-`; `@nsgo` is reserved). Each value is an `https` URL without user credentials, query or fragment (`http` is accepted only for a loopback host), or a path relative to `nsgo.yaml`. Unknown keys and bad entries fail with their line number, and `nsgo` never adds an unconfigured registry to `nsgo.yaml` on its own.
+
+```sh
+nsgo add @acme/chart                 # resolve chart in @acme; bare names never check custom registries
+nsgo add @acme/chart@v1.3.0          # pin a specific version
+nsgo add -list                       # list NSGo's index and every configured registry's items (with their @prefix)
+nsgo add -list @acme charts          # filter one registry by words across name, description and tags
+```
+
+A registry file is a single strict YAML document of at most 4 MiB with `version: 1` and an `items` list (`name`, `module`, optional `component`, optional tagged `version`, single-line `description`, SPDX `license`, optional `https` `homepage`, and optional lowercase `tags`), without anchors, aliases, merge keys, control characters or Unicode format characters. Remote registries follow up to 10 redirects (refusing redirects to plain HTTP or non-loopback HTTP), use a 30-second connect timeout and 5-minute total timeout, and cache their copy and ETag at `<user cache dir>/nsgo/registries/<sha256>.yaml`. Offline, `nsgo add` reuses the cached copy and shows its age on the plan's first line alongside the registry and URL; with no cached copy, the error names the URL. Private registries use a file in the repository or an intranet server, and private Go modules keep `GOPRIVATE` and `GOAUTH`.
+
+`nsgo add` also copies components declared in a module's `nsgo-module.yaml` (`nsgo add [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version]#component`), rewriting their imports, generating their catalogs, checking their licenses and recording their source in `nsgo-copy.yaml`. See [Copying components](copying-components.md).
+
+## Removing libraries
+
+Once no package in the module imports a library, drop it with `nsgo remove`, which takes a bare name from NSGo's built-in index, a `@registry/name` from `nsgo.yaml`'s `registries`, or a Go module path, and previews `go mod tidy` on copies of `go.mod` and `go.sum` before writing:
+
+```sh
+nsgo remove media                           # resolve a bare name in NSGo's built-in index
+nsgo remove @acme/chart                     # resolve a name in a configured custom registry
+nsgo remove github.com/acme/chart           # show what go mod tidy drops and ask before writing
+nsgo remove -dry-run github.com/acme/chart  # print the plan and write nothing
+nsgo remove -y github.com/acme/chart        # apply without asking
+```
+
+```text
+github.com/acme/chart
+  module     remove github.com/acme/chart v1.3.0
+
+example.com/hello
+  go.mod     - require github.com/acme/chart v1.3.0
+             - require example.com/units v1.0.0
+             - require example.com/stray v0.1.0, also tidied
+  go.sum     - 6 lines
+Apply these changes? [y/N]
+```
+
+Before running `go mod tidy`, `remove` checks imports with `go mod why -m`, which counts every build tag (`_ios.go` and test files included), and refuses while any package of the module still imports the library directly, naming that package. A name that resolves to a copied component is also refused before anything is planned. Custom registries print their `registry @<name> (<source>)` line at the top of the plan, as `add` does.
+
+`remove` runs `go mod tidy` in `add`'s environment (`GOTOOLCHAIN=local`, `GOWORK=off` and proxy-only `GOPROXY`) and never lowers another module's version; versions raised when the library was added stay, matching what `go mod tidy` writes. In the plan:
+
+- lines unrelated to the removed library or its dropped dependencies are marked `also tidied`;
+- a library that stays because another dependency needs it or because `go.mod` declares one of its tools says why;
+- any `replace` of the library in `go.mod` is mentioned as left in place.
+
+Confirmation, `-dry-run`, `-y`, running without a terminal, interrupts, atomic writes and `go mod vendor` follow the same rules as `add`. `remove` is likewise new after NSGo 0.3.4.
 ## Libraries from Go packages
 
 Desktop app builds and target tests compile app code with `CGO_ENABLED=0`, as they do NSGo itself. If an app package contains cgo files, the build stops and names them instead of silently dropping them. Use purego and `nsgo-natives.yaml` for native libraries.
@@ -363,7 +462,17 @@ The Info.plist of each iOS, tvOS and watchOS bundle `build` writes for devices, 
 
 ### Publish to Google Play
 
-Enable the Google Play Developer API and give a service account permission to release the app to the chosen track. Set `NSGO_PLAY_SERVICE_ACCOUNT` to the account's JSON key or to the path of its key file. [Google Play API setup](https://developers.google.com/android-publisher/getting_started)
+Enable the Google Play Developer API and grant a service account (or user account) permission to release the app in Play Console › Users and permissions. [Google Play API setup](https://developers.google.com/android-publisher/getting_started)
+
+`nsgo publish` authenticates to Google Play using:
+
+1. **`NSGO_PLAY_SERVICE_ACCOUNT`** (takes precedence when set): the service account's JSON key text or the path to its key file.
+2. **Application Default Credentials (ADC)** (used when `NSGO_PLAY_SERVICE_ACCOUNT` is unset, requesting the `https://www.googleapis.com/auth/androidpublisher` scope):
+   - **Local development (keyless)**: impersonate the publishing service account with `gcloud auth application-default login --impersonate-service-account=<service-account>` (grant your user `roles/iam.serviceAccountTokenCreator` on that service account; gcloud's default OAuth client does not grant the `androidpublisher` scope directly, so impersonation is the recommended keyless path).
+   - **GitHub Actions and CI (keyless)**: configure Workload Identity Federation with `google-github-actions/auth`, which writes an `external_account` file and sets `GOOGLE_APPLICATION_CREDENTIALS`.
+   - **Other Google Cloud environments**: `GOOGLE_APPLICATION_CREDENTIALS`, the gcloud ADC file, or the GCE/Cloud Run metadata server.
+
+The command prints the credential type and account email it used (never any secret) and, on an HTTP 401 or 403 from Google Play, reports which identity was refused so you can grant it access in Play Console › Users and permissions.
 
 ```sh
 nsgo build -target android -channel store
@@ -371,6 +480,26 @@ nsgo publish -target android -track internal
 ```
 
 The command finds the App Bundle for the project's version in `build.output/releases`. Pass a `.aab` path after the flags to select a file when there are multiple builds. Use `internal`, `production`, or the track ID of a closed test. The command reads the package and version code from the bundle, requires a code higher than every release on that track, then uploads the bundle and commits the release.
+
+Omitting `-rollout` releases to everyone on the track; on production the command explicitly reports a full (100%) rollout. To start at 10% instead, retaining the previous completed release for everyone else:
+
+```sh
+nsgo publish -target android -track production -rollout 0.1 \
+  -release-name "1.4" -in-app-update-priority 3
+```
+
+The name and the Play in-app update priority (an integer from 0 to 5) are optional. If the project has [store listings](#store-listings), their localized Play release notes go on the uploaded bundle's version in the same edit. For a standalone `.aab`, pass `-listings DIR` to attach notes. The command does not upload the rest of the listing metadata.
+
+Manage a staged release from the project directory without uploading another bundle:
+
+```sh
+nsgo publish -target android -track production -rollout-action increase -rollout 0.25
+nsgo publish -target android -track production -rollout-action halt
+nsgo publish -target android -track production -rollout-action resume
+nsgo publish -target android -track production -rollout-action complete
+```
+
+A fraction must be greater than 0 and less than 1. `increase` requires a fraction above the current one; it cannot reduce the rollout. `halt` stops distribution to new users, `resume` restores the previous fraction, and `complete` rolls an active release out to 100%. Resume a halted release before increasing or completing it. Each action requires exactly one staged release on the track. After a rejection, use `-changes-not-sent-for-review` when Play requires it, then send the committed changes for review in Play Console › Publishing overview.
 
 ## Store listings
 
@@ -397,12 +526,14 @@ Both `listing.yaml` files require `version: 1` and refuse unknown keys. Canonica
 ```sh
 nsgo publish -store all -dry-run                  # validate lengths, locales and media without uploading
 nsgo publish -store appstore,play                 # validate and upload to App Store Connect and Google Play
-nsgo publish -store play -track production        # also update release notes on the named Play track
+nsgo publish -store play -track production -version-code 10400
 ```
+
+When uploading listings alone, `-track` (or `google_play.track`) also updates the Play release notes on that track. If it has multiple releases, `-version-code` must identify exactly one release. With no version code specified, a track with one release uses that release; an empty track gets a notes-only draft, not a published release. Use `-changes-not-sent-for-review` to commit the Play listing edit without sending it for review.
 
 Validation runs before reading credentials or making any HTTP request, checking required fields, locale codes, URL schemes, media files and counts (up to 10 screenshots and 3 previews per App Store display type; up to 8 screenshots per Google Play image type), and character limits (App Store: title 30, subtitle 30, keywords 100, promotional text 170, description 4000, release notes 4000; Google Play: title 30, short description 80, description 4000, release notes 500).
 
-Upload credentials come from the environment alone: `NSGO_APP_STORE_KEY`, `NSGO_APP_STORE_KEY_ID` and `NSGO_APP_STORE_ISSUER` (falling back to the notarization key `NSGO_NOTARY_KEY`, `NSGO_NOTARY_KEY_ID` and `NSGO_NOTARY_ISSUER`) for App Store Connect, and `NSGO_PLAY_SERVICE_ACCOUNT` (service-account JSON file path or JSON text) for Google Play.
+Upload credentials come from the environment or Google Application Default Credentials: `NSGO_APP_STORE_KEY`, `NSGO_APP_STORE_KEY_ID` and `NSGO_APP_STORE_ISSUER` (falling back to the notarization key `NSGO_NOTARY_KEY`, `NSGO_NOTARY_KEY_ID` and `NSGO_NOTARY_ISSUER`) for App Store Connect, and `NSGO_PLAY_SERVICE_ACCOUNT` (service-account JSON file path or JSON text, taking precedence) or Application Default Credentials (`gcloud auth application-default login --impersonate-service-account=…`, `GOOGLE_APPLICATION_CREDENTIALS`, Workload Identity Federation, or GCE metadata) for Google Play.
 
 ### Store compliance
 
@@ -436,6 +567,8 @@ The tool checks the bundle's build number before uploading, then reports Apple's
 
 Declare large asset directories in `mobile.asset_packs`. Files within those directories are delivered separately from the base Android App Bundle and iOS app. Pack names start with a lowercase letter and can contain lowercase letters, digits and underscores.
 
+The [bundled asset checks](services.md#bundled-assets) also apply to asset packs. For a pack inside the project, `build.allow_resources` paths are relative to `nsgo.yaml`, not to that pack. Packs outside the project cannot use exceptions.
+
 ```yaml
 mobile:
   asset_packs:
@@ -463,7 +596,7 @@ For local testing outside the Steam client, set `steam: {app_id: 480}` in `nsgo.
 
 ## Publish on GitHub
 
-When the build has a macOS, Windows or Linux target, `dist/releases` also holds `install.sh` and `install.ps1`, which install the app from the releases of the GitHub repository `release.github` names, else the one the app's Git remote `origin` is on; without either `build` writes none and says so. Upload its files, the top level without `miniprogram/`, to the release tagged `v<version>` (`release.tag_prefix` replaces `v`; the scripts encode reserved URL characters in that prefix):
+When the build has a macOS, Windows or Linux target, `dist/releases` also holds `install.sh` and `install.ps1`, which install the app from the releases of the GitHub repository `release.github` names, else the one the app's Git remote `origin` is on; without either `build` writes none and says so. Upload its files, the top level without `miniprogram/` and `minigame/`, to the release tagged `v<version>` (`release.tag_prefix` replaces `v`; the scripts encode reserved URL characters in that prefix):
 
 ```sh
 gh release create v1.2.0 dist/releases/*.*
@@ -499,7 +632,7 @@ nsgo build -channel none -installers=false -target web,macos_arm64
 nsgo publish itch -target web,macos_arm64
 ```
 
-Use the same `-output` and `-version` on both commands if you override them. The upload takes each target's package directory and sets its itch.io version to the build's version. NSGo uses `butler` on `PATH` or downloads a pinned copy from itch.io. After the first web upload, set the itch.io game type to HTML and mark the upload playable in the browser. [Butler documentation](https://itch.io/docs/butler/pushing.html)
+Use the same `-output` and `-version` on both commands if you override them. The upload takes each target's package directory and sets its itch.io version to the build's version. NSGo uses `butler` on `PATH` or downloads a pinned copy from itch.io into the [shared download cache](#pinned-packaging-downloads). `nsgo fetch` does not list Butler: it is a publishing tool selected for the host, not a packaging download for the target. After the first web upload, set the itch.io game type to HTML and mark the upload playable in the browser. [Butler documentation](https://itch.io/docs/butler/pushing.html)
 
 ## Updates
 
@@ -547,6 +680,8 @@ Stores reject apps that update themselves, so upload a `store` build, never a di
 `updater.CapabilityOf(cx)` reports how this copy updates without a network request: `ManagedSelf`, `ManagedPage`, `ManagedDevelopment`, `ManagedChannel`, `ManagedStore` (with its `Store` name), or `ManagedUnavailable`. A development build, disabled channel or store installation produces a reason-specific explanation when checked; `core.UpdateCheck.Err` is reserved for failures such as a bad feed or a bundled updater that cannot load.
 
 Read `updater.Status(cx)` inside a binding to follow `Capability`, `AutomaticChecks`, `AutomaticDownloads`, `Available`, `Notes` and `LastCheck`, and on Linux and Android an update's `Phase`, `Loaded` and `Total` (`Fraction()` for a progress bar). `updater.SetAutomaticChecks(cx, on)` persists the user's choice and changes the daily scheduler at runtime. Sparkle and WinSparkle own their preferences; Linux, Android and iOS keep the choice in a private storage partition. `updater.SetAutomaticDownloads(cx, on)` is supported only on macOS, defaulting to `updates.automatic_downloads`; other platforms report false and ignore the setter. Unsupported and externally managed builds report both settings false. WinSparkle reports found-update metadata by reading the appcast after its found callback; it still controls installation. Linux resolves Debian or Arch package ownership and AppImage identity at launch; those copies report `ManagedSelf`, while other unpackaged copies report `ManagedPage` before any check.
+
+TSX apps import the same capabilities from `nsgo/updater`: `checkForUpdate`, `checkInBackground`, `checkDaily`, `capability`, reactive `status`, `setAutomaticChecks` and `setAutomaticDownloads`, running on the same platform updaters. Sandboxed plugins cannot import `nsgo/updater` unless the host names it in `Sandbox.Modules`.
 
 ## Launch at login
 
@@ -641,6 +776,7 @@ Declare the Uniform Type Identifiers the share extension accepts, with URL and t
 ```yaml
 apple:
   share_types: [public.url, public.plain-text, public.image, com.adobe.pdf]
+  # share_open_app: true  # open the app once a share is saved; needs url_schemes
   # app_group: group.com.example.app  # defaults to group.<id>
 sign:
   # share_profile: assets/Share.mobileprovision
@@ -648,7 +784,9 @@ sign:
 
 `build` and `dev` package a Go share extension, `<id>.share`, with the app. Xcode signs it and registers its App Group for device runs. For an IPA, enable the same App Group for `<id>` and `<id>.share`; `sign.profile` and `sign.share_profile` must grant it. App Clips, tvOS and watchOS have no share extension.
 
-The extension copies up to 128 items and 512 MiB of files into the App Group, then completes the share sheet. `mobile.OnShared` receives those batches while the app is active or when the user next opens it; they survive the extension and app exiting before delivery. iOS provides no supported API for a Share extension to foreground or launch its containing app. This handoff therefore does not automatically open the app.
+The extension shows the app's icon and name while it copies up to 128 items and 512 MiB of files into the App Group, then says the share was saved and to open the app, or why it failed, and closes the share sheet. Its words are `github.com/nsgo-dev/nsgo/mobile/locales`' `shareSaved`, `shareFailed`, `shareTooLarge`, `shareDone` and `shareCancel`, in the language of the app's catalogs that suits the user's; the app's catalogs can [supply](localization.md#nsgos-own-words) them under that import path, with `{app}` for the app's name. `mobile.OnShared` receives those batches while the app is active or when the user next opens it; they survive the extension and app exiting before delivery. iOS provides no supported API for a Share extension to foreground or launch its containing app. This handoff therefore does not automatically open the app.
+
+`apple.share_open_app: true` opens it anyway: once the share is saved, the extension opens `<scheme>://nsgo-share`, with the first of [`url_schemes`](#links), in place of its confirmation, which it shows only if the app does not open. The app then receives the share through `mobile.OnShared` as it becomes active, and that link through `mobile.OnOpenLinks` and `mobile.OpenedURL`, where the host `nsgo-share` tells it from the app's own links. The extension reaches `UIApplication`'s `openURL:options:completionHandler:` through its responder chain, which is outside the APIs Apple documents for extensions: App Review may reject the app for it, and a future iOS may stop it working, when the confirmation shows again. It is off by default.
 
 ## Mini programs
 
@@ -666,9 +804,69 @@ Each target writes a project for its platform's developer tool, also in `dist/re
 | `miniprogram_alipay` | Alipay | [Alipay's Mini Program Studio](https://opendocs.alipay.com/mini/ide/download), on macOS |
 | `miniprogram_douyin` | Douyin and ByteDance's other apps | [Douyin's developer tool](https://developer.open-douyin.com/docs/resource/zh-CN/mini-app/develop/developer-instrument/download/developer-instrument-update-and-download), on macOS |
 
-`miniprogram.appid` gives the mini program's AppID on each platform (`wechat`, `qq`, `alipay`, `douyin`); without one, WeChat DevTools previews it with its tourist AppID and the other tools ask for one. On WeChat, `-run` and each `dev` rebuild close and auto-open the project through the CLI, so DevTools compiles the fresh files. This was checked with DevTools 2.01.2510290. The platform's navigation bar shows the app's title; with `custom_navigation`, the app fills the page and its safe area keeps it clear of the menu button. The app reads the phone's OS with `Env.Simulated` true, as on the web with `--nsgo-os`: a stack's pages show their own `Header`, as no system header replaces it. QQ, Alipay and Douyin have not been tried in their tools yet, and Alipay does not yet take back through the app, keyframes or the keyboard's height.
+`miniprogram.appid` gives the mini program's AppID on each platform (`wechat`, `qq`, `alipay`, `douyin`); without one, WeChat DevTools previews it with its tourist AppID and the other tools ask for one. On WeChat, `-run` and each `dev` rebuild close and auto-open the project through the CLI, so DevTools compiles the fresh files. This was checked with DevTools 2.01.2510290. The platform's navigation bar shows the app's title; with `custom_navigation`, the app fills the page and its safe area keeps it clear of the menu button. Set `miniprogram.wechat_speech_plugin` to a plugin version (such as `"0.3.5"`) to declare WeChat's official `WechatSI` text-to-speech plugin (`wx069ba97219f66d99`) in WeChat's `app.json` after enabling it in the WeChat MP console. The app reads the phone's OS with `Env.Simulated` true, as on the web with `--nsgo-os`: a stack's pages show their own `Header`, as no system header replaces it. `crypto/rand` is seeded from the platform's secure random source (`wx.getRandomValues`, `tt.getRandomValues`) before the app starts. Where the host has none, the app still starts, but `crypto/rand` is seeded from weak entropy (the time and `Math.random`) and `Env.HasSecureRandom()` is false: on Alipay, which has no such source, in Douyin's sandbox and on a Douyin base library before 2.87.0. An app that makes keys, tokens or other secrets should check it and make them on its server, or turn the feature off, when it is false. QQ, Alipay and Douyin have not been tried in their tools yet, and Alipay does not yet take back through the app, keyframes or the keyboard's height.
 
-Mini programs are experimental. A mini program runs Go apps alone, not TSX, and the platforms hold the app's compressed module to 2 MB: an app of a few screens on `base` fits, as `examples/gallery-miniprogram` does, one of `ui`'s controls does not yet, and `build` says when one does not. Shaders draw nothing there, and web views, videos, native components and the app's font files are not shown yet.
+Mini programs are experimental. A mini program runs Go apps alone: `build` refuses apps that link `tsx` (and `tsx` entry points built with `nsgominiprogram` fail with `tsx.ErrUnsupported`), and the platforms hold the app's compressed module to 2 MB — an app of a few screens on `base` fits, as `examples/gallery-miniprogram` does, one of `ui`'s controls does not yet, and `build` says when one does not. Web views (`<web-view>` fills a page of its own), custom native components and shaders (`nsgo_noshader`) are unavailable and report `errors.ErrUnsupported` (`core.CodeUnavailable`), and `build` and `check` warn when the app compiles a shader or links `gpu`, as `MustCompileWGSL` and `MustCompileShader` then panic as it starts; app font files (`loadFontFace`), tinted images, off-baseline inline attachments, selection areas and `<video>` playback are wired across all four platforms' templates though still unchecked in vendor DevTools.
+
+On WeChat a canvas (`core.Canvas`) that animates or is redrawn several times a second draws straight onto a canvas of its own in the page each time it changes; one drawn once or now and then, such as an icon, stays a picture. QQ, Alipay and Douyin show it as a picture instead: each change is encoded as a PNG and sent to the page, which for a full-screen canvas costs a few megabytes a frame, so a canvas redrawn every frame plays as a slideshow there, and `build` and `dev` warn when a `game: true` app targets them. Build a real-time game as a [mini game](#mini-games), or for `miniprogram_wechat`.
+
+### Preview and upload
+
+`nsgo publish miniprogram` previews or uploads a WeChat or Douyin build, `minigame_wechat`, `minigame_douyin`, `miniprogram_wechat` or `miniprogram_douyin`, through the platform's own command line tool. It takes the project in `dist/releases/minigame/<platform>` or `dist/releases/miniprogram/<platform>`, or the built project directory (the one holding `project.config.json`) given in place of the app's:
+
+```sh
+nsgo build -target minigame_wechat
+nsgo publish miniprogram -target minigame_wechat -check
+nsgo publish miniprogram -target minigame_wechat -preview qr.png
+nsgo publish miniprogram -target minigame_wechat -version 1.2.0 -desc "New levels"
+```
+
+Without `-preview` it uploads `-version` (`major.minor.patch`, else the app's `version`) with `-desc`, at most 200 characters, else `nsgo <version>`, for the platform's review. `-preview` writes the preview's QR code to the PNG file and prints its `file://` URL; `-check` only checks that this machine can upload. The AppID is `NSGO_MINIPROGRAM_APP_ID`, else the one `build` gives the project: a mini program's `miniprogram.appid.<platform>`, a mini game's `minigame.appid.<platform>`, else the AppID its built `project.config.json` keeps, else `miniprogram.appid.<platform>` with the same warning; else the one the project was built with; the tourist AppID cannot upload, and the command refuses it.
+
+| Platform | Tool on `PATH` | Signs in with |
+| --- | --- | --- |
+| WeChat, with `NSGO_MINIPROGRAM_UPLOAD_KEY` | `miniprogram-ci` (`npm install -g miniprogram-ci`) | the code upload key from the WeChat Official Accounts Platform (Development, Development settings), as PEM text or the path of its file |
+| WeChat, without it | WeChat DevTools' CLI, with its service port on | DevTools' login |
+| Douyin mini games | `tmg` (`npm install -g tt-minigame-ide-cli`) | a `tmg login` made once on the machine |
+| Douyin mini programs | `tma` (`npm install -g tt-ide-cli`) | `NSGO_MINIPROGRAM_UPLOAD_KEY` as a CLI token, else a `tma login` |
+
+With the WeChat key, `-check` previews a throwaway project; when the key's IP allowlist leaves this machine out, it names the address to add, which every upload refusal does too. Node resolves WeChat's servers over IPv4 first, as rotating temporary IPv6 addresses make an allowlisted one go stale. A key given as text goes to a private temporary file that the command removes, and errors show neither the key, its path nor a PEM body. Without a WeChat key, `-check` asks DevTools whether it is logged in; for Douyin mini games it asks `tmg version`, which needs `tmg login`; for Douyin mini programs it asks `tma check-session` for the login, or with a token only stores it, as `tma` cannot check a token before it is used. `tmg` and `tma` exit successfully after a failed step, so the command reads what they print instead: an upload counts only when the tool reports success, a preview only when it wrote the QR code, and a missing login names the login to make. Each step has a time limit: 2 minutes for the check, 5 for a preview, 15 for an upload.
+
+### Mini games
+
+```sh
+nsgo build -target minigame_wechat -run
+nsgo dev -target minigame_douyin
+```
+
+`minigame_wechat` and `minigame_douyin` (`minigame` builds both) run the app as a WeChat or Douyin mini game rather than a mini program, written to `dist/releases/minigame/<platform>` and opened in the same developer tool as that platform's mini program, switched to a game project. A mini game has no pages: the app's views are painted by Go onto the game's screen canvas each frame something changes, and taps, long presses, presses going down and up, and scrolling with inertia, edge bounce and paging are recognized in Go from the screen's touches. Canvases are drawn straight onto the screen, and images load with the game's `createImage`. Pulling a refreshable scroll view down past its top refreshes it, with an indicator above the content. Layout, appear and style transitions do not animate yet, so the change shows at once, and masks, filters and backdrop filters are not drawn.
+
+A game that compiles shaders (`core.CompileWGSL`, `core.CompileShader` and their `Must` forms) or links `gpu` is built with the shader compilers, and its screen draws through WebGL 2: shader views, `ShaderEffect`, canvas shaders and `gpu.View` draw in their place among the views, at their clip's box and opacity, and `Env.SupportsGPU()` is true. `build` decides this from the packages the game links, not from what it calls, so a package that only holds an uncalled `core.CompileShader` puts the game on WebGL 2 too; `build` names that package and call, and `minigame.webgl: false` keeps the 2D screen and leaves the compilers out whatever the game links, where shaders report `errors.ErrUnsupported` and the `Must` compilers panic, while `true` takes WebGL 2 for a game that compiles none. A game that uses neither stays without the compilers, 0.4 to 0.5 MB smaller compressed, and its screen draws in 2D, which skips the screen-sized texture WebGL 2 uploads on each frame where the views change. WeChat has WebGL 2 on Android from WeChat 8.0.24, and on iOS only in high-performance mode (iOS 15 and later, which `ios_high_performance` turns on) or high-performance+ mode (iOS 14 and later); WeChat says WebGL 2 in iOS high-performance mode still has problems, so try the features the game uses on an iPhone. `build` warns when a WeChat game that draws with WebGL 2 leaves `ios_high_performance` off; a game that needs high-performance mode's JIT but not shaders sets `webgl: false` with it. The game tries WebGL 2 on a canvas of its own before the screen takes it, and there is no WebGL 1 fallback, so where it does not work the screen draws in 2D: shader views stay empty, effects show their children, `Env.SupportsGPU()` is false and `gpu.View` reports `gpu.ErrUnsupported`. A frame where only a `gpu.View` or an animated shader changed draws the views' 2D drawing from the previous frame; a frame where the views change uploads a screen-sized texture for each run of views between two shader or GPU views. Transitions, screen and navigation shaders, backdrop pictures, a `gpu.View`'s multisampling and its rounded corners are not drawn, and a lost WebGL context is not restored.
+
+```yaml
+minigame:
+  appid: { wechat: wx0123456789abcdef, douyin: tt0123456789abcdef }  # the games' own, not the mini programs'
+  orientation: landscape        # portrait (the default) or landscape
+  ios_high_performance: false   # WeChat's iOS high-performance mode, once the MP console enables it
+  webgl: false                  # always the 2D screen, without shader compilers; unset decides from the packages the game links
+  subpackages:                  # resources moved out of the 4 MB main package
+    - name: shared
+      resources: [sprites/chars, audio, ui/title.jpg]   # under resources/: files, folders, or path.Match patterns
+      preload: true             # loaded before the game starts
+    - name: chapter1
+      resources: ["sprites/monsters/ch1_*", ground/1.jpg]  # loaded the first time the game reads one
+  friend_ranking: true          # the open data context package miniprogram's ShowRanking draws in
+```
+
+A mini game is registered apart from its mini program and has an AppID of its own: without `minigame.appid`, `build` keeps the AppID the developer tool wrote into the project, and only then takes `miniprogram.appid`, with a warning. WeChat's developer tool does not open a game with `touristappid`, so `build` warns when a WeChat game has none; a test account's AppID from [the sandbox](https://developers.weixin.qq.com/sandbox) works until the game has its own. The module goes in the `nsgo-app` subpackage, loaded before Go starts. The app's resources go in the main package's `resources/`, except those `minigame.subpackages` moves to `subpackages/<name>/resources/`: each entry names a subpackage and the files, folders or patterns under `resources/` it takes, and `build` declares it in `game.json`, refuses a file two subpackages take or an entry that takes none, and records where each resource went for the game. A subpackage with `preload: true` loads with the module, behind a progress bar in `launch_screen`'s colors; the others load the first time the game reads one of their files, through `Scope.ReadAsset`, an image, a sound, a player or a font, once however many ask, and a load that fails is that read's error; `Scope.ReadAsset`, sounds, players and fonts try again on the next read, and an image that did not load, whatever kept it, is loaded again the next time the game draws it once a backoff has passed, 2 seconds doubling with each failure up to 2 minutes, or as soon as its subpackage has loaded for another read; `Scope.ImageSize` and `Scope.PrefetchImage` load it again at once, its subpackage too, so a Retry button never waits out the backoff. `build` holds the main package to 4 MB on both platforms ([WeChat](https://developers.weixin.qq.com/minigame/dev/guide/base-ability/subPackage/useSubPackage.html), [Douyin](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game)), and the whole game to 30 MB on WeChat or 20 MB on Douyin, which also holds each subpackage to 20 MB, measured after the resources are laid out; when the module does not fit, it is built again without inlining, and `build` says which package is too large, naming the main package's biggest resources when that is the one. A tool that groups a game's resources writes its groups into `minigame.subpackages` before `nsgo build` rather than moving files afterwards, which the main package's limit and the runtime's map of resources do not allow; nsgo-dev/game does not do this for mini games yet. `ios_high_performance` sets WeChat's `iOSHighPerformance`, which runs WebAssembly with a JIT on iOS and gives it WebGL 2 but holds the game to less memory, and needs the mode enabled for the game in the MP console first. `friend_ranking` adds NSGo's open data context, `nsgo-open/`, and declares it in `game.json`'s `openDataContext`, for the friend ranking of package `miniprogram` ([host APIs](services.md#mini-program-and-mini-game-host-apis)); both platforms then refuse `toDataURL` and `toTempFilePath` on the game's own canvases, so it is off by default.
+
+Sounds, players and `audio.NewOutput` play through the host's WebAudioContext and InnerAudioContext from the start, with no tap to unlock them, and pause while the game is in the background; a player's bytes and data URLs are written to the user data folder for it.
+
+A text field the user taps, or the app focuses, opens the platform's keyboard, whose own bar above it shows the text being edited (a masked field's text too); its confirm button submits as the field's submit behavior says, closing the keyboard blurs the field, and the field shows a caret after its text but no selection. App fonts (`nsgo.Fonts`, `Scope.RegisterFont`) are written to the game's user data folder and loaded with the game's `loadFont`. Haptics, the clipboard and opening links work as in mini programs, and there is no back button. `Scope.Secrets` keeps secrets in WeChat's encrypted storage from base library 2.21.3, and is unavailable on Douyin, whose storage has no encryption. Mini games get no theme change events, so the appearance is the one the game started with.
+
+`net/http`, `fetch` and `WebSocket` work in a mini game: NSGo puts `fetch`, `Headers`, `AbortController` and `WebSocket` over the platform's `request` and `connectSocket` on the global Go runs in, so `http.DefaultClient` and code written for the browser's APIs run unchanged. Each answer is buffered whole before Go reads it. A release game reaches only the request and socket domains (`https` and `wss`) on its allow-list in the MP console, and a request to another fails with the platform's message, such as `net/http: fetch() failed: TypeError: request:fail url not in domain list`; the developer tool can skip the check while you develop. WeChat's `request` sends no `PATCH`, which fails before it is sent; `redirect: "manual"` stops at a redirect only where the platform supports it, and otherwise the redirect is followed; `credentials`, `mode` and `cache` are ignored; WeChat keeps at most 5 sockets open at once. `core.Download` is unavailable.
+
+Mini games are experimental, with what mini programs lack. Neither platform's tool has run one yet. `crypto/rand` is seeded as in mini programs: from the platform's secure random source where it has one, else from weak entropy with `Env.HasSecureRandom()` false. Douyin documents no secure source for mini games, so a Douyin mini game may report false until a device confirms otherwise.
 
 ## HarmonyOS
 
@@ -702,15 +900,20 @@ Paths are relative to `nsgo.yaml`. Set `NSGO_HARMONY_KEYSTORE_PASSWORD` and `NSG
 ```yaml
 sign:
   identity: "Apple Development: you@example.com (ABCDE12345)"  # signs the macOS app, else ad hoc
-  profile: assets/AppStore.mobileprovision  # signs the IPA
+  profile: assets/AppStore.mobileprovision  # signs the iOS, tvOS or watchOS stub IPA
   keystore: assets/release.p12              # signs APKs, with key_alias
   certificate: assets/codesign.pfx          # signs the Windows app and its installer
+  # watch_profile: assets/Watch.mobileprovision      # signs <id>.watchkitapp inside a watch-only IPA (optional with a wildcard profile)
   # widgets_profile: assets/Widgets.mobileprovision  # the iOS extension's profile; use a macOS profile for a Mac App Store build
   # share_profile: assets/Share.mobileprovision      # signs the IPA's share extension
   # clip_profile: assets/Clip.mobileprovision        # signs the IPA's App Clip
+  # quicklook_profile: assets/QuickLook.provisionprofile  # signs the Mac App Store QuickLook preview extension
+  # quicklook_thumbnail_profile: assets/Thumbnail.provisionprofile  # signs the Mac App Store QuickLook thumbnail extension
 ```
 
-The keystore's passwords come from `NSGO_KEYSTORE_PASSWORD` and `NSGO_KEY_PASSWORD`. `-team` signs the iPhone's package. `-profile`, `-widgets-profile`, `-share-profile`, `-clip-profile` and `-macos-profile` replace the app's, the widget extension's, the share extension's, the App Clip's and the Mac App Store's provisioning profiles from the command line. `-installer` replaces the Mac Installer Distribution identity.
+The keystore's passwords come from `NSGO_KEYSTORE_PASSWORD` and `NSGO_KEY_PASSWORD`. `-team` signs the iPhone's package. `-profile`, `-watch-profile`, `-widgets-profile`, `-share-profile`, `-clip-profile`, `-quicklook-profile`, `-quicklook-thumbnail-profile` and `-macos-profile` replace the app's, the watch app's, the widget extension's, the share extension's, the App Clip's, the Mac App Store QuickLook preview and thumbnail extensions' and the Mac App Store's provisioning profiles from the command line. `-installer` replaces the Mac Installer Distribution identity.
+
+For `-target watchos`, `nsgo build` keeps the standalone `<name>.app` for `-run` device installs and writes `<name>.ipa` (copied to `dist/releases` as `<slug>-<version>-watchos.ipa`) containing Xcode's watch-only iOS stub (`ITSWatchOnlyContainer`), the nested watchOS app (`<id>.watchkitapp`) and `WatchKitSupport2/WK`. For App Store Connect, set `sign.profile` for `<id>` and `sign.watch_profile` for `<id>.watchkitapp` from the same team (or a single wildcard `sign.profile` covering both); the build validates both profiles and signs inside-out.
 
 ### Sign Windows packages
 
@@ -752,6 +955,25 @@ sign:
 ## Widgets and Live Activities
 
 `build` and `dev` compile the extension that draws the app's widgets and Live Activities into the macOS and iOS packages with Xcode's Swift compiler, with no separate step. On iOS the app and its widgets share an app group: `-run` on an iPhone has Xcode sign both and register the group; for an IPA, enable it for both `<id>` and `<id>.widgets`, and sign the extension with `sign.widgets_profile`. Android standalone APKs and AABs include App Widget providers and resources from `widgets`; the prebuilt Java runtime draws their timelines with no SDK or Java compiler needed by app builds. Android 16 shows Live Activities as Live Updates, which need no extension. [Widgets](widgets.md) and [Live Activities](live-activities.md) cover their configuration and API.
+
+## QuickLook previews
+
+On macOS, `quicklook` embeds a QuickLook Preview Extension (`Contents/PlugIns/QuickLookPreview.appex`) so Finder previews the app's documents with an NSGo view, and `quicklook_thumbnail` a Thumbnail Extension (`Contents/PlugIns/QuickLookThumbnail.appex`) so Finder's icons, Cover Flow and Dock stacks show them drawn by NSGo; an app may have either or both:
+
+```yaml
+quicklook:
+  main: ./cmd/quicklook      # Go main package calling nsgo.RunQuickLook
+  # id: dev.example.app.quicklook  # <id>.quicklook by default
+  # types: [dev.example.app.doc]   # defaults to all UTIs declared in file_types
+quicklook_thumbnail:
+  main: ./cmd/thumbnail      # Go main package calling nsgo.RunQuickLookThumbnail
+  # id: dev.example.app.thumbnail  # <id>.thumbnail by default
+  # types: [dev.example.app.doc]   # defaults to all UTIs declared in file_types
+```
+
+The preview's entry package calls `nsgo.RunQuickLook(Preview)` (accepting `nsgo.WindowSize` for the preview's preferred content size, `nsgo.Fonts`, `nsgo.Appearance`, `nsgo.Component`, `nsgo.DataDir` and `nsgo.OnError`). `Preview` receives the selected file's path directly, and `"path"` and `"url"` are also available in `cx.HostParams()`. The thumbnail's entry package calls `nsgo.RunQuickLookThumbnail(Thumbnail)` (accepting `nsgo.Fonts`, `nsgo.Appearance`, `nsgo.Component`, `nsgo.DataDir` and `nsgo.OnError`). `Thumbnail` receives the file's path and the largest size in points Finder asks for, which its root fills; `"path"`, `"url"`, `"width"`, `"height"` and `"scale"` are also in `cx.HostParams()`. Each thumbnail renders in a window that never shows and is drawn off the screen at the request's scale, without what only the GPU draws: GPU and shader views, video, web pages, backdrop blur and glass. Finder asks for many at once; four render together, and one not drawn within ten seconds, or whose view draws nothing, fails, so Finder keeps the file's icon.
+
+macOS runs both extensions inside App Sandbox with read access granted only to the requested file URL. `build` signs each `.appex` with `com.apple.security.app-sandbox` before signing the app — ad hoc for local builds and `dev` (which registers it with `pluginkit -a`), with `sign.identity` and hardened runtime/timestamp when notarizing, and for provisioned Mac App Store builds with `sign.quicklook_profile` (`-quicklook-profile`) for the preview and `sign.quicklook_thumbnail_profile` (`-quicklook-thumbnail-profile`) for the thumbnail, from the same team — and `macos_universal` joins their binaries with `lipo`.
 
 ## Android App Links
 

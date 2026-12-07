@@ -7,7 +7,7 @@ order: 10
 
 ## 环境要求
 
-- [Go](https://go.dev/dl/) 1.27.3 或更新版本。
+- [Go](https://go.dev/dl/) 1.27.4 或更新版本。
 - 为 iOS、tvOS 和 watchOS 构建需要装有 Xcode 的 Mac。其他目标只需 macOS 上的 Go；x86_64 Android 模拟器还需要 Android NDK。
 - 在 iPhone 上运行需要 Xcode 的 Accounts 中有 Apple ID，iPhone 已信任该电脑，并开启开发者模式。
 - 在 Android 上运行需要 Android SDK platform-tools 中的 `adb`。
@@ -34,7 +34,7 @@ curl -fsSL https://nsgo.dev/install.sh | sh
 go install github.com/nsgo-dev/nsgo/cmd/nsgo@latest
 ```
 
-`nsgo version` 打印安装的版本。
+`nsgo version` 打印安装的版本。以上方式默认安装最新正式版；如需通过 Nightly 版本（`vX.Y.(Z+1)-nightly.YYYYMMDD`）滚动体验近期特性，或通过 `main` 提交哈希快速尝鲜，见[发布版本](contributing.md#发布版本)。
 
 ## 创建应用
 
@@ -52,10 +52,13 @@ cd hello
 | `app.go` | 应用，一个计数器：一个 `Root` 组件，以及调用 `nsgo.Run(Root)` 的 `main` |
 | `app_test.go` | 一个按下按钮的测试 |
 | `nsgo.yaml` | 应用的名称、id、版本和目标 |
+| `.gitignore` | 忽略 `nsgo` 写入的 `.nsgo/` 和 `dist/`；目录里已有的 `.gitignore` 保持不变 |
 | `go.mod` | 模块，名称取自 `-module`，未指定时取目录名；依赖运行 `init` 的那个 NSGo，并把它作为工具运行 |
 | `go.sum` | 应用所需依赖的校验和，由 `init` 用 `go mod tidy` 填好 |
 
 在已有的模块里，不带 `-module` 的 `nsgo init` 把应用写进当前目录；`go.mod` 缺少 NSGo 的 `require` 和 `tool` 行时会补上，其余内容不变。`nsgo` 的开发构建没有可依赖的版本，写出的 `go.mod` 不含这两行，并打印补上它们的 `go get` 命令。`nsgo init -template tsx` 会生成 TSX 应用，`-template mixed` 则生成一个入口用 TSX、内部使用 Go 组件的应用。
+
+给两个参数时，分别是模板和目录：`nsgo init tsx hello` 等同于 `nsgo init -template tsx hello`。既不是内置模板也不是模块路径的模板名（例如 `platformer2d`）指 [NSGo Game](https://github.com/nsgo-dev/game) 中同名的模板，即模块 `github.com/nsgo-dev/game/template/<name>`，可以加 `@version`：`nsgo init platformer2d mygame`。
 
 ### 项目的 NSGo
 

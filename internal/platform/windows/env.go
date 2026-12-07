@@ -98,17 +98,20 @@ func (w *window) environment() driver.Environment {
 		HasWebView:            true,
 		CanSendInput:          true,
 		CanLockPointer:        true,
+		CanRenderDrawings:     true,
 		OSVersion:             osVersion(),
 		Idiom:                 driver.IdiomDesktop,
 		TitleBar:              w.titleBarArea(),
 		WindowMaterial:        w.material,
-		Maximized:             w.zoomed(),
+		Maximized:             w.zoomed() || w.maximizeFirst && !w.chrome.fullScreen,
 		FullScreen:            w.chrome.fullScreen,
 		Minimized:             w.minimized(),
 		WindowFrame:           w.windowFrame(),
+		NativeWindow:          w.nativeWindow(),
 		CanDockPanels:         !w.embedded,
 		Lifecycle:             w.lifecycle(),
 		LowPowerMode:          lowPowerMode(),
+		Battery:               battery(),
 		Speech:                speechAvailable(),
 		Speak:                 speakAvailable(),
 		ScanCode:              scanCameraAvailable(),
@@ -120,13 +123,16 @@ func (w *window) environment() driver.Environment {
 		GPU:                   gpuAvailable(),
 		DiscoverServices:      dnsAvailable(),
 		ClipboardItems:        true,
+		ClipboardFiles:        true,
 
 		// Only a window opened transparent has the composition that shows what is behind it (look.go); a transparent panel's is its own.
 		CanMakeWindowsTransparent: w.canTransparent && !w.embedded && w.kind == driver.SurfaceWindow,
 		CanSkipTaskbar:            w.kind == driver.SurfaceWindow && !w.embedded && !(w.primary && w.opts.Hidden),
+		CanExcludeFromCapture:     w.canExcludeFromCapture(),
 
 		// The foreground window says which app is in front to every app.
 		CanReadFrontmostApp: true,
+		CanReadIdleTime:     true,
 		CustomCursor:        true,
 
 		// The toast notifier's schedule, with daily and weekly repeats chained while the app runs and rearmed on launch.
@@ -410,7 +416,8 @@ func (w *window) updateEnvironment() {
 	redock := w.dock.Edge != driver.WindowPlaceDefault && w.visible && !slices.Equal(env.Displays, w.env.Displays)
 	w.env = env
 	if w.shownDark() != dark {
-		w.darkTitleBar(w.shownDark())
+		w.applyCaption()
+		w.refreshMaterial()
 		if w.chrome.bar != 0 && menuHasTemplateIcon(w.chrome.menu) {
 			w.showMenuBar()
 		}
@@ -431,15 +438,25 @@ func (w *window) reportFrameWindow() {
 	w.engine.SetFrameWindow(visible, visible && foreground == w.owner())
 }
 
-// darkTitleBar matches the title bar to the appearance, where DWM can.
-func (w *window) darkTitleBar(dark bool) {
+// blendsCaption reports whether the default title bar takes the color along the top of the content: the core knows one, and DWM draws the caption of a framed window of the app's own, with no backdrop material showing through it.
+func (w *window) blendsCaption() bool {
+	return w.chrome.titleBar == driver.TitleBarDefault && w.chrome.background&0xff == 0xff && !w.transparent && !w.embedded &&
+		w.kind == driver.SurfaceWindow && w.material == driver.WindowMaterialNone
+}
+
+// applyCaption has DWM draw the title bar as captionLookFor says: blending with the content in its color on Windows 11, and on Windows 10, which has no caption colors, in the dark mode that color reads in; else the system's in the window's appearance.
+func (w *window) applyCaption() {
 	if dwmSetWindowAttribute.Find() != nil {
 		return
 	}
-	on := int32(boolArg(dark))
+	l := captionLookFor(w.blendsCaption(), w.chrome.background, w.shownDark())
+	on := int32(boolArg(l.dark))
 	if r, _, _ := dwmSetWindowAttribute.Call(w.hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&on)), 4); r != 0 {
 		dwmSetWindowAttribute.Call(w.hwnd, dwmwaUseImmersiveDarkModeOld, uintptr(unsafe.Pointer(&on)), 4)
 	}
+	// Each fails quietly before Windows 11.
+	dwmSetWindowAttribute.Call(w.hwnd, dwmwaCaptionColor, uintptr(unsafe.Pointer(&l.caption)), 4)
+	dwmSetWindowAttribute.Call(w.hwnd, dwmwaTextColor, uintptr(unsafe.Pointer(&l.text)), 4)
 }
 
 // regDWORD reads a DWORD under HKEY_CURRENT_USER, or returns fallback.
@@ -553,3 +570,11 @@ func cursorPoint() (driver.Point, bool) {
 
 // motionReduced uses a test's pinned preference for the renderer too; the system's environment is kept intact for future preference changes.
 func (w *window) motionReduced() bool { return driver.Pinned(w.env, w.envPin).ReduceMotion }
+
+// nativeWindow is the surface's own top-level window's identity (core.Window.NativeHandle), its HWND, which CreateWindowExW returned before the surface reports its first environment, the primary's too where it is the main window (Options.PlatformMain); none for the hidden primary of an app that opens its windows itself, a view a host embeds, a child of the host's window, and a tray icon's surface, which shows in no window.
+func (w *window) nativeWindow() driver.NativeHandle {
+	if w.embedded || w.hwnd == 0 || (w.primary && w.opts.Hidden) || (w.kind != driver.SurfaceWindow && w.kind != driver.SurfacePanel) {
+		return driver.NativeHandle{}
+	}
+	return driver.NativeHandle{Kind: driver.NativeHandleWin32, Handle: w.hwnd}
+}

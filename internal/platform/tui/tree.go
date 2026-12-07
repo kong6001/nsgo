@@ -97,6 +97,7 @@ type tree struct {
 	root                    driver.NodeID
 	focus, pressed, hovered *view
 	keys                    []driver.KeyBinding
+	keyMatcher              driver.KeyMatcher
 	heldKeys                bool
 	send                    func(driver.Event)
 	quit                    func()
@@ -129,6 +130,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 			t.views[it.ID] = &view{id: it.ID, kind: it.View, style: driver.DefaultViewStyle}
 		case driver.ItemKeymap:
 			t.keys = slices.Clone(it.Keys)
+			t.keyMatcher.SetKeymap(t.keys)
 			t.heldKeys = it.HeldKeys
 		case driver.ItemTitle:
 			if t.title != nil {
@@ -142,8 +144,12 @@ func (t *tree) apply(b *driver.MountBatch) {
 			if it.Alert != nil {
 				t.emit(driver.Event{Kind: driver.EventAlert, Count: it.Alert.ID, Index: -1})
 			}
+		case driver.ItemCapture:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
 		case driver.ItemPickFiles, driver.ItemPickDirectories, driver.ItemSaveFile, driver.ItemShare:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count})
+		case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
 		case driver.ItemOpenURL:
 			t.emit(driver.Event{Kind: driver.EventOpenURL, Count: it.Count})
 		case driver.ItemImageInfo:
@@ -156,6 +162,14 @@ func (t *tree) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemNotificationPermission, driver.ItemShowNotification:
 			t.emit(driver.NoNotification(&it))
+		case driver.ItemAnimation:
+			// The terminal backend does not apply animated transforms, so
+			// every bound node evaluates to 0 in its layout coordinates.
+			for _, op := range it.Animation {
+				if op.Kind == driver.AnimRead {
+					t.emit(driver.Event{Kind: driver.EventAnimation, Count: op.ID, Finished: true})
+				}
+			}
 		default:
 			if v == nil {
 				continue
@@ -291,6 +305,7 @@ func (t *tree) setFocus(v *view) {
 	if v == t.focus || v != nil && !enabled(v) {
 		return
 	}
+	t.keyMatcher.Reset()
 	if t.focus != nil {
 		t.emit(driver.Event{Kind: driver.EventBlur, ID: t.focus.id})
 	}

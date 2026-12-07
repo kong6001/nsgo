@@ -32,8 +32,7 @@ type Environment struct {
 	WindowMaterial WindowMaterial
 	// WindowTransparent is whether the surface's window or panel draws nothing of its own now: a panel opened with SurfaceConfig.Transparent, or a window opened so or made so by WindowSetTransparent; false where the platform could not make it so, and for any other surface. CanMakeWindowsTransparent is whether a window could be.
 	WindowTransparent bool
-	// Maximized is whether the window is maximized or zoomed, so an
-	// app-drawn maximize button can show restore.
+	// Maximized is whether the window is maximized or zoomed, so an app-drawn maximize button can show restore; a window opened maximized (SurfaceConfig.Maximized), or asked to be before it first shows (WindowSetMaximized), reports it before it shows.
 	Maximized bool
 	// FullScreen is whether the window fills its screen in full screen.
 	FullScreen bool
@@ -43,6 +42,8 @@ type Environment struct {
 	// takes them; zero without a window, and a position only where the
 	// platform knows one (Move).
 	WindowFrame WindowFrame
+	// NativeWindow is the surface's own window's handle on its platform (core.Window.NativeHandle); none for a surface in no window of its own, as an embedded view's, a tray icon's and the app's own surface where that is hidden or no window, but the handle of the main window the platform opens for a root view on Windows and Linux (their Options.PlatformMain), which is the app's own surface there.
+	NativeWindow NativeHandle
 	// KeyboardHeight is how much of the bottom the software keyboard
 	// covers; KeyboardDuration is how long it takes to move.
 	KeyboardHeight   Points
@@ -71,12 +72,17 @@ type Environment struct {
 	HapticPatterns bool
 	// ClipboardItems says the clipboard supports native representations and a change count.
 	ClipboardItems bool
+	// ClipboardFiles says ItemSetClipboardFiles puts files on the clipboard here.
+	ClipboardFiles bool
 	// NowPlaying reports ItemNowPlaying support on this platform.
 	NowPlaying bool
 	// Camera says ItemTakePhoto shows a camera here.
 	Camera bool
 	// ScanCode says ItemScanCode shows a camera that reads codes here.
 	ScanCode bool
+	// CameraPreview says CameraPreviewComponent shows a camera's live picture here, and Cameras are the video capture devices it can show, in the platform's order; empty where the platform lists none.
+	CameraPreview bool
+	Cameras       []CameraDevice
 	// DiscoverServices says the target can advertise and browse DNS-SD services.
 	DiscoverServices bool
 	// CanSendInput says Ref.SendInput can deliver trusted input to web views.
@@ -100,6 +106,8 @@ type Environment struct {
 	SignInWithApple bool
 	// MiniProgramSignIn says ItemMiniProgramSignIn reaches the host login API.
 	MiniProgramSignIn bool
+	// MiniProgramAPIs are the host APIs package miniprogram reaches here, none outside mini programs and mini games.
+	MiniProgramAPIs MiniProgramAPI
 	// Purchases says ItemPurchase reaches the platform's store here.
 	Purchases bool
 	// CanRequestReview says ItemRequestReview can ask the platform's store to show an in-app rating prompt.
@@ -113,6 +121,8 @@ type Environment struct {
 	// CanMakeWindowsTransparent says SurfaceConfig.Transparent and WindowSetTransparent show what is behind the surface's window wherever the app draws nothing, and CanSkipTaskbar that SurfaceConfig.SkipTaskbar and WindowSetSkipTaskbar keep it off the taskbar; both false without a desktop window of the surface's own (an embedded view, the app's own hidden surface, a panel, a tray icon), and where the platform or session has no way (see desktop.CanMakeWindowsTransparent and desktop.CanSkipTaskbar).
 	CanMakeWindowsTransparent bool
 	CanSkipTaskbar            bool
+	// CanExcludeFromCapture says SurfaceConfig.ExcludeFromCapture and WindowSetExcludedFromCapture keep the surface's window or panel out of screenshots, screen recordings and screen sharing: on macOS, and on Windows 10 version 2004 and later; false without a desktop window or panel of the surface's own (an embedded view, the app's own hidden surface, a tray icon), on Windows before 2004, Linux, phones and the web (see desktop.CanExcludeWindowsFromCapture).
+	CanExcludeFromCapture bool
 	// VerticalBarEdge is the edge the system chose for a vertical bar where it may place one, as iOS 27.1 does; Unspecified elsewhere. It is not geometry: Tree.Resize reports that.
 	VerticalBarEdge VerticalBarEdge
 	// RTL lays the app out right to left.
@@ -148,6 +158,8 @@ type Environment struct {
 	// ThermalState and LowPowerMode describe system power constraints.
 	ThermalState ThermalState
 	LowPowerMode LowPowerMode
+	// Battery is the device's charge and charging state; a zero Battery where the platform reports none (core.Env.Battery).
+	Battery Battery
 	// AppClip says the app runs as an iOS App Clip, and OpenedURL is the link that last invoked the iOS or Android app, or the current address of a whole-page web app; "" when none was supplied.
 	AppClip   bool
 	OpenedURL string
@@ -158,8 +170,14 @@ type Environment struct {
 	// FrontmostApp is the application in front on the desktop, the app itself included, and CanReadFrontmostApp says the platform follows it: on macOS, Windows, X11 and supported Wayland compositors. FrontmostApp is zero where CanReadFrontmostApp is false.
 	FrontmostApp        FrontmostAppInfo
 	CanReadFrontmostApp bool
+	// CanReadIdleTime says ItemIdleTime can answer the time since the user's last input in any app: on macOS, Windows, and Linux sessions under GNOME, under X11 with the XScreenSaver extension, or serving org.freedesktop.ScreenSaver's GetSessionIdleTime, as KDE Plasma does.
+	CanReadIdleTime bool
 	// CustomCursor says the platform shows image-based custom cursors (Style.CursorImage): true on macOS, Windows, Linux and the web; false on touch platforms.
 	CustomCursor bool
+	// CanRenderDrawings says ItemRenderDrawing plays a drawing into pixels off the screen here.
+	CanRenderDrawings bool
+	// WeakRandom says crypto/rand reads bytes from weak entropy here (core.Env.HasSecureRandom): set by the mini-program backend, mini games included, on a host without a secure random source (Alipay, Douyin's sandbox, a Douyin base library before 2.87.0, Douyin mini games, whose API documents none), whose runtime seeds its generator from the time and Math.random rather than refuse to start; false on every other backend, whose crypto/rand is secure.
+	WeakRandom bool
 }
 
 // ThermalState is the system's current thermal pressure.
@@ -180,6 +198,28 @@ const (
 	LowPowerUnknown LowPowerMode = iota
 	LowPowerOff
 	LowPowerOn
+)
+
+// Battery is the device's battery as the system reports it.
+type Battery struct {
+	// Level is the charge from 0 to 1, or -1 where the system reports no level.
+	Level float32
+	// State is whether the device draws power from its battery.
+	State BatteryState
+}
+
+// BatteryState says whether the device draws power from its battery.
+type BatteryState uint8
+
+const (
+	// BatteryUnknown is a target or a reading that does not report the battery.
+	BatteryUnknown BatteryState = iota
+	// BatteryUnplugged is a device running on its battery.
+	BatteryUnplugged
+	// BatteryCharging is a device whose battery is taking a charge.
+	BatteryCharging
+	// BatteryFull is a device on external power whose battery takes no more charge.
+	BatteryFull
 )
 
 // Network is the device's connectivity as its system reports it.

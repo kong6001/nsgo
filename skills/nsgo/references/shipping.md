@@ -38,29 +38,41 @@ build:
 # release: { github: me/hello, tag_prefix: v }
 # updates: { key: <public key from nsgo keygen> }
 # store: { dir: store }       # YAML and Markdown store listings per language
+# registries: { "@acme": https://nsgo.acme.example/registry.yaml, "@team": tools/registry.yaml }  # custom registries for nsgo add @name/item
 # steam: { app_id: 480 }      # use your Steamworks App ID for native dev
 ```
 
-A flag replaces the value it names (`-target`, `-version`, `-output`, or the signing profiles `-profile`, `-widgets-profile`, `-share-profile` and `-clip-profile`); `nsgo build -h` lists them. Read the version-matched [Building and shipping](https://nsgo.dev/docs/building.md) page for the rest: installers, store packages, signing, notarizing, GitHub releases, updates, file types, App Clips, widgets and mini programs.
+A flag replaces the value it names (`-target`, `-version`, `-output`, or the signing profiles `-profile`, `-watch-profile`, `-widgets-profile`, `-share-profile` and `-clip-profile`); `nsgo build -h` lists them. Go tools that read `nsgo.yaml` share the tool's schema, defaults and validation through `github.com/nsgo-dev/nsgo/project` (`project.Load`, `project.Config.Channel`). Read the version-matched [Building and shipping](https://nsgo.dev/docs/building.md) page for the rest: installers, store packages, signing, notarizing, GitHub releases, updates, file types, App Clips, widgets and mini programs.
 
 Set `game: true` for game classification and Game Mode metadata, and `gamepad: true` when the app supports a hardware gamepad. See [Games](https://nsgo.dev/docs/building.md#games).
 
 An iOS app with `app_clip` keeps its clip when Xcode automatically signs `dev` or `build -run`; it needs a paid-team account and provisioning for both targets. `dev -clip <url>` runs the clip alone; use `-release` if development symbols exceed the QR size limit. [App Clips](https://nsgo.dev/docs/building.md#app-clips).
 
-Set `launch_screen.background` to a quoted `"#RRGGBB"` color and/or `launch_screen.image` to a centered PNG path on iOS and Android 12 or later. Use `launch_screen.dark` to override either field for dark appearance ([Launch screen](https://nsgo.dev/docs/building.md#launch-screen)).
+Set `launch_screen.background` to a quoted `"#RRGGBB"` color and/or `launch_screen.image` to a centered PNG path on iOS, Android 12 or later and the web, and `launch_screen.progress` to the web loading bar's color. The web page shows them from the first paint, with the icon and name when there is no image, and fades out once the app draws. Use `launch_screen.dark` to override any field for dark appearance ([Launch screen](https://nsgo.dev/docs/building.md#launch-screen)).
 
 ## Build
 
 ```sh
 nsgo build                       # every target nsgo.yaml lists
-nsgo build -target web           # or all, macos, windows, macos_arm64, ios, android_arm64, miniprogram_wechat, ...
+nsgo build -target web           # or all, macos, windows, macos_arm64, ios, android_arm64, miniprogram_wechat, minigame_wechat, ...
+nsgo build -release              # add build.release_tags to build.tags
 nsgo build -run -device "iPhone" # build and start or install it
 nsgo build -channel store        # store packages instead of installers and self-updates
 nsgo build -channel steam -target macos_universal,windows_x64,linux_x64
 nsgo build -release-notes notes.md  # the release's notes, which the update prompts show
 ```
 
+`minigame_wechat` and `minigame_douyin` build a mini game: no pages, every view painted by Go onto the game's screen canvas, `nsgo.yaml`'s `minigame.orientation` (`portrait` or `landscape`) and `minigame.appid` (the game's own; without it the AppID the developer tool wrote, then `miniprogram.appid` with a warning), the module in the `nsgo-app` subpackage and the main package held to 4 MB, with `minigame.subpackages` (`name`, `resources` under `resources/`, `preload`) moving resources into subpackages loaded at start or on first read; a game that compiles shaders or links `gpu` keeps the shader compilers (0.4 to 0.5 MB more) and draws them through WebGL 2, which WeChat on iOS has only with `minigame.ios_high_performance` (`build` warns without it); the choice follows linked packages, not calls, and `build` names the package, so `minigame.webgl: false` keeps the 2D screen without the compilers (shaders then report `errors.ErrUnsupported` and `Must` compilers panic), while mini programs draw none and `build` and `check` warn when one compiles them ([Mini games](https://nsgo.dev/docs/building.md#mini-games)).
+
+Build a real-time game as one of these mini games or for `miniprogram_wechat`, which draws a canvas redrawn several times a second on a canvas node: QQ, Alipay and Douyin mini programs encode each change of a canvas as a PNG, so a canvas redrawn every frame plays as a slideshow there, and `build` and `dev` warn when a `game: true` app targets them.
+
 Packages land in `dist/<name>-<version>-<target>`, and everything to hand out in `dist/releases`, each file named `<name>-<version>-<system>-<arch>` with its `.sha256`. Direct releases with macOS or Windows installers also write a Homebrew cask (`dist/releases/homebrew/<slug>.rb`, with `auto_updates true`) and a winget multi-file manifest (`dist/releases/winget/`). Builds are release builds; `nsgo dev -release` runs one with hot reload for measuring.
+
+Set `build.release_tags: [release]` to select Go files guarded by `//go:build release` only for `build -release` (including `-embed`) or the store and Steam channels. Plain builds, dev and tests do not add these tags; `nsgo check` vets both variants. Build Go artifacts with the appropriate flags before publishing; publish does not rebuild them.
+
+For offline packaging CI, use `nsgo fetch -target linux_x64` (or the targets you build) to list cache filenames, URLs and SHA-256 pins without downloading. Place the files under those names in `NSGO_DOWNLOADS_DIR` before building. [Pinned packaging downloads](https://nsgo.dev/docs/building.md#pinned-packaging-downloads)
+
+Keep secrets out of `resources/` and `mobile.asset_packs`: packaging skips dotfiles and fails on symlinks, credential-like filenames and PEM private-key headers. For safe files that need an exception, set `build.allow_resources` to exact paths relative to `nsgo.yaml`, such as `resources/.well-known/`; symlinks cannot be allowed. [Bundled assets](https://nsgo.dev/docs/services.md#bundled-assets)
 
 On a headless Mac, set `build.skip_installers: [macos]` or pass `-skip-installers=macos` to keep the signed `.app` and build the other desktop installers without mounting a DMG. [Installers](https://nsgo.dev/docs/building.md#installers)
 
@@ -74,15 +86,21 @@ Linux store builds write an installable `.flatpak` in Go alongside the archive a
 
 Android store builds require API 36 or higher. Record outstanding store questionnaires in `compliance` and declare Apple's export compliance in `apple.info` ([Store compliance](https://nsgo.dev/docs/building.md#store-compliance)).
 
-For Google Play, build with `-target android -channel store`, then use `nsgo publish -target android -track internal`. Set `NSGO_PLAY_SERVICE_ACCOUNT` to the service account JSON key or its file path. [Google Play publishing](https://nsgo.dev/docs/building.md#publish-to-google-play)
+For Google Play, build with `-target android -channel store`, then use `nsgo publish -target android -track internal`. Authenticate with `NSGO_PLAY_SERVICE_ACCOUNT` (service account JSON key or file path, taking precedence) or Google Application Default Credentials (`gcloud auth application-default login --impersonate-service-account=…`, `GOOGLE_APPLICATION_CREDENTIALS`, or Workload Identity Federation such as `google-github-actions/auth`). [Google Play publishing](https://nsgo.dev/docs/building.md#publish-to-google-play)
+
+For production, `nsgo publish -target android -track production -rollout 0.1` starts at 10% and keeps the previous release; omitting `-rollout` means 100%. Bundle uploads send the project's localized Play release notes in the same edit (`-listings DIR` for an explicit `.aab`). Manage the rollout without a bundle using `-rollout-action increase -rollout 0.25`, `-rollout-action halt`, `-rollout-action resume` or `-rollout-action complete` on the same track. Play commits take `-changes-not-sent-for-review` if you need to send the changes for review manually.
 
 For Steam, upload the desktop target directories directly. Use `steam-launch.sh` for Linux x64 and upload `nsgo-gtk/` with it. Native dev with `steam.app_id` writes `steam_appid.txt` into its build and starts there. The depot output excludes that file, installers and self-updaters.
 
 Set `web.offline: true` in `nsgo.yaml` to cache a published web build and its packaged resources for offline launch. Serve the site over HTTPS or preview it with `nsgo build -target web -run`. See [Offline web packages](https://nsgo.dev/docs/building.md#offline-web-packages).
 
+On same-origin web deployments, `script-src 'self' 'wasm-unsafe-eval'` runs the generated loader with batched rendering, as it needs no `'unsafe-eval'`, and modern browsers need no `'unsafe-inline'` for NSGo's styles. See [Publishing on the web](https://nsgo.dev/docs/web.md#build-the-app) for the Content Security Policy and older browser support.
+
+For larger browser saves use `web.storage: indexeddb` in `nsgo.yaml`. It raises the app's quota from 5 MiB to 64 MiB subject to browser limits; it applies to standalone and embedded apps and does not migrate `localStorage` data. [Web storage](https://nsgo.dev/docs/building.md#web-storage)
+
 Mac App Store builds use Apple's lookup and native store page. A Google Play install's manual `updater.Check` enters Play's immediate update flow when allowed; other store installs stay managed, and no store install reads a direct appcast. Embedded Android hosts supply `com.google.android.play:app-update:2.1.0` and its [shrink rules](https://nsgo.dev/docs/embedding.md#android).
 
-Use `updater.CapabilityOf(cx)` to explain whether a copy updates itself, opens a page, is a development build, follows its channel or store, or has no updater; it makes no network request. Direct Linux copies owned by dpkg or pacman, or running from an AppImage, report `ManagedSelf`; other unpackaged copies report `ManagedPage`. Read `updater.Status(cx)` inside a binding for preferences, the available version, notes and last-check time. Persist runtime choices with `updater.SetAutomaticChecks`; `updater.SetAutomaticDownloads` and `updates.automatic_downloads` are macOS-only. See [Updates](https://nsgo.dev/docs/building.md#updates).
+Use `updater.CapabilityOf(cx)` to explain whether a copy updates itself, opens a page, is a development build, follows its channel or store, or has no updater; it makes no network request. Direct Linux copies owned by dpkg or pacman, or running from an AppImage, report `ManagedSelf`; other unpackaged copies report `ManagedPage`. Read `updater.Status(cx)` inside a binding for preferences, the available version, notes and last-check time. Persist runtime choices with `updater.SetAutomaticChecks`; `updater.SetAutomaticDownloads` and `updates.automatic_downloads` are macOS-only. TSX apps import the same API from `nsgo/updater` (`checkForUpdate`, `checkInBackground`, `checkDaily`, `capability`, `status`, `setAutomaticChecks`, `setAutomaticDownloads`), withheld from sandboxes unless listed in `Sandbox.Modules`. See [Updates](https://nsgo.dev/docs/building.md#updates).
 
 Publish each Linux `.AppImage` with its `.AppImage.zsync` sidecar. Embedded update discovery defaults to `release.github` or the GitHub remote `origin`; `linux.appimage_update` overrides it with a stable `zsync|https://…` URL or a `gh-releases-zsync` locator, and an explicit empty string disables discovery. Keep the URL stable and serve HTTP ranges. [AppImage updates](https://nsgo.dev/docs/building.md#installers)
 
@@ -99,7 +117,11 @@ nsgo publish -store appstore,play                 # validate and upload to App S
 
 Validation runs before reading credentials or sending HTTP requests. Canonical locale directories like `zh-Hans` map to `zh-Hans` on App Store Connect and `zh-CN` on Google Play unless overridden.
 
+To update only store metadata and target Play release notes on a track with multiple releases, add `-track TRACK -version-code N` to `nsgo publish -store play`.
+
 Publish built web and desktop packages with `nsgo publish itch -target web,macos_arm64`. Set `itch.project` in `nsgo.yaml` and pass `BUTLER_API_KEY` as a CI secret ([itch.io publishing](https://nsgo.dev/docs/building.md#publish-on-itchio)).
+
+Preview or upload a built WeChat or Douyin mini game or mini program with `nsgo publish miniprogram -target minigame_wechat|minigame_douyin|miniprogram_wechat|miniprogram_douyin [-version V] [-desc D] [-preview qr.png | -check] [dir]`. WeChat uploads go through `miniprogram-ci` with the code upload key in `NSGO_MINIPROGRAM_UPLOAD_KEY` (`-check` names the address its IP allowlist needs), else a logged-in WeChat DevTools; Douyin's go through `tmg` after `tmg login`, or `tma`. `NSGO_MINIPROGRAM_APP_ID` overrides the AppID `build` resolves (`miniprogram.appid.<platform>`, or for a mini game `minigame.appid.<platform>`, then the built project's, then `miniprogram.appid.<platform>`), and the tourist AppID is refused ([preview and upload](https://nsgo.dev/docs/building.md#preview-and-upload)).
 
 Standalone builds bundle `THIRD_PARTY_NOTICES.txt`. Show the text with `core.ThirdPartyNotices()`. Configure missing or unrecognized licenses with `licenses.unknown`, copyleft handling with `licenses.copyleft`, and reviewed exceptions by exact module path in `licenses.allow`.
 
@@ -115,19 +137,21 @@ Declare `url_schemes: [myapp]` for the app's own links and handle them with `des
 
 Set `android.share_types: [text/plain, 'image/*']` to receive those MIME types from the Android share sheet. Register `mobile.OnShared` for the text and cache-backed files, including what launched the app. [Building](https://nsgo.dev/docs/building.md#incoming-shares-on-android)
 
-Set `apple.share_types: [public.url, public.image]` for the UTIs an iOS share extension accepts. It keeps each share in an App Group inbox until the app is next active, and cannot launch the app. Device runs use Xcode signing; IPA builds need `sign.share_profile` for `<id>.share`, granting the same `apple.app_group` as the app. [Building](https://nsgo.dev/docs/building.md#incoming-shares-on-ios)
+Set `apple.share_types: [public.url, public.image]` for the UTIs an iOS share extension accepts. It keeps each share in an App Group inbox until the app is next active; its sheet says the share was saved and to open the app, in words from `github.com/nsgo-dev/nsgo/mobile/locales` that the app's catalogs can supply. Device runs use Xcode signing; IPA builds need `sign.share_profile` for `<id>.share`, granting the same `apple.app_group` as the app. `apple.share_open_app: true` opens the app at `<first url_scheme>://nsgo-share` instead, which reaches `mobile.OnOpenLinks`, through an API Apple does not document for extensions, an App Review risk the app opts into. [Building](https://nsgo.dev/docs/building.md#incoming-shares-on-ios)
 
 ## Secrets
 
-Never commit secret keys or passwords. The tool reads them from the environment: `NSGO_UPDATES_KEY` for update feeds, `NSGO_KEYSTORE_PASSWORD` and `NSGO_KEY_PASSWORD` for Android keystores, `NSGO_CERTIFICATE_PASSWORD` for a Windows code signing certificate, `NSGO_NOTARY_KEY`, `NSGO_NOTARY_KEY_ID` and `NSGO_NOTARY_ISSUER` for notarizing in CI, `NSGO_APP_STORE_KEY`, `NSGO_APP_STORE_KEY_ID` and `NSGO_APP_STORE_ISSUER` (falling back to the notary key) for App Store Connect listings, `NSGO_PLAY_SERVICE_ACCOUNT` for Google Play listings, and `NSGO_ROOT_KEY` and `NSGO_RELEASE_KEY` for signed TSX packages. Public keys belong in `nsgo.yaml` and the app's code.
+Never commit secret keys or passwords. The tool reads them from the environment: `NSGO_UPDATES_KEY` for update feeds, `NSGO_KEYSTORE_PASSWORD` and `NSGO_KEY_PASSWORD` for Android keystores, `NSGO_CERTIFICATE_PASSWORD` for a Windows code signing certificate, `NSGO_NOTARY_KEY`, `NSGO_NOTARY_KEY_ID` and `NSGO_NOTARY_ISSUER` for notarizing in CI, `NSGO_APP_STORE_KEY`, `NSGO_APP_STORE_KEY_ID` and `NSGO_APP_STORE_ISSUER` (falling back to the notary key) for App Store Connect listings, `NSGO_PLAY_SERVICE_ACCOUNT` for Google Play (falling back to Google Application Default Credentials when unset), and `NSGO_ROOT_KEY` and `NSGO_RELEASE_KEY` for signed TSX packages. Public keys belong in `nsgo.yaml` and the app's code.
 
-Use `icon.windows` and `icon.linux` for their square PNGs, and `icon.android.png` for an independent Android bitmap; all fall back to `icon.png`. `dev.icon` has the same fields. Apple package minima use quoted native plist values in `apple.info`: `LSMinimumSystemVersion` for macOS, `MinimumOSVersion` for iOS/tvOS/watchOS. Never go below runtime floors: macOS 13, iOS 15, tvOS 17, watchOS 26; App Clips use `app_clip.minimum`. [Building](https://nsgo.dev/docs/building.md).
+Use `icon.windows` and `icon.linux` for their square PNGs, and `icon.android.png` for an independent Android bitmap; all fall back to `icon.png`. `dev.icon` has the same fields. On macOS, `.icon` needs Xcode 26 or later; older Xcode falls back to a sibling `.icns`, then the PNG. Apple package minima use quoted native plist values in `apple.info`: `LSMinimumSystemVersion` for macOS, `MinimumOSVersion` for iOS/tvOS/watchOS. Never go below runtime floors: macOS 13, iOS 15, tvOS 17, watchOS 26; App Clips use `app_clip.minimum`. [Building](https://nsgo.dev/docs/building.md).
 
 For an adaptive Android launcher icon, set `icon.android.foreground` and `background` (a PNG or a `"#RRGGBB"` color), and `monochrome` for Android 13's themed icons: square 432 px layers with the logo inside the center 264 px, which every launcher mask keeps ([Building](https://nsgo.dev/docs/building.md)).
 
 ## Permissions and platform entries
 
 Use `cx.Download` in standalone iOS and macOS apps, and on Android, enabling `android.background_downloads: true` on Android. Embedded Apple views have no transfer host. Start transfers from visible app actions and listen with `cx.OnDownloadUpdate`. iOS uses a background URLSession. Re-register the listener at launch to receive saved results. For a self-signed public hostname on Apple, configure its per-domain ATS exception in `apple.info` and supply the exact `CertificatePEM` pin. [Services](https://nsgo.dev/docs/services.md#background-downloads)
+
+For Go-managed downloads, uploads, or sync engines on Android, enable `android.data_sync: true` and use `mobile.StartDataSync` (`mobile.DataSyncOptions`, `mobile.DataSyncNotification`, `mobile.DataSyncSupported`). Sessions are reference-counted across concurrent transfers, keep the Go engine alive across Activity destruction, report `mobile.ErrDataSyncNotAllowed` / `mobile.ErrDataSyncUnavailable` / `mobile.ErrDataSyncTimedOut`, and invoke `OnTimeout` on Android 15+ quota expiry; add `WAKE_LOCK` to `android.permissions` when requesting `WakeLock: true`. On non-Android platforms `mobile.StartDataSync` is a safe no-op. [Services](https://nsgo.dev/docs/services.md#android-datasync-keep-alive)
 
 Set `android.uses_cleartext_traffic: true` for plain HTTP to any host in an APK or App Bundle; it overrides loopback-only mode. Set `android.loopback_cleartext: true` to allow HTTP only from `localhost`, `127.0.0.1` or `::1` in a standalone APK or App Bundle. Set the host app’s network security policy for an embedded AAR.
 
@@ -139,8 +163,8 @@ For standalone Android apps that host a custom Android View with `core.Native`, 
 
 ## Embedding
 
-`nsgo build -embed -target ios|android_arm64` packages an app as an XCFramework or an AAR for a host app of your own, `nsgo.NewView` shows one in a Go desktop program, and the web build's loader puts apps in a page. `examples/embed-*` show each host ([Embedding](https://nsgo.dev/docs/embedding.md)).
+`nsgo build -embed -target ios|tvos|android_arm64` packages an app as an XCFramework or an AAR for a host app of your own, `nsgo.NewView` shows one in a Go desktop program, and the web build's loader puts apps in a page. `examples/embed-*` show each host ([Embedding](https://nsgo.dev/docs/embedding.md)).
 
-The web loader shows download progress. Style `progress.nsgo-load-progress` or replace it with `onProgress` in the mount options or the `web.host` module. A release includes smaller Brotli and gzip copies of its wasm for servers configured to negotiate precompressed files.
+The web loader shows download progress on the launch screen. Style `progress.nsgo-load-progress` or replace it with `onProgress` in the mount options or the `web.host` module. A release includes smaller Brotli and gzip copies of its wasm for servers configured to negotiate precompressed files.
 
 Windows setup and uninstall programs build with Go alone. Use `/S` for silent installation or removal, a final `/D=<folder>` to choose an installation directory, `/RELAUNCH` to reopen after an update, and `/LANG=<LCID>` to select dialog language for that invocation. Omit `/D` when updating to keep the registered directory. Signing applies to setup and its embedded uninstaller.

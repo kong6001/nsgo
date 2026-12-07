@@ -2,6 +2,7 @@ package tsx
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	goruntime "runtime"
@@ -110,6 +111,8 @@ type faceSpec struct {
 	events map[string][]string
 	// sandboxSafe gives the exports to sandboxed bundles.
 	sandboxSafe bool
+	// typePrefix prefixes the declared names of the components' packages' types.
+	typePrefix string
 }
 
 func newSpec(opts []Option) *faceSpec {
@@ -182,15 +185,27 @@ func eventSetter(t reflect.Type, prop string, names []string) func(p *props, v r
 	}
 }
 
-// Flag sets the bool field from prop, a choice of names: true when it is
-// on. It is declared as choices, a TypeScript union of the names:
-// Flag("Unified", "layout", "unified", `"split" | "unified"`).
+// Flag sets the bool or func() bool field from prop, a choice of names: true
+// when it is on. It is declared as choices, a TypeScript union of the names:
+// Flag("UnifiedFunc", "layout", "unified", `"split" | "unified"`).
 func Flag(field, prop, on, choices string) Option {
-	return custom(field, func(p *props, v reflect.Value) { v.SetBool(p.str(prop) == on) }, prop+"?: "+choices)
+	return custom(field, func(p *props, v reflect.Value) {
+		if v.Kind() == reflect.Func {
+			if !p.getterProp(prop) {
+				return
+			}
+			v.Set(reflect.ValueOf(func() bool { return p.str(prop) == on }).Convert(v.Type()))
+			return
+		}
+		v.SetBool(p.str(prop) == on)
+	}, prop+"?: "+choices)
 }
 
 // SandboxSafe gives what Register, RegisterClass, RegisterStatics or a part registers to the bundles a Sandbox runs, such as plugins, in the modules they import: only what reaches nothing past the sandbox's capabilities and acts on nothing outside the view that shows it. What is registered without it they import only as Sandbox.Modules names it, as a terminal, which starts programs, or a scroll bar theme, which restyles the whole window.
 func SandboxSafe() Option { return func(s *faceSpec) { s.sandboxSafe = true } }
+
+// TypePrefix declares the types of the registered components' package in TSX under names starting with prefix, as NSGo's own component packages are: with TypePrefix("Diagram"), diagram.Theme is DiagramTheme, while a name that starts with prefix already keeps it. A package takes one prefix: Register panics when it already has another.
+func TypePrefix(prefix string) Option { return func(s *faceSpec) { s.typePrefix = prefix } }
 
 // Omit leaves fields out of a Go component's TSX face: what JS has no use
 // for, as a Go function of Go values.
@@ -288,6 +303,9 @@ func Register(module string, components map[string]core.Node, opts ...Option) {
 	defer registryMu.Unlock()
 	for name, zero := range components {
 		t := reflect.TypeOf(zero)
+		if spec.typePrefix != "" {
+			prefixTypes(t.PkgPath(), spec.typePrefix)
+		}
 		for _, field := range reflect.VisibleFields(t) {
 			if _, set := spec.custom[field.Name]; !set && field.IsExported() && isEvent(field.Name, field.Type) {
 				eventFields(spec, t, field.Name, field.Type)
@@ -623,9 +641,7 @@ func Fields[T any](names map[string]string) {
 	if fieldNames[t] == nil {
 		fieldNames[t] = map[string]string{}
 	}
-	for f, n := range names {
-		fieldNames[t][f] = n
-	}
+	maps.Copy(fieldNames[t], names)
 }
 
 var fieldNames = map[reflect.Type]map[string]string{}
@@ -899,21 +915,24 @@ func renderSetter(t reflect.Type, prop string) func(p *props, v reflect.Value) {
 			fn := p.peek(prop)
 			// Arguments that are getters are read as the region renders,
 			// so it renders again as they change.
-			return []reflect.Value{reflect.ValueOf(core.Node(lazy{r, p.n, func() js.Value {
-				var args []js.Value
-				for _, a := range in {
-					switch {
-					case a.Type() == scopeType:
-					case a.Kind() == reflect.Func && a.Type().NumIn() == 0 && a.Type().NumOut() == 1:
-						args = append(args, r.encode(a.Call(nil)[0]))
-					default:
-						args = append(args, r.encode(a))
-					}
-				}
-				return r.call(fn, args...)
-			}}))}
+			return []reflect.Value{reflect.ValueOf(core.Node(lazy{r, p.n, func() js.Value { return r.call(fn, r.renderArgs(in)...) }}))}
 		}))
 	}
+}
+
+// renderArgs are a render function's arguments for JS: its scope left out, and getters read as the region renders, so it renders again as they change.
+func (r *runtime) renderArgs(in []reflect.Value) []js.Value {
+	var args []js.Value
+	for _, a := range in {
+		switch {
+		case a.Type() == scopeType:
+		case a.Kind() == reflect.Func && a.Type().NumIn() == 0 && a.Type().NumOut() == 1:
+			args = append(args, r.encode(a.Call(nil)[0]))
+		default:
+			args = append(args, r.encode(a))
+		}
+	}
+	return args
 }
 
 // decode reads v as a value of t.
@@ -1082,6 +1101,13 @@ func (r *runtime) decode(v js.Value, t reflect.Type) reflect.Value {
 			out.Set(reflect.ValueOf(e))
 		}
 	case reflect.Func:
+		if fn := v; isFunction(fn) && t.NumOut() == 1 && t.Out(0) == nodeType {
+			// A data object's render function, such as a TextView plugin's, works as a render prop does.
+			out.Set(reflect.MakeFunc(t, func(in []reflect.Value) []reflect.Value {
+				return []reflect.Value{reflect.ValueOf(core.Node(lazy{r, nil, func() js.Value { return r.call(fn, r.renderArgs(in)...) }}))}
+			}))
+			break
+		}
 		if !isFunction(v) && t.NumIn() == 0 && t.NumOut() == 1 {
 			// A data object's func() T takes a plain T too.
 			value := r.decode(v, t.Out(0))
@@ -1226,6 +1252,38 @@ func registeredExports(name string) ([]export, bool) {
 	defer registryMu.Unlock()
 	e, ok := registered[name]
 	return e, ok
+}
+
+func registeredModuleNames() []string {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	out := make([]string, 0, len(registered))
+	for name := range registered {
+		out = append(out, name)
+	}
+	return out
+}
+
+func isRegisteredClass(module, name string) bool {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	for _, def := range registeredClasses[module] {
+		if def.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isRegisteredComponent(module, name string) bool {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	for _, rt := range registeredTypes[module] {
+		if rt.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // results is what a ref method returned as JS sees it: null for a false

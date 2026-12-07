@@ -269,6 +269,37 @@ func TestDisposalFlushesOutsideEffectsAfterCleanup(t *testing.T) {
 	root.Dispose()
 }
 
+func TestScopeDisposedFromWorker(t *testing.T) {
+	for _, mode := range []string{"direct", "parent"} {
+		t.Run(mode, func(t *testing.T) {
+			root := testRoot(RootOptions{})
+			t.Cleanup(root.Dispose)
+			child := root.Child()
+			if child.Disposed() {
+				t.Fatal("new child is disposed")
+			}
+			states := make(chan bool, 2)
+			done := make(chan struct{})
+			go func() {
+				states <- child.Disposed()
+				<-done
+				states <- child.Disposed()
+			}()
+			// The first read is unordered with disposal; -race checks it.
+			if mode == "direct" {
+				child.Dispose()
+			} else {
+				root.Dispose()
+			}
+			close(done)
+			<-states
+			if !<-states {
+				t.Fatal("worker did not see the child disposed")
+			}
+		})
+	}
+}
+
 // A Show whose condition a cleanup flips while the app is torn down does not build a branch in the tree being disposed.
 func TestDisposalBuildsNoBranch(t *testing.T) {
 	user := NewKey("user during dispose", "")
@@ -701,7 +732,7 @@ func TestRowGrowsShrinksAndCenters(t *testing.T) {
 		return View{Style: Style{Direction: Row, Height: Pt(50), AlignItems: AlignCenter}, Children: []Node{
 			View{Style: Style{Width: Pt(30), Height: Pt(20)}, TestID: "fixed"},
 			View{Style: Style{FlexGrow: 1, Height: Pt(10)}, TestID: "grow"},
-			View{Style: Style{Width: Pt(90), FlexShrink: 1, Height: Pt(10), MinWidth: Pt(40)}, TestID: "shrink"},
+			View{Style: Style{Width: Pt(90), FlexShrink: Shrink(1), Height: Pt(10), MinWidth: Pt(40)}, TestID: "shrink"},
 		}}
 	})
 	h.commit()
@@ -1068,7 +1099,7 @@ func TestScrollNoShrinkKeepsItsRequestedSize(t *testing.T) {
 			Scroll{TestID: "strip", NoShrink: true, Style: Style{Height: Pt(60)}, Children: []Node{
 				Text{Content: "Lines Words Notes Parts"},
 			}},
-			View{TestID: "sibling", Style: Style{Height: Pt(80), FlexShrink: 1}},
+			View{TestID: "sibling", Style: Style{Height: Pt(80), FlexShrink: Shrink(1)}},
 		}}
 	})
 	h.commit()
@@ -1234,16 +1265,28 @@ func TestDeviceIdentityFollowsEnvironment(t *testing.T) {
 func TestPlaceFlipsAndClamps(t *testing.T) {
 	area := Bounds{Size: Size{Width: 100, Height: 100}}
 	anchor := Bounds{Origin: Point{X: 40, Y: 80}, Size: Size{Width: 20, Height: 10}}
-	p, side, room := place(anchor, Size{Width: 30, Height: 30}, area, PlaceBottom, 0, 4, false)
+	p, side, room := place(anchor, Size{Width: 30, Height: 30}, area, PlaceBottom, 0, 4, 0, false)
 	if side != PlaceTop || p != (Point{X: 35, Y: 46}) {
 		t.Errorf("no room below: %v %v, want flipped above at {35 46}", p, side)
 	}
 	if room != (Size{Width: 100, Height: 76}) {
 		t.Errorf("room above %v, want 100×76", room)
 	}
-	p, _, _ = place(Bounds{Origin: Point{X: 90, Y: 10}, Size: Size{Width: 10, Height: 10}}, Size{Width: 30, Height: 10}, area, PlaceBottom, AlignStart, 0, false)
+	p, _, _ = place(Bounds{Origin: Point{X: 90, Y: 10}, Size: Size{Width: 10, Height: 10}}, Size{Width: 30, Height: 10}, area, PlaceBottom, AlignStart, 0, 0, false)
 	if p.X != 70 {
 		t.Errorf("x = %v, want clamped to 70", p.X)
+	}
+	// AlignOffset moves it along the side, toward the end, the start in a
+	// layout that runs right to left.
+	start := Bounds{Origin: Point{X: 10, Y: 10}, Size: Size{Width: 10, Height: 10}}
+	if p, _, _ = place(start, Size{Width: 30, Height: 10}, area, PlaceBottom, AlignStart, 0, 5, false); p.X != 15 {
+		t.Errorf("x = %v with AlignOffset 5, want 15", p.X)
+	}
+	if p, _, _ = place(start, Size{Width: 30, Height: 10}, area, PlaceRight, AlignStart, 0, 5, false); p.Y != 15 {
+		t.Errorf("y = %v with AlignOffset 5 on the right, want 15", p.Y)
+	}
+	if p, _, _ = place(Bounds{Origin: Point{X: 60, Y: 10}, Size: Size{Width: 10, Height: 10}}, Size{Width: 30, Height: 10}, area, PlaceBottom, AlignStart, 0, 5, true); p.X != 35 {
+		t.Errorf("x = %v with AlignOffset 5 right to left, want 35", p.X)
 	}
 }
 

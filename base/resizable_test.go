@@ -215,3 +215,26 @@ func TestResizeHandleReportsItsState(t *testing.T) {
 		t.Errorf("states %v, want hovered then idle", states)
 	}
 }
+
+// Escape during a drag puts the panels back as the drag found them.
+func TestResizableEscapeCancelsADrag(t *testing.T) {
+	var reports int
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return base.ResizablePanelGroup{TestID: "group", HandleLabel: "Resize", Style: core.Style{Width: core.Pt(600), Height: core.Pt(100)},
+			OnResize: func([]core.Points) { reports++ },
+			Panels:   []base.ResizablePanel{{TestID: "a", Size: func() core.Points { return 200 }}, {TestID: "b"}}}
+	}, nsgotest.Size(700, 400))
+	width := func(id string) core.Points { return app.Find("id:" + id).Frame.Size.Width }
+	f := app.Touch("id:group-handle-0", core.Point{X: 1, Y: 50})
+	f.Move(core.Point{X: 31, Y: 50})
+	f.Move(core.Point{X: 61, Y: 50})
+	if a := width("a"); a == 200 {
+		t.Fatalf("the drag left the first panel at %v", a)
+	}
+	app.Key("escape")
+	f.Move(core.Point{X: 91, Y: 50})
+	f.Lift()
+	if a, b := width("a"), width("b"); a != 200 || b != 400 || reports != 0 {
+		t.Errorf("after Escape: %v %v and %d reports, want 200 400 and none", a, b, reports)
+	}
+}

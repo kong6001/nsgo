@@ -72,6 +72,7 @@ type observed struct {
 	clipboard *driver.MemoryClipboard
 	takePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	scanCode  func(driver.ScanRequest, func(*driver.ScannedCode, error))
+	answer    func(uint32, *driver.MountItem, func(driver.Event)) bool
 	dispatch  func(driver.Event)
 }
 
@@ -115,10 +116,22 @@ func platformGeometrySource(p Platform) driver.GeometrySource {
 }
 
 func (o observed) Mount(b *driver.MountBatch) {
+	// The test takes what it answers before it sees the batch, which it answers as it applies it.
+	var answered []int
+	if o.answer != nil {
+		for i := range b.Items {
+			if answerable(b.Items[i].Kind) && o.answer(o.surface, &b.Items[i], o.dispatch) {
+				answered = append(answered, i)
+			}
+		}
+	}
 	o.observe(o.surface, b)
-	if o.clipboard != nil || o.takePhoto != nil || o.scanCode != nil || o.diskSpace != nil {
+	if o.clipboard != nil || o.takePhoto != nil || o.scanCode != nil || o.diskSpace != nil || answered != nil {
 		var kept []driver.MountItem
 		for i := range b.Items {
+			if slices.Contains(answered, i) {
+				continue
+			}
 			if o.takePhoto != nil && b.Items[i].Kind == driver.ItemTakePhoto && b.Items[i].Pick != nil {
 				item := b.Items[i]
 				o.takePhoto(*item.Pick, func(photo *driver.PickedFile, err error) {
@@ -162,6 +175,11 @@ func (o observed) Mount(b *driver.MountBatch) {
 		}
 	}
 	o.Platform.Mount(b)
+}
+
+// answerable reports whether a test host may answer an item of kind in the platform's place (Options.Answer): a permission request or a notification to show.
+func answerable(kind driver.ItemKind) bool {
+	return kind == driver.ItemPermission || kind == driver.ItemNotificationPermission || kind == driver.ItemShowNotification
 }
 
 // answerScan answers it, a code to scan, from o's scanCode instead of the platform's camera.
@@ -220,6 +238,10 @@ type Options struct {
 	// the app's own, which shows no view, and the platform attaches each
 	// surface the app opens.
 	Windows *WindowOptions
+	// PlatformMain says the platform shows the main view in a window of its
+	// own, so core opens none and OpenWindow opens further windows beside it
+	// (core.RootOptions.PlatformMain).
+	PlatformMain bool
 	// HotKeys, set where the platform registers global shortcuts but opens no windows, has the first surface take the app's global shortcuts (core.RootOptions.HotKeys).
 	HotKeys bool
 	// Tray is set where the platform supports app-level tray icons without
@@ -245,6 +267,8 @@ type Options struct {
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, with Observe, answers code scans in a test instead of handing them to the platform.
 	ScanCode func(driver.ScanRequest, func(*driver.ScannedCode, error))
+	// Answer, with Observe, takes the permission requests and notifications a test answers instead of the platform (testhost.Options.Answer).
+	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 	// LogPerf logs Perf's readings once a second while the engine runs.
 	LogPerf bool
 }
@@ -434,7 +458,7 @@ func Start(p Platform, app App, opts Options) *Engine {
 	e.raw = opts.Environment
 	opts.Environment = e.effective(opts.Environment)
 	if observe := opts.Observe; observe != nil {
-		p = observed{Platform: p, surface: 0, observe: observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, dispatch: e.Dispatch}.platform()
+		p = observed{Platform: p, surface: 0, observe: observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: e.Dispatch}.platform()
 	}
 	go e.run(p, app, opts, tokens)
 	if opts.LogPerf && opts.Perf != nil {
@@ -563,17 +587,18 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				setPreferredFrameRate(s.p, driver.FrameRateRange(rate))
 			}
 		},
-		Storage:   opts.Storage,
-		Secrets:   opts.Secrets,
-		ReadAsset: opts.ReadAsset,
-		DataDir:   opts.DataDir,
-		CacheDir:  opts.CacheDir,
-		LogsDir:   opts.LogsDir,
-		UserDir:   opts.UserDir,
-		Host:      opts.Host.Channel,
-		Windows:   opts.Windows,
-		HotKeys:   opts.HotKeys,
-		Tray:      opts.Tray,
+		Storage:      opts.Storage,
+		Secrets:      opts.Secrets,
+		ReadAsset:    opts.ReadAsset,
+		DataDir:      opts.DataDir,
+		CacheDir:     opts.CacheDir,
+		LogsDir:      opts.LogsDir,
+		UserDir:      opts.UserDir,
+		Host:         opts.Host.Channel,
+		Windows:      opts.Windows,
+		PlatformMain: opts.PlatformMain,
+		HotKeys:      opts.HotKeys,
+		Tray:         opts.Tray,
 		Updater: core.UpdaterState{Managed: core.UpdaterManaged(opts.Updater.Managed), Store: opts.Updater.Store,
 			NativePreferences: opts.Updater.NativePreferences, AutomaticChecks: opts.Updater.AutomaticChecks,
 			AutomaticDownloads: opts.Updater.AutomaticDownloads, Available: opts.Updater.Available, Notes: opts.Updater.Notes, LastCheck: opts.Updater.LastCheck},
@@ -594,7 +619,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	// batch past the next commit.
 	attach := func(t *core.Tree, p Platform) *surface {
 		s := &surface{id: t.ID(), tree: t, p: p, commit: t.Commit}
-		t.SetGPUSubmitter(p.SubmitGPU)
+		t.SetPlatform(p)
 		if source := platformGeometrySource(p); source != nil {
 			t.SetDevGeometrySource(source.ObserveGeometry)
 		}
@@ -647,10 +672,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			return
 		}
 		if b != nil {
-			app := time.Since(start) - core
-			if app < 0 {
-				app = 0
-			}
+			app := max(time.Since(start)-core, 0)
 			b.Sent = time.Now()
 			perf.RecordCommit(CommitTiming{App: app, Core: core, Items: len(b.Items)})
 			mount(s, b)
@@ -759,7 +781,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				opened := m.attach
 				if opts.Observe != nil {
 					// A test host follows the windows the app opens too, and their clipboard commands use the test's clipboard.
-					opened = observed{Platform: opened, surface: m.surface, observe: opts.Observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, dispatch: (&Engine{runner: e.runner, surface: m.surface}).Dispatch}.platform()
+					opened = observed{Platform: opened, surface: m.surface, observe: opts.Observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: (&Engine{runner: e.runner, surface: m.surface}).Dispatch}.platform()
 				}
 				attached := attach(tree.Surfaces()[surfaceIndex], opened)
 				taken[i].attach = nil

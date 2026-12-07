@@ -599,16 +599,14 @@ func buildCharFormat2W(cfg driver.InputConfig, faceName string) charFormat2W {
 		effects |= cfeStrikeOut
 	}
 	cf := charFormat2W{
-		charFormatW: charFormatW{
-			cbSize:    116, // sizeof(CHARFORMAT2W)
-			mask:      cfmFace | cfmSize | cfmWeight | cfmBold | cfmItalic | cfmUnderline | cfmStrikeOut | cfmColor | cfmCharSet | cfmSpacing,
-			effects:   effects,
-			yHeight:   dipsToTwips(size),
-			textColor: colorToColorRef(s.Color),
-			charSet:   defaultCharSet,
-		},
-		weight:  weight,
-		spacing: int16(dipsToTwips(float64(s.LetterSpacing))),
+		cbSize:    116, // sizeof(CHARFORMAT2W)
+		mask:      cfmFace | cfmSize | cfmWeight | cfmBold | cfmItalic | cfmUnderline | cfmStrikeOut | cfmColor | cfmCharSet | cfmSpacing,
+		effects:   effects,
+		yHeight:   dipsToTwips(size),
+		textColor: colorToColorRef(s.Color),
+		charSet:   defaultCharSet,
+		weight:    weight,
+		spacing:   int16(dipsToTwips(float64(s.LetterSpacing))),
 	}
 	if faceName != "" {
 		u := utf16.Encode([]rune(faceName))
@@ -746,4 +744,12 @@ func (s *richEditScrollState) setPos(bar, pos int32) {
 	case sbHorz:
 		s.hPos = pos
 	}
+}
+
+// imeFollowsCaret reports whether a caret move places the IME's windows. A
+// RichEdit field's do only while it composes: WM_IME_STARTCOMPOSITION places
+// them for each composition, and placing them on every caret move outside
+// one scrolls the caret back into view, undoing the user's scrolling (#2661).
+func imeFollowsCaret(richEdit, composing bool) bool {
+	return !richEdit || composing
 }

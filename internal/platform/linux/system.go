@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,6 +242,40 @@ func setClipboardImage(data []byte) {
 	gObjectUnref(texture)
 }
 
+// setClipboardFiles puts the files at paths on the clipboard as a GdkFileList, which GTK offers as text/uri-list and through the file transfer portal, together with x-special/gnome-copied-files, the copy GNOME's Files, Nemo, Caja and Thunar paste.
+func setClipboardFiles(paths []string) error {
+	clip := displayClipboard()
+	if clip == 0 || len(paths) == 0 {
+		return errors.New("GDK has no clipboard to put files on")
+	}
+	files := make([]uintptr, len(paths))
+	copied := []byte("copy")
+	for i, path := range paths {
+		files[i] = gFileNewForPath(cstr(path))
+		copied = append(append(copied, '\n'), fileURL(path)...)
+	}
+	var value gValue
+	gValueInit(uintptr(unsafe.Pointer(&value)), gdkFileListGetType())
+	gValueTakeBoxed(uintptr(unsafe.Pointer(&value)), gdkFileListNewFromArray(&files[0], uintptr(len(files))))
+	for _, f := range files {
+		gObjectUnref(f)
+	}
+	list := gdkContentProviderNewForValue(uintptr(unsafe.Pointer(&value)))
+	gValueUnset(uintptr(unsafe.Pointer(&value)))
+	b := gBytesNew(unsafe.Pointer(&copied[0]), uintptr(len(copied)))
+	gnome := gdkContentProviderNewForBytes(cstr("x-special/gnome-copied-files"), b)
+	gBytesUnref(b)
+	// The union takes ownership of each provider; the file list comes first, so this app reads the files back as a GdkFileList.
+	providers := []uintptr{list, gnome}
+	content := gdkContentProviderNewUnion(&providers[0], uintptr(len(providers)))
+	runtime.KeepAlive(providers)
+	defer gObjectUnref(content)
+	if gdkClipboardSetContent(clip, content) == 0 {
+		return errors.New("GDK refused the files for the clipboard")
+	}
+	return nil
+}
+
 // openURL opens u with GtkUriLauncher, through the desktop portal where
 // there is one, and reports whether it opened.
 func (w *window) openURL(u string, id uint32) {
@@ -429,11 +465,34 @@ func (w *window) pickDirectories(r driver.DirectoriesRequest, id uint32) {
 		}
 		var dirs []driver.Directory
 		for _, p := range paths {
-			dirs = append(dirs, driver.Directory{Path: p})
+			d := driver.Directory{Path: p}
+			if r.Persist {
+				d.Token = p
+			}
+			dirs = append(dirs, d)
 		}
 		ev.Data = dirs
 		w.engine.Dispatch(ev)
 	})
+}
+
+// openDirectory reopens a persisted folder path on Linux.
+func (w *window) openDirectory(token string, id uint32) {
+	ev := driver.Event{Kind: driver.EventFiles, Count: id}
+	if !filepath.IsAbs(token) {
+		ev.Text = "linux: directory token is not an absolute path"
+		w.engine.Dispatch(ev)
+		return
+	}
+	info, err := os.Stat(token)
+	if err != nil {
+		ev.Text = err.Error()
+	} else if !info.IsDir() {
+		ev.Text = "linux: persisted path is not a directory"
+	} else {
+		ev.Data = driver.Directory{Name: filepath.Base(token), Path: token, Token: token}
+	}
+	w.engine.Dispatch(ev)
 }
 
 // configureFileDialog gives a GtkFileDialog the request's title, accept label and initial folder, leaving GTK's own where a hint is empty or the folder does not exist.
@@ -735,6 +794,23 @@ func (w *window) toggleMaximize() {
 	}
 }
 
+// setMaximized maximizes the window, or restores it, unless it already is so. GTK maximizes a window it has not mapped yet as it maps it, and gtk_window_is_maximized reports it at once, so a window opened maximized never shows at its size first and its environment says so from the start.
+func (w *window) setMaximized(on bool) {
+	if w.win == 0 || (gtkWindowIsMaximized(w.win) != 0) == on {
+		return
+	}
+	if !on {
+		gtkWindowUnmaximize(w.win)
+	} else if !w.chrome.constraints.NoMaximize {
+		gtkWindowMaximize(w.win)
+	}
+}
+
+// windowFixedSize reports whether constraints forbid resizing the window.
+func windowFixedSize(c driver.WindowConstraints) bool {
+	return c.NoResize || c.MaxWidth > 0 && c.MaxWidth == c.MinWidth && c.MaxHeight > 0 && c.MaxHeight == c.MinHeight
+}
+
 // setConstraints limits the surface's size, which the window's follows around its menu bar and title bar. A fixed window takes its natural size from the request; nonfixed X11 maximums use WM_NORMAL_HINTS.
 func (w *window) setConstraints(c driver.WindowConstraints) {
 	if w.win == 0 {
@@ -743,7 +819,7 @@ func (w *window) setConstraints(c driver.WindowConstraints) {
 	w.chrome.constraints = c
 	size := c.Clamp(driver.Size{Width: w.lastWidth, Height: w.lastHeight})
 	gtkWindowSetDefaultSize(w.win, int32(size.Width), int32(size.Height))
-	fixed := c.NoResize || c.MaxWidth > 0 && c.MaxWidth == c.MinWidth && c.MaxHeight > 0 && c.MaxHeight == c.MinHeight
+	fixed := windowFixedSize(c)
 	request := func(p driver.Points) int32 {
 		if p > 0 {
 			return int32(p)
@@ -757,6 +833,7 @@ func (w *window) setConstraints(c driver.WindowConstraints) {
 	}
 	gtkWindowSetResizable(w.win, boolInt(!fixed))
 	w.updateWindowLimits()
+	w.updatePointerCursor()
 }
 
 // The keyvals of the menu bar's keys.

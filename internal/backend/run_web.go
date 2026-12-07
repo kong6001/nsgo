@@ -16,8 +16,9 @@ func init() { simulates = true }
 func webOptions(o Options) web.Options {
 	return web.Options{
 		Name:         name,
-		UpdateConfig: os.Getenv("NSGO_WEB_CONFIG"),
+		UpdateConfig: web.ReleaseConfig(),
 		ID:           id,
+		Storage:      os.Getenv("NSGO_WEB_STORAGE"),
 		Components:   o.Components,
 		Fonts:        o.Fonts,
 		Appearance:   o.Appearance,

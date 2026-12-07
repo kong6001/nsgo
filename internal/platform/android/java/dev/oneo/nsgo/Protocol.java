@@ -161,6 +161,8 @@ final class Protocol {
                 return true;
             case EXT_CLOUD_STORAGE:
                 return true;
+            case EXT_DATA_SYNC:
+                return true;
             default:
                 return false;
         }
@@ -241,6 +243,12 @@ final class Protocol {
     static final int CAP_CAPTURE = 8;
     /** The fourth capability byte's bit for a runtime that keeps opened document descriptors across FOLDER_OPEN, FOLDER_READ_HANDLE and FOLDER_CLOSE (capFolderHandles in protocol.go); Go opens handles only on a runtime that sets it. */
     static final int CAP_FOLDER_HANDLES = 16;
+    /** The fourth capability byte's bit for a runtime that supports persistent directory grants: PICK_DIR_PERSIST on ITEM_PICK_DIRECTORIES and FOLDER_REOPEN / FOLDER_RELEASE on FOLDER (capFolderPersist in protocol.go). */
+    static final int CAP_FOLDER_PERSIST = 32;
+    /** The fourth capability byte's bit for a runtime that honors FETCH_NO_REDIRECT in Downloads.java without following redirects (capFetchNoRedirect in protocol.go). */
+    static final int CAP_FETCH_NO_REDIRECT = 64;
+    /** The fourth capability byte's bit for a runtime that reads EXT_DATA_SYNC and runs DataSyncService (capDataSync in protocol.go); Go sends EXT_DATA_SYNC only to a runtime that sets it. */
+    static final int CAP_DATA_SYNC = 128;
     /** A full native tree follows: surface ID and its attachment generation (ViewAttachment). */
     static final int EXT_SURFACE_RESET = 11;
     /** Answers a PHYSICAL_KEY down that asked: surface, request and whether the focused view consumed it (HardwareKeys). */
@@ -249,6 +257,8 @@ final class Protocol {
     static final int EXT_PLAY_UPDATE = 13;
     /** Carries out a cloud storage command for package cloud: JSON (CloudStorage), answered by CLOUD_STORAGE_REPORT. */
     static final int EXT_CLOUD_STORAGE = 14;
+    /** Process-wide dataSync foreground service command: JSON (DataSyncService), answered by DATA_SYNC_REPORT. */
+    static final int EXT_DATA_SYNC = 15;
     static final int CAP_PLAY_UPDATES = 128;
     /** The environment's third capability byte's bit for a device that plays timed vibration patterns (capHapticPatterns in protocol.go). */
     static final int CAP_HAPTIC_PATTERNS = 16;
@@ -269,7 +279,7 @@ final class Protocol {
 
     /** Reads a bundled file: its request ID and the path under assets/. */
     static final int EXT_ASSET_READ = 9;
-    /** A JSON command for package gameservices to the Play Games Services hook (NsgoView answers it unavailable when the runtime has none). */
+    /** A JSON command for package gameservices to the Play Games Services hook (GameServices), answered by GAME_SERVICES_REPORT. */
     static final int EXT_GAME_SERVICES = 8;
 
     // Java to Go.
@@ -350,6 +360,8 @@ final class Protocol {
     static final int CAPTURE_REPLY = 39;
     /** What CloudStorage reports for package cloud: JSON (CloudStorage). */
     static final int CLOUD_STORAGE_REPORT = 32;
+    /** What DataSyncService reports for mobile.StartDataSync: JSON (DataSyncService). */
+    static final int DATA_SYNC_REPORT = 43;
 
     // TEXT_REQUEST carries a request ID and one of these operations.
     static final int TEXT_PREPARE = 1;
@@ -412,12 +424,17 @@ final class Protocol {
     static final int FOLDER_OPEN = 2;
     static final int FOLDER_READ_HANDLE = 3;
     static final int FOLDER_CLOSE = 4;
+    static final int FOLDER_REOPEN = 5;
+    static final int FOLDER_RELEASE = 6;
+    /** Flag bit on ITEM_PICK_DIRECTORIES's limit word requesting a persistable read grant. */
+    static final int PICK_DIR_PERSIST = 1 << 31;
 
     // What a FETCH message asks and the parts of a FETCHED, as fetch.go
     // has them.
     static final int FETCH_START = 0;
     static final int FETCH_CANCEL = 1;
     static final int FETCH_TO_FILE = 2;
+    static final int FETCH_NO_REDIRECT = 3;
     static final int FETCHED_PROGRESS = 0;
     static final int FETCHED_DONE = 1;
 
@@ -547,6 +564,7 @@ final class Protocol {
     static final int ITEM_HAPTIC_PATTERN = 124;
     static final int ITEM_EDIT_MENU = 126;
     static final int ITEM_CAPTURE = 132;
+    static final int ITEM_SAVE_PHOTO = 136;
 
     // Bitmask carried in ITEM_EDIT_MENU and EVENT_EDIT_ACTION, as driver.EditAction.
     static final int EDIT_CUT = 1;
@@ -776,6 +794,8 @@ final class Protocol {
     static final int ROLE_COMBOBOX = 36;
     static final int ROLE_STATUS = 38;
     static final int ROLE_SEARCH_FIELD = 39;
+    static final int ROLE_TREE_GRID = 40;
+    static final int ROLE_ROW_HEADER = 41;
 
     // The keys a focused view uses itself, as driver.KeyUse: a keymap binding's flags carry the ones it yields from bit 2 on.
     static final int KEY_USE_PRESS = 1;
@@ -819,6 +839,8 @@ final class Protocol {
     static final int SPOKEN_TOOLBAR = 28;
     static final int SPOKEN_PRESSED = 29;
     static final int SPOKEN_BUSY = 30;
+    static final int SPOKEN_TREE_GRID = 31;
+    static final int SPOKEN_ROW_HEADER = 32;
 
     // Keyboard types, as in core/mount.go.
     static final int KEYBOARD_EMAIL = 1;

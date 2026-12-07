@@ -22,7 +22,9 @@ core.Canvas{
 }
 ```
 
-记录接口遵循网页的 `CanvasRenderingContext2D`：`Save` 和 `Restore`、变换、直线与曲线路径、矩形和圆弧、颜色和渐变填充与描边、裁剪、虚线、阴影、文本和图片。`core.ParsePath` 从 SVG 路径数据生成 `core.Path`，`FillFromView` 和 `StrokeFromView` 使用画布视图继承的 `Fill` 和 `Stroke` 样式，因此图表会跟随应用主题。
+记录接口遵循网页的 `CanvasRenderingContext2D`：`Save` 和 `Restore`、变换、直线与曲线路径、矩形和圆弧、颜色和渐变填充与描边、裁剪、虚线、阴影、文本和图片。`core.ParsePath` 从 SVG 路径数据生成 `core.Path`。`Path` 能测量自身，供沿路径的动画使用：`Length` 求长度，`PointAt` 和 `TangentAt` 求某长度处的点和方向，`Trim` 截取两段长度之间的部分，随长度增长即可把路径描出来，`Segments` 列出它的移动、直线、曲线和闭合，圆弧和形状展开为三次曲线，用于在两条路径之间插值。`FillFromView` 和 `StrokeFromView` 使用画布视图继承的 `Fill` 和 `Stroke` 样式，因此图表会跟随应用主题。
+
+在 `Drawing` 和 `Path` 上，若传给 `Ellipse`、`Arc`、`EllipseArc` 或 `ArcTo` 的任意半径为负，则路径保持不变；允许为零。
 
 ```go
 d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
@@ -46,7 +48,7 @@ core.Canvas{
 
 ## 文本、图片与部件
 
-`MeasureText`、`TextMetrics` 和 `SetTextAlign` 用平台的文本引擎排版，因此标签与应用其余部分使用相同的字体。`DrawImage`、`DrawImageIn` 和 `DrawImageFrom` 绘制图片，`DrawSVG` 和 `DrawSVGIn` 将解析后的 `*core.SVG` 文档（`core.ParseSVG`）按固有尺寸或适配到目标矩形绘制到画布上——其中的 `<text>` 和 `<tspan>` 元素由平台自身的文本引擎测量和绘制，`currentColor` 取画布当前的填充色——`OnPress` 可以用 `IsPointInPath` 和 `IsPointInStroke` 测试最后一次绘制。
+`MeasureText`、`TextMetrics` 和 `SetTextAlign` 用平台的文本引擎排版，因此标签与应用其余部分使用相同的字体。`FillTextBox` 和 `StrokeTextBox` 按给定宽度换行绘制文字，每行按 `SetTextAlign` 在宽度内对齐；`WrapText` 返回这些行，最后一行的底边就是段落的高度。`DrawImage`、`DrawImageIn` 和 `DrawImageFrom` 绘制图片，`DrawSVG` 和 `DrawSVGIn` 将解析后的 `*core.SVG` 文档（`core.ParseSVG`）按固有尺寸或适配到目标矩形绘制到画布上——其中的 `<text>` 和 `<tspan>` 元素由平台自身的文本引擎测量和绘制，`currentColor` 取画布当前的填充色——`OnPress` 可以用 `IsPointInPath` 和 `IsPointInStroke` 测试最后一次绘制。
 
 ```go
 badge := core.MustParseSVG([]byte(`<svg viewBox="0 0 120 40">
@@ -59,20 +61,28 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 位图缩放默认使用平滑采样。绘制像素画时，在 `DrawImage`、`DrawImageFrom` 或 `DrawAtlas` 前调用 `d.SetImageSmoothing(false)`，或在 TSX 中设置 `ctx.imageSmoothingEnabled = false`。`Save` 和 `Restore` 会与其余绘图状态一起保存和恢复此设置。Apple 平台、Windows、Linux、Android 和 Web 支持最近邻采样；HarmonyOS 和小程序也会应用它，但其输出尚未在设备上验证。
 
+文字默认对齐像素网格，与应用其余文字一致：静止时更清晰，但按亚像素移动的文字（如动画的每一帧）会跳动。调用 `d.SetTextRendering(core.TextRenderingGeometricPrecision)`，或在 TSX 中设置 `ctx.textRendering = "geometricPrecision"`，字形就按精确位置绘制：移动、缩放或旋转的文字平滑过渡，填充也始终贴合 `StrokeText` 的轮廓。`Save` 和 `Restore` 会保存和恢复此设置。两种方式的排版和测量相同。macOS、iOS、Windows、Linux 和 Web 支持该设置，Android 画布始终按精确位置绘制字形。
+
 `d.DrawVertices(image, vertices)` 绘制带纹理的网格。每三个连续的 `core.CanvasVertex` 构成一个三角形。`Position` 以画布点为单位，`TexCoord` 与 `DrawImageFrom` 一样以图像点为单位。每个顶点的 `Color` 会在三角形内插值后乘到纹理颜色上，零值保留纹理原色。修改顶点并重新记录绘图即可使网格变形。图像可以是任意 `ImageSource`，包括像素缓冲区和 `OffscreenImage` 的 `Source()`；Android 画布和小程序暂不绘制离屏图像。`SetImageSmoothing(false)` 同样作用于网格。Web 绘制任意网格时使用内联或同源图像。小程序用 Web 的播放器绘制网格，尚未在微信开发者工具或真机上验证。HarmonyOS 逐个裁剪三角形，按其仿射变换绘制图像；与 `DrawImage` 一样，它绘制编码图像和像素缓冲区，不绘制离屏图像，并且只应用每个三角形顶点的平均透明度，不应用颜色着色。它只消除不透明三角形之间的接缝，尚未在设备上验证。
 
 `DrawTintedImage`、`DrawTintedImageIn` 和 `DrawTintedImageFrom` 在合成前将图像的 sRGB 和透明度通道分别乘以着色颜色的对应通道。默认的 source-over 模式会透过透明像素显示背景。TSX 使用 `drawTintedImage(image, tint, ...args)`，坐标形式与 `drawImage` 相同。网页上的跨域图像须允许匿名 CORS 请求才能着色。HarmonyOS 可为来自字节、应用资源或像素缓冲区的图像着色，但尚未在设备上验证；离屏图像在 HarmonyOS 上暂不绘制。
 
 用 `d.DrawAtlas(source, rects, xforms, alphas)` 按顺序绘制同一张图集的多个精灵。每个 `core.Bounds` 以图片自身的点为单位选择一个区域。对应的 `core.RSXform` 将区域的左上角放在 `TX, TY`，`SCos` 和 `SSin` 分别是缩放倍数乘以旋转角的余弦和正弦。例如，`core.RSXform{SCos: 0.5, TX: 40, TY: 20}` 将 32 点的区域缩到半宽半高，绘制在 (40, 20)。透明度传 `nil` 时沿用当前绘图透明度，也可以为每个精灵指定相乘的系数。
 
-`Drawing.Node` 给绘图的一部分命名，例如图表的柱或地图的区域，带边界、角色、标签和选中状态。辅助技术把这些部分当作画布的子元素，测试可以按标签、文本或 test ID 找到它们；按下其中一个就是按下它的中心。
+`Drawing.Node` 给绘图的一部分命名——例如图表的柱、滑块、开关或对话框——带稳定 `ID`、边界、角色、标签、`Hint`、数值范围（`Value`、`Min`、`Max`、`Step`）和 `ValueText`、状态（`Selected`、`Disabled`、`Expanded`、三态 `Checked` 与 `Busy`）、`Live` 区域（`core.LiveRegionPolite` 或 `core.LiveRegionAssertive`）以及 `Actions`（`core.CanvasActionActivate`、`CanvasActionIncrement`、`CanvasActionDecrement`、`CanvasActionScroll`、`CanvasActionDismiss`）。辅助技术将这些部分作为画布的子元素暴露，将节点操作发送到 `Canvas.OnAccessibilityAction`（未设置时回退到按压节点中心），并可通过 `Ref.SetAccessibilityFocusNode(id)` 将屏幕阅读器焦点移到指定节点。`nsgotest` 支持通过 `id:`、`label:`、`text:`、`role:`、`hint:`、`value:`、`live:` 和 `state:` 查找节点，并用 `AccessibilityAction` 触发其操作。
 
 ```go
 d.Node(core.CanvasNode{
-	Bounds: core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:   core.RoleButton,
-	Label:  "打开报告",
-	TestID: "report",
+	ID:        "volume",
+	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:      core.RoleAdjustable,
+	Label:     "音量",
+	Hint:      "上下滑动调整音量",
+	Value:     level,
+	Min:       0,
+	Max:       100,
+	Step:      10,
+	ValueText: fmt.Sprintf("%.0f%%", level),
 })
 ```
 
@@ -135,6 +145,10 @@ d.ClearShader()
 `image0At` 读取某点所在的纹素，因此放大绘制的程序需要自己混合相邻纹素。uniform 中的 `AnimatedNode` 会让画布在帧时钟上重绘，无需提交，和 `Bind` 一样。WGSL 程序在这里读到的 `nsh.time` 为 0。Apple 各平台、Windows、Linux 和 Web 支持画布着色；Android、HarmonyOS、watchOS 和小程序会跳过 `DrawShader`，着色的图片按普通图片绘制。
 
 `core.ShaderEffect` 用 WGSL 绘制子元素，`core.ScreenEffect` 作用于整个界面。`core.ShaderTransition` 和 `core.ScreenTransition` 对 `Value` 变化前后的画面采样，`core.TransitionShader` 用于导航和对话框转场。在 Android 上，效果捕获需要 Android 10 或更新版本，并且 OpenGL ES 3.0 支持外部纹理。`core.Canvas` 和 `core.Shader` 都接受 `Label`，子元素会绘制在它们之上。
+
+## 导出绘制
+
+调用 `cx.RenderDrawing(d, size, scale, done)` 可在不打开窗口的情况下把已记录的 `*core.Drawing` 离屏光栅化为 `image.Image`（`*image.RGBA`），用于 `image/png` 导出或生成缩略图。`cx.Env().CanRenderDrawings()` 报告当前平台是否支持（macOS、iOS、tvOS、watchOS、Windows、Linux 和 Web）；不支持的平台会直接返回 `core.CodeUnavailable`。`size` 单位为点，`scale` 为每点像素数（均须为有限正数，总像素不超过 16 Mi），且绘制中的动画槽与视图画笔须已解析。在画布之外记录的绘制（比如交给 `RenderDrawing` 或 `nsgotest.Render` 的）用 `core.NewDrawing(engine)` 给它的引擎测量文字，例如 `nsgotest.PlatformTextEngine()`；零值的 `core.Drawing` 只做估算，居中和末端对齐的文字位置会有偏差。
 
 ## 下一步
 

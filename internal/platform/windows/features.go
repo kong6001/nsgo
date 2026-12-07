@@ -16,6 +16,7 @@ type shaderOps struct {
 	changedShaders  func(*window)
 	drawShader      func(*painter, *view, float32, float32)
 	drawEffect      func(*painter, *view, matrix) bool
+	pictureBackdrop func(*painter, *view, *view, matrix)
 	release         func(*window, *view)
 }
 
@@ -26,6 +27,7 @@ type canvasOps struct {
 	keepImage        func(*window, string)
 	releaseImage     func(*window, string)
 	releaseOffscreen func(*window, uint64)
+	renderDrawing    func(*window, uint32, *driver.RenderDrawingRequest)
 	releaseView      func(*view)
 	closeWindow      func(*window)
 }
@@ -78,13 +80,47 @@ type nativeOps struct {
 	closeWindow     func(*window)
 }
 
+type gpuOps struct {
+	configure      func(*window, *view, driver.GPUViewConfig)
+	sync           func(*window, []*view, []*view)
+	resize         func(*window)
+	process        func(*window)
+	draw           func(*painter, *view, matrix, float32, float32, float32, bool)
+	composeAt      func(*gpuView, *placement)
+	composedPlaced func(*window, []composed, []int)
+	notifyLost     func(*window, uint32, string)
+	recover        func(*window)
+	release        func(*gpuView)
+	releaseAll     func(*window)
+}
+
 var (
 	shaders  atomic.Pointer[shaderOps]
 	canvases atomic.Pointer[canvasOps]
 	videos   atomic.Pointer[videoOps]
 	webViews atomic.Pointer[webViewOps]
 	natives  atomic.Pointer[nativeOps]
+	gpus     atomic.Pointer[gpuOps]
 )
+
+func (*window) EnableGPU() {
+	if gpus.Load() != nil {
+		return
+	}
+	gpus.Store(&gpuOps{
+		configure:      (*window).configureGPU,
+		sync:           (*window).syncGPUViews,
+		resize:         (*window).resizeGPUViews,
+		process:        (*window).processGPUFrames,
+		draw:           (*painter).drawGPU,
+		composeAt:      (*gpuView).composeAt,
+		composedPlaced: (*window).composedGPUPlaced,
+		notifyLost:     (*window).notifyGPUDeviceLost,
+		recover:        (*window).recoverGPUViews,
+		release:        (*gpuView).release,
+		releaseAll:     (*window).releaseAllGPUViews,
+	})
+}
 
 func (*window) EnableShaders() {
 	if shaders.Load() != nil {
@@ -96,6 +132,7 @@ func (*window) EnableShaders() {
 		startTransition: (*window).startTransition,
 		changedShaders:  (*window).changedShaders,
 		drawShader:      (*painter).drawShader,
+		pictureBackdrop: (*painter).pictureBackdrop,
 		drawEffect: func(p *painter, v *view, world matrix) bool {
 			e := p.w.effectOn(v)
 			return e != nil && p.drawEffect(e, v, world)
@@ -119,6 +156,7 @@ func (*window) EnableCanvas() {
 		keepImage:        (*window).keepCanvasImage,
 		releaseImage:     (*window).releaseCanvasImage,
 		releaseOffscreen: (*window).releaseOffscreen,
+		renderDrawing:    (*window).renderDrawing,
 		releaseView: func(v *view) {
 			v.canvasCache.release()
 		},

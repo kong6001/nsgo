@@ -320,7 +320,13 @@ func (s *surface) pickDirectories(r driver.DirectoriesRequest, id uint32) {
 		var dirs []driver.Directory
 		if response == 1 { // NSModalResponseOK
 			apple.ForEach(panel.Send(sel("URLs")), func(u objc.ID) {
-				dirs = append(dirs, driver.Directory{Path: apple.GoString(u.Send(sel("path")))})
+				d := driver.Directory{Path: apple.GoString(u.Send(sel("path")))}
+				if r.Persist {
+					if token, ok := apple.CreateDirectoryBookmark(u, true); ok {
+						d.Token = token
+					}
+				}
+				dirs = append(dirs, d)
 			})
 		}
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
@@ -565,7 +571,7 @@ func displaySnapshot(current objc.ID) ([]driver.DisplayInfo, string) {
 	out := make([]driver.DisplayInfo, 0, count)
 	currentID := ""
 	currentNumber := screenNumber(current)
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		screen := screens.Send(sel("objectAtIndex:"), i)
 		frame := objc.Send[apple.CGRect](screen, sel("frame"))
 		visible := objc.Send[apple.CGRect](screen, sel("visibleFrame"))
@@ -684,7 +690,7 @@ func (s *surface) setWorkspaces(ws driver.WindowWorkspaces) {
 	s.applySpaces()
 }
 
-// applySpaces sets the window's collection behavior from its level, workspaces and constraints together, so that none undoes another. The desktop's level keeps it on every space, out of Mission Control and Cmd-`, as desktop widgets are. Every workspace puts a window at any other level on every space and over other apps' full screen spaces as an auxiliary window, out of Cmd-`. NoMaximize keeps any other window from full screen, which an auxiliary one never enters.
+// applySpaces sets the window's collection behavior from its level, workspaces and constraints together, so that none undoes another. The desktop's level keeps it on every space, out of Mission Control and Cmd-`, as desktop widgets are. Every workspace puts a window at any other level on every space and over other apps' full screen spaces as an auxiliary window, out of Cmd-`. NoMaximize keeps any other window from full screen, which an auxiliary one never enters. Any other window of the app's own is marked fullScreenPrimary so it can enter full screen whether or not the app shows in the Dock.
 func (s *surface) applySpaces() {
 	w := s.window
 	if w == 0 {
@@ -706,8 +712,14 @@ func (s *surface) applySpaces() {
 		behavior |= fullScreenNone
 	}
 	if s.childAttached {
-		const fullScreenPrimary = 1 << 7
-		behavior = behavior&^(fullScreenPrimary|fullScreenNone) | fullScreenAuxiliary
+		behavior = behavior&^fullScreenNone | fullScreenAuxiliary
+	}
+	switch {
+	case behavior&(joinAllSpaces|fullScreenAuxiliary|fullScreenNone) != 0:
+		behavior &^= fullScreenPrimary
+	case s.ownWindow():
+		// AppKit only lets an accessory app's window enter full screen as an explicit primary; setting it on every eligible window keeps full screen working after HideDock or a runtime setDock(false).
+		behavior |= fullScreenPrimary
 	}
 	if s.skipTaskbar {
 		// SkipTaskbar keeps the window out of Cmd-` cycling too.
@@ -731,6 +743,7 @@ func (s *surface) orderFront() {
 		// In front, as a user sees it, but without taking the keyboard from the app the user works in.
 		w.Send(sel("orderFrontRegardless"))
 		w.Send(sel("makeKeyWindow"))
+		s.refresh()
 		return
 	}
 	nsApp().Send(sel("unhide:"), objc.ID(0))

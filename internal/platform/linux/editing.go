@@ -220,8 +220,11 @@ func entryStyle(v *view) string {
 	if in.Multiline && in.Style.LineHeight > 0 {
 		fmt.Fprintf(&b, "%s { line-height: %.3fpx; }\n", all, float64(in.Style.LineHeight))
 	}
-	if tags := f.Variant.Tags(); len(tags) > 0 {
-		fmt.Fprintf(&b, "%s { font-feature-settings: \"%s\" 1; }\n", all, strings.Join(tags, "\" 1, \""))
+	if features := driver.FontCSSFeatureSettings(f); features != "" {
+		fmt.Fprintf(&b, "%s { font-feature-settings: %s; }\n", all, features)
+	}
+	if variations := driver.FontCSSVariationSettings(f); variations != "" {
+		fmt.Fprintf(&b, "%s { font-variation-settings: %s; }\n", all, variations)
 	}
 	if c := in.Highlight(); c != 0 {
 		fmt.Fprintf(&b, "%s selection { background-color: %s; color: %s; }\n", name, cssColor(c), cssColor(in.Style.Color))
@@ -280,7 +283,7 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 	} else if v.entry == 0 {
 		w.makeEditor(v, in.Multiline)
 	}
-	gtkWidgetQueueAllocate(v.widget)
+	w.queueAllocate(v.widget)
 	editable := boolInt(!in.Readonly && !in.Disabled)
 	purpose, hints := inputPurpose(in)
 	dir := gtkTextDir(in.Style.RTL)
@@ -345,6 +348,7 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 	// GTK takes the focus from an editor it makes insensitive without its focus controller's leave, so the blur is reported here, after the composition finished above.
 	if in.Disabled && w.focus == v {
 		w.focus = nil
+		w.keyMatcher.Reset()
 		if v.events.Has(driver.EventBlur) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})
 		}
@@ -961,6 +965,7 @@ func entryFocusEnterCallback(controller, data uintptr) {
 	}
 	w.setControlFocus(nil)
 	w.focus = v
+	w.keyMatcher.Reset()
 	if v.events.Has(driver.EventFocus) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFocus, ID: v.id})
 	}
@@ -976,6 +981,7 @@ func entryFocusLeaveCallback(controller, data uintptr) {
 		return
 	}
 	w.focus = nil
+	w.keyMatcher.Reset()
 	w.finishPreedit(v)
 	if v.events.Has(driver.EventBlur) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})

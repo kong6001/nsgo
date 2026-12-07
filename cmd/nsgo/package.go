@@ -132,6 +132,13 @@ func writeWebManifest(p *project, dir string, icons []webIcon) error {
 	color := appearanceColor(p.Appearance)
 	m := webManifest{ID: p.ID, Name: p.Name, ShortName: p.Name, StartURL: ".", Display: "standalone",
 		BackgroundColor: color, ThemeColor: color, Icons: icons}
+	// An installed app's splash screen is its launch screen.
+	if s := p.LaunchScreen; s != nil && s.Background != "" {
+		m.BackgroundColor = s.Background
+		if p.Appearance == "dark" && s.Dark.Background != "" {
+			m.BackgroundColor = s.Dark.Background
+		}
+	}
 	n, err := p.appNames()
 	if err != nil {
 		return err
@@ -227,6 +234,9 @@ func runnable(target string) bool {
 	if mp, ok := miniProgramPlatformOf(target); ok {
 		return canOpenMiniProgram(mp)
 	}
+	if mg, ok := miniGamePlatformOf(target); ok {
+		return canOpenMiniProgram(mg.miniProgramPlatform())
+	}
 	return false
 }
 
@@ -241,8 +251,8 @@ func runHarmony(ctx context.Context, p *project, dir string, flags []string) err
 		return err
 	}
 	device := []string(nil)
-	if p.Build.device != "" {
-		device = []string{"-t", p.Build.device}
+	if p.buildDevice != "" {
+		device = []string{"-t", p.buildDevice}
 	}
 	// A running install keeps its page: replacing the HAP under it leaves the
 	// old process drawing a page that no longer loads, and aa start brings that
@@ -281,15 +291,18 @@ func runPackage(ctx context.Context, p *project, target, dir string) error {
 	case strings.HasPrefix(target, "miniprogram_"):
 		mp, _ := miniProgramPlatformOf(target)
 		return openMiniProgram(ctx, mp, dir)
+	case strings.HasPrefix(target, "minigame_"):
+		mg, _ := miniGamePlatformOf(target)
+		return openMiniProgram(ctx, mg.miniProgramPlatform(), dir)
 	case strings.HasPrefix(target, "macos_"):
 		return run(ctx, "open", "-n", filepath.Join(dir, p.Name+".app"))
 	case target == "ios" || target == "tvos" || target == "watchos":
 		sys, _, _ := appleOSOf(target)
-		device, err := selectIOSDevice(ctx, sys, p.Build.device)
+		device, err := selectIOSDevice(ctx, sys, p.buildDevice)
 		if err != nil {
 			return err
 		}
-		team, err := iosTeam(ctx, p.Build.team)
+		team, err := iosTeam(ctx, p.buildTeam)
 		if err != nil {
 			return err
 		}
@@ -299,7 +312,7 @@ func runPackage(ctx context.Context, p *project, target, dir string) error {
 		return run(ctx, "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", device.UDID, p.ID)
 	case target == "ios_simulator" || target == "tvos_simulator" || target == "watchos_simulator":
 		sys, _, _ := appleOSOf(target)
-		udid, err := bootSimulator(ctx, sys, p.Build.device)
+		udid, err := bootSimulator(ctx, sys, p.buildDevice)
 		if err != nil {
 			return err
 		}
@@ -308,7 +321,7 @@ func runPackage(ctx context.Context, p *project, target, dir string) error {
 		}
 		return run(ctx, "xcrun", "simctl", "launch", "--terminate-running-process", udid, p.ID)
 	case strings.HasPrefix(target, "android_"):
-		d, err := adbDevice(ctx, p.Build.device)
+		d, err := adbDevice(ctx, p.buildDevice)
 		if err != nil {
 			return err
 		}

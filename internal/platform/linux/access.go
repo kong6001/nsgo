@@ -3,7 +3,9 @@
 package linux
 
 import (
+	"cmp"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -77,31 +79,78 @@ type gInterfaceInfo struct {
 
 func bindAccess() {
 	purego.RegisterLibFunc(&gtkAccessibleRelationGetType, gtkLib, "gtk_accessible_relation_get_type")
-	purego.RegisterLibFunc(&gtkAccessibleUpdateRelationValue, gtkLib, "gtk_accessible_update_relation_value")
-	purego.RegisterLibFunc(&gtkAccessibleResetRelation, gtkLib, "gtk_accessible_reset_relation")
+	bindSyscall(&gtkAccessibleUpdateRelationValue, gtkLib, "gtk_accessible_update_relation_value")
+	bindSyscall(&gtkAccessibleResetRelation, gtkLib, "gtk_accessible_reset_relation")
 	purego.RegisterLibFunc(&gtkAccessibleListGetType, gtkLib, "gtk_accessible_list_get_type")
-	purego.RegisterLibFunc(&gtkAccessibleListNewFromList, gtkLib, "gtk_accessible_list_new_from_list")
-	purego.RegisterLibFunc(&gListAppend, glibLib, "g_list_append")
-	purego.RegisterLibFunc(&gListFree, glibLib, "g_list_free")
-	purego.RegisterLibFunc(&gValueSetString, gobjectLib, "g_value_set_string")
+	bindSyscall(&gtkAccessibleListNewFromList, gtkLib, "gtk_accessible_list_new_from_list")
+	bindSyscall(&gListAppend, glibLib, "g_list_append")
+	bindSyscall(&gListFree, glibLib, "g_list_free")
+	bindSyscall(&gValueSetString, gobjectLib, "g_value_set_string")
 	purego.RegisterLibFunc(&gValueSetDouble, gobjectLib, "g_value_set_double")
-	purego.RegisterLibFunc(&gValueSetBoolean, gobjectLib, "g_value_set_boolean")
-	purego.RegisterLibFunc(&gValueSetInt, gobjectLib, "g_value_set_int")
+	bindSyscall(&gValueSetBoolean, gobjectLib, "g_value_set_boolean")
+	bindSyscall(&gValueSetInt, gobjectLib, "g_value_set_int")
 	purego.RegisterLibFunc(&gTypeClassRef, gobjectLib, "g_type_class_ref")
 	purego.RegisterLibFunc(&gEnumGetValueByNick, gobjectLib, "g_enum_get_value_by_nick")
 	purego.RegisterLibFunc(&gtkAccessibleRoleGetType, gtkLib, "gtk_accessible_role_get_type")
 	purego.RegisterLibFunc(&gtkAccessiblePropertyGetType, gtkLib, "gtk_accessible_property_get_type")
 	purego.RegisterLibFunc(&gtkAccessibleStateGetType, gtkLib, "gtk_accessible_state_get_type")
 	purego.RegisterLibFunc(&gtkAccessibleTristateGetType, gtkLib, "gtk_accessible_tristate_get_type")
-	purego.RegisterLibFunc(&gtkAccessibleUpdatePropertyValue, gtkLib, "gtk_accessible_update_property_value")
-	purego.RegisterLibFunc(&gtkAccessibleUpdateStateValue, gtkLib, "gtk_accessible_update_state_value")
-	purego.RegisterLibFunc(&gtkAccessibleResetProperty, gtkLib, "gtk_accessible_reset_property")
-	purego.RegisterLibFunc(&gtkAccessibleResetState, gtkLib, "gtk_accessible_reset_state")
+	bindSyscall(&gtkAccessibleUpdatePropertyValue, gtkLib, "gtk_accessible_update_property_value")
+	bindSyscall(&gtkAccessibleUpdateStateValue, gtkLib, "gtk_accessible_update_state_value")
+	bindSyscall(&gtkAccessibleResetProperty, gtkLib, "gtk_accessible_reset_property")
+	bindSyscall(&gtkAccessibleResetState, gtkLib, "gtk_accessible_reset_state")
 	purego.RegisterLibFunc(&gtkAccessibleAnnounce, gtkLib, "gtk_accessible_announce")
 	purego.RegisterLibFunc(&gtkLabelGetType, gtkLib, "gtk_label_get_type")
 	purego.RegisterLibFunc(&gtkAccessibleRangeGetType, gtkLib, "gtk_accessible_range_get_type")
 	purego.RegisterLibFunc(&gTypeAddInterfaceStatic, gobjectLib, "g_type_add_interface_static")
 }
+
+// accEnums caches GTK's frequently used accessibility enum values so
+// updateAccess never performs nested map lookups on hot text/prop updates.
+// enumsPtr tracks the backing map pointer of enums so unit tests that swap
+// enums invalidate the cache automatically.
+var accEnums struct {
+	ready           bool
+	enumsPtr        uintptr
+	propLabel       int32
+	propDescription int32
+	propValueText   int32
+	propLevel       int32
+	propMultiSel    int32
+	propValueMin    int32
+	propValueMax    int32
+	propValueNow    int32
+	states          [8]int32
+	tristate        [3]int32
+}
+
+func initAccessEnums() {
+	ptr := *(*uintptr)(unsafe.Pointer(&enums))
+	if accEnums.ready && accEnums.enumsPtr == ptr {
+		return
+	}
+	accEnums.propLabel = enumValue("property", "label")
+	accEnums.propDescription = enumValue("property", "description")
+	accEnums.propValueText = enumValue("property", "value-text")
+	accEnums.propLevel = enumValue("property", "level")
+	accEnums.propMultiSel = enumValue("property", "multi-selectable")
+	accEnums.propValueMin = enumValue("property", "value-min")
+	accEnums.propValueMax = enumValue("property", "value-max")
+	accEnums.propValueNow = enumValue("property", "value-now")
+	for i, nick := range [...]string{"disabled", "selected", "checked", "pressed", "expanded", "hidden", "busy", "invalid"} {
+		accEnums.states[i] = enumValue("state", nick)
+	}
+	for i, nick := range [...]string{"false", "true", "mixed"} {
+		accEnums.tristate[i] = enumValue("tristate", nick)
+	}
+	accEnums.enumsPtr = *(*uintptr)(unsafe.Pointer(&enums))
+	accEnums.ready = accEnums.enumsPtr != 0
+}
+
+// defaultAccessStates matches a freshly constructed GtkWidget's initial
+// GtkAccessible state values: boolean states false (0) and optional/tristate
+// states unset (-1).
+var defaultAccessStates = [8]int8{0, -1, -1, -1, -1, 0, 0, 0}
 
 // enums are GTK's accessibility enums by nick, read once from GLib's type
 // system rather than copied: their values grew between GTK releases.
@@ -110,6 +159,45 @@ var enums map[string]map[string]int32
 // enumValue returns the value of nick in GTK's enum kind ("role",
 // "property", "state", "tristate"); -1 for one this GTK lacks.
 func enumValue(kind, nick string) int32 {
+	if m := enums[kind]; m != nil {
+		if v, ok := m[nick]; ok {
+			return v
+		}
+	}
+	if gTypeClassRef == nil || gEnumGetValueByNick == nil {
+		return -1
+	}
+	var t uintptr
+	switch kind {
+	case "role":
+		if gtkAccessibleRoleGetType == nil {
+			return -1
+		}
+		t = gtkAccessibleRoleGetType()
+	case "property":
+		if gtkAccessiblePropertyGetType == nil {
+			return -1
+		}
+		t = gtkAccessiblePropertyGetType()
+	case "state":
+		if gtkAccessibleStateGetType == nil {
+			return -1
+		}
+		t = gtkAccessibleStateGetType()
+	case "relation":
+		if gtkAccessibleRelationGetType == nil {
+			return -1
+		}
+		t = gtkAccessibleRelationGetType()
+	case "tristate":
+		if gtkAccessibleTristateGetType == nil {
+			return -1
+		}
+		t = gtkAccessibleTristateGetType()
+	}
+	if t == 0 {
+		return -1
+	}
 	if enums == nil {
 		enums = map[string]map[string]int32{}
 	}
@@ -117,22 +205,6 @@ func enumValue(kind, nick string) int32 {
 	if m == nil {
 		m = map[string]int32{}
 		enums[kind] = m
-	}
-	if v, ok := m[nick]; ok {
-		return v
-	}
-	var t uintptr
-	switch kind {
-	case "role":
-		t = gtkAccessibleRoleGetType()
-	case "property":
-		t = gtkAccessiblePropertyGetType()
-	case "state":
-		t = gtkAccessibleStateGetType()
-	case "relation":
-		t = gtkAccessibleRelationGetType()
-	case "tristate":
-		t = gtkAccessibleTristateGetType()
 	}
 	v := int32(-1)
 	if e := gEnumGetValueByNick(gTypeClassRef(t), cstr(nick)); e != nil {
@@ -156,6 +228,7 @@ var roleNicks = [...]string{
 	driver.RoleTreeItem: "tree-item", driver.RoleToolbar: "toolbar",
 	driver.RoleMenuItemCheckbox: "menu-item-checkbox", driver.RoleMenuItemRadio: "menu-item-radio",
 	driver.RoleStatus: "status", driver.RoleSearchField: "search-box",
+	driver.RoleTreeGrid: "tree-grid", driver.RoleRowHeader: "row-header",
 }
 
 // roleNick returns the GTK role of a view: its Role's, else a text's
@@ -187,28 +260,43 @@ func pressable(m driver.EventMask) bool {
 // prepareRoles finds the roles of the views b creates, from its props and
 // events, before they are made.
 func (w *window) prepareRoles(b *driver.MountBatch) {
+	if len(w.roles) > 0 {
+		clear(w.roles)
+	}
 	type draft struct {
 		kind   driver.ViewKind
 		props  *driver.ViewProps
 		events driver.EventMask
 	}
-	drafts := map[driver.NodeID]*draft{}
+	var drafts map[driver.NodeID]*draft
 	for i := range b.Items {
 		it := &b.Items[i]
 		switch it.Kind {
 		case driver.ItemCreate:
+			if drafts == nil {
+				drafts = map[driver.NodeID]*draft{}
+			}
 			drafts[it.ID] = &draft{kind: it.View}
 		case driver.ItemViewProps:
-			if d := drafts[it.ID]; d != nil {
-				d.props = it.ViewProps
+			if drafts != nil {
+				if d := drafts[it.ID]; d != nil {
+					d.props = it.ViewProps
+				}
 			}
 		case driver.ItemEvents:
-			if d := drafts[it.ID]; d != nil {
-				d.events = it.Events
+			if drafts != nil {
+				if d := drafts[it.ID]; d != nil {
+					d.events = it.Events
+				}
 			}
 		}
 	}
-	w.roles = map[driver.NodeID]int32{}
+	if len(drafts) == 0 {
+		return
+	}
+	if w.roles == nil {
+		w.roles = map[driver.NodeID]int32{}
+	}
 	none := driver.ViewProps{}
 	for id, d := range drafts {
 		p := d.props
@@ -233,6 +321,7 @@ func newAccessibleWidget(t uintptr, role int32) uintptr {
 type accessState struct {
 	label, description, valueText string
 	level                         int
+	position                      driver.AccessibilityPosition
 	multiSelectable               bool
 	min, max, now                 float32
 	ranged                        bool
@@ -253,7 +342,7 @@ func (w *window) updateAccess(v *view) bool {
 		label = v.plain
 	}
 	old := v.access
-	n := accessState{label: label, description: p.HelpText(), valueText: p.Value.Text, level: max(p.Level, 0), multiSelectable: p.MultiSelectable, set: true, testID: p.TestID}
+	n := accessState{label: label, description: p.HelpText(), valueText: p.Value.Text, level: max(p.Level, 0), position: p.Position, multiSelectable: p.MultiSelectable, set: true, testID: p.TestID}
 	if p.Value.IsRange() {
 		n.ranged, n.min, n.max, n.now = true, p.Value.Min, p.Value.Max, p.Value.Now
 	}
@@ -293,19 +382,20 @@ func (w *window) updateAccess(v *view) bool {
 		return false
 	}
 	v.access = n
+	initAccessEnums()
 	acc := v.widget
-	setString := func(nick, s, was string) {
-		if s == was && old.set {
+	setString := func(prop int32, s, was string) {
+		if s == was && (old.set || s == "") {
 			return
 		}
-		setAccessibleString(acc, nick, s)
+		setAccessiblePropString(acc, prop, s)
 	}
-	setString("label", n.label, old.label)
-	setString("description", n.description, old.description)
-	setString("value-text", n.valueText, old.valueText)
+	setString(accEnums.propLabel, n.label, old.label)
+	setString(accEnums.propDescription, n.description, old.description)
+	setString(accEnums.propValueText, n.valueText, old.valueText)
 	if n.level != old.level {
 		// GTK_ACCESSIBLE_PROPERTY_LEVEL takes a 1-based int, reset when 0.
-		if prop := enumValue("property", "level"); prop >= 0 {
+		if prop := accEnums.propLevel; prop >= 0 {
 			if n.level > 0 {
 				var val gValue
 				gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
@@ -317,39 +407,51 @@ func (w *window) updateAccess(v *view) bool {
 			}
 		}
 	}
+	if n.position != old.position {
+		setPosition(acc, n.position, old.position)
+	}
 	if n.multiSelectable != old.multiSelectable {
 		// GTK_ACCESSIBLE_PROPERTY_MULTI_SELECTABLE, whose nick has a hyphen.
-		prop := enumValue("property", "multi-selectable")
-		if n.multiSelectable {
-			var val gValue
-			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeBoolean)
-			gValueSetBoolean(&val, 1)
-			gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
-			gValueUnset(uintptr(unsafe.Pointer(&val)))
-		} else {
-			gtkAccessibleResetProperty(acc, prop)
+		if prop := accEnums.propMultiSel; prop >= 0 {
+			if n.multiSelectable {
+				var val gValue
+				gValueInit(uintptr(unsafe.Pointer(&val)), gTypeBoolean)
+				gValueSetBoolean(&val, 1)
+				gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
+				gValueUnset(uintptr(unsafe.Pointer(&val)))
+			} else {
+				gtkAccessibleResetProperty(acc, prop)
+			}
 		}
 	}
 	if n.ranged != old.ranged || n.min != old.min || n.max != old.max || n.now != old.now {
-		for i, nick := range []string{"value-min", "value-max", "value-now"} {
-			prop := enumValue("property", nick)
+		props := [3]int32{accEnums.propValueMin, accEnums.propValueMax, accEnums.propValueNow}
+		vals := [3]float32{n.min, n.max, n.now}
+		for i, prop := range props {
+			if prop < 0 {
+				continue
+			}
 			if !n.ranged {
 				gtkAccessibleResetProperty(acc, prop)
 				continue
 			}
 			var val gValue
 			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeDouble)
-			gValueSetDouble(&val, float64([]float32{n.min, n.max, n.now}[i]))
+			gValueSetDouble(&val, float64(vals[i]))
 			gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
 			gValueUnset(uintptr(unsafe.Pointer(&val)))
 		}
 	}
-	for i, nick := range []string{"disabled", "selected", "checked", "pressed", "expanded", "hidden", "busy", "invalid"} {
+	prevStates := old.states
+	if !old.set {
+		prevStates = defaultAccessStates
+	}
+	for i := range n.states {
 		s := n.states[i]
-		if old.set && s == old.states[i] {
+		if s == prevStates[i] {
 			continue
 		}
-		state := enumValue("state", nick)
+		state := accEnums.states[i]
 		if state < 0 {
 			continue
 		}
@@ -358,13 +460,11 @@ func (w *window) updateAccess(v *view) bool {
 			continue
 		}
 		var val gValue
-		switch nick {
-		case "checked", "pressed":
-			// GTK reads a tristate as an int.
+		switch i {
+		case 2, 3: // checked, pressed: GTK reads a tristate as an int.
 			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
-			gValueSetInt(&val, enumValue("tristate", [...]string{"false", "true", "mixed"}[s]))
-		case "selected", "expanded", "invalid":
-			// GTK collects a boolean state that may be undefined (selected and expanded) with g_value_get_int, as it does GtkAccessibleInvalidState, whose true is 1; a boolean GValue there is rejected and read as false.
+			gValueSetInt(&val, accEnums.tristate[s])
+		case 1, 4, 7: // selected, expanded, invalid: GTK collects with g_value_get_int.
 			gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
 			gValueSetInt(&val, int32(s))
 		default:
@@ -375,18 +475,17 @@ func (w *window) updateAccess(v *view) bool {
 		gValueUnset(uintptr(unsafe.Pointer(&val)))
 	}
 	if n.testID != old.testID {
-		name := n.testID
-		if name == "" {
-			name = "NsgoView"
+		if n.testID == "" {
+			gtkWidgetSetName(v.widget, cstrNsgoViewName)
+		} else {
+			gtkWidgetSetName(v.widget, cstr(n.testID))
 		}
-		gtkWidgetSetName(v.widget, cstr(name))
 	}
 	return old.set && n.label != old.label
 }
 
-// setAccessibleString sets string accessible property nick on acc, or resets it when s is empty.
-func setAccessibleString(acc uintptr, nick, s string) {
-	prop := enumValue("property", nick)
+// setAccessiblePropString sets string accessible property prop on acc, or resets it when s is empty.
+func setAccessiblePropString(acc uintptr, prop int32, s string) {
 	if prop < 0 {
 		return
 	}
@@ -401,6 +500,11 @@ func setAccessibleString(acc uintptr, nick, s string) {
 	gValueUnset(uintptr(unsafe.Pointer(&val)))
 }
 
+// setAccessibleString sets string accessible property nick on acc, or resets it when s is empty.
+func setAccessibleString(acc uintptr, nick, s string) {
+	setAccessiblePropString(acc, enumValue("property", nick), s)
+}
+
 // updateEditorPlaceholder keeps a multiline GtkTextView's GtkAccessible
 // placeholder property aligned with the input's placeholder, updating on
 // change and resetting when cleared.
@@ -413,6 +517,35 @@ func (w *window) updateEditorPlaceholder(v *view) {
 		setAccessibleString(v.textView, editorPlaceholderProperty, v.input.Placeholder)
 	case editorPlaceholderReset:
 		setAccessibleString(v.textView, editorPlaceholderProperty, "")
+	}
+}
+
+// positionRelations are GTK's integer relations of a row's index, a
+// table's row count, an item's place among its siblings and their number.
+var positionRelations = [...]string{"row-index", "row-count", "pos-in-set", "set-size"}
+
+// setPosition gives GTK the parts of a view's position that changed from
+// was, resetting those that became 0.
+func setPosition(acc uintptr, at, was driver.AccessibilityPosition) {
+	now := [...]int{at.RowIndex, at.RowCount, at.PosInSet, at.SetSize}
+	before := [...]int{was.RowIndex, was.RowCount, was.PosInSet, was.SetSize}
+	for i, nick := range positionRelations {
+		if now[i] == before[i] {
+			continue
+		}
+		relation := enumValue("relation", nick)
+		if relation < 0 {
+			continue
+		}
+		if now[i] <= 0 {
+			gtkAccessibleResetRelation(acc, relation)
+			continue
+		}
+		var val gValue
+		gValueInit(uintptr(unsafe.Pointer(&val)), gTypeInt)
+		gValueSetInt(&val, int32(now[i]))
+		gtkAccessibleUpdateRelationValue(acc, 1, &relation, &val)
+		gValueUnset(uintptr(unsafe.Pointer(&val)))
 	}
 }
 
@@ -497,36 +630,226 @@ func (w *window) announce(text string, urgent bool) {
 	gtkAccessibleAnnounce(w.surface, cstr(text), priority)
 }
 
-// setCanvasParts makes a canvas's named parts its accessible children.
+// partRef maps a canvas part's GTK widget back to its window, canvas and node.
+type partRef struct {
+	w    *window
+	v    *view
+	node driver.CanvasNode
+}
+
+var canvasPartWidgets = struct {
+	sync.Mutex
+	m map[uintptr]partRef
+}{m: map[uintptr]partRef{}}
+
+func lookupCanvasPartWidget(widget uintptr) (partRef, bool) {
+	canvasPartWidgets.Lock()
+	r, ok := canvasPartWidgets.m[widget]
+	canvasPartWidgets.Unlock()
+	return r, ok
+}
+
+func setCanvasPartWidget(widget uintptr, r partRef) {
+	canvasPartWidgets.Lock()
+	canvasPartWidgets.m[widget] = r
+	canvasPartWidgets.Unlock()
+}
+
+func forgetCanvasPartWidget(widget uintptr) {
+	canvasPartWidgets.Lock()
+	delete(canvasPartWidgets.m, widget)
+	canvasPartWidgets.Unlock()
+}
+
+func rangeIfaceInitCallback(iface, data uintptr) {
+	// GTypeInterface is 16 bytes on 64-bit targets, followed by set_current_value.
+	setSlot(iface, 16, cbRangeSetCurrentValue)
+}
+
+func rangeSetCurrentValueCallback(widget uintptr, value float64) int32 {
+	if pr, ok := lookupCanvasPartWidget(widget); ok && pr.w != nil && pr.v != nil && !pr.v.deleted {
+		n := pr.node
+		if n.Disabled || !pr.v.events.Has(driver.EventAccessibilityAction) {
+			return 0
+		}
+		var action string
+		if value > float64(n.Value) {
+			action = driver.ActionIncrement
+		} else if value < float64(n.Value) {
+			action = driver.ActionDecrement
+		} else {
+			return 1
+		}
+		if !n.HasAction(action) {
+			return 0
+		}
+		pr.w.engine.Dispatch(driver.Event{
+			Kind:       driver.EventAccessibilityAction,
+			ID:         pr.v.id,
+			Text:       action,
+			CanvasNode: n.NodeID(),
+			Value:      float32(value),
+			HasValue:   true,
+		})
+		return 1
+	}
+	if r, ok := lookupWidget(widget); ok && r.w != nil && r.v != nil && !r.v.deleted {
+		v := r.v
+		if v.props.Disabled || !v.events.Has(driver.EventAccessibilityAction) {
+			return 0
+		}
+		var action string
+		if value > float64(v.props.Value.Now) {
+			action = driver.ActionIncrement
+		} else if value < float64(v.props.Value.Now) {
+			action = driver.ActionDecrement
+		} else {
+			return 1
+		}
+		if !v.props.HasAction(action) {
+			return 0
+		}
+		r.w.engine.Dispatch(driver.Event{
+			Kind: driver.EventAccessibilityAction,
+			ID:   v.id,
+			Text: action,
+		})
+		return 1
+	}
+	return 0
+}
+
+// setCanvasParts makes a canvas's named parts its accessible children and
+// announces live-region updates.
 func (w *window) setCanvasParts(v *view, nodes []driver.CanvasNode) {
 	if len(nodes) == 0 && len(v.parts) == 0 {
 		return
 	}
-	for _, c := range v.parts {
-		gtkWidgetUnparent(c.widget)
-		gObjectUnref(c.widget)
+	var prev []driver.CanvasNode
+	if len(v.parts) > 0 {
+		prev = make([]driver.CanvasNode, len(v.parts))
+		for i, c := range v.parts {
+			prev[i] = c.node
+			forgetCanvasPartWidget(c.widget)
+			gtkWidgetUnparent(c.widget)
+			gObjectUnref(c.widget)
+		}
 	}
 	v.parts = v.parts[:0]
+	partType := viewType
+	if partType == 0 {
+		partType = gtkLabelGetType()
+	}
+	var refocus uintptr
 	for _, n := range nodes {
 		nick := "group"
 		if int(n.Role) < len(roleNicks) && roleNicks[n.Role] != "" {
 			nick = roleNicks[n.Role]
 		}
-		c := newAccessibleWidget(gtkLabelGetType(), enumValue("role", nick))
+		c := newAccessibleWidget(partType, enumValue("role", nick))
 		gObjectRefSink(c)
 		gtkWidgetSetCanTarget(c, 0)
+		if !n.Disabled && n.EffectiveActions() != 0 {
+			gtkWidgetSetFocusable(c, 1)
+		}
 		gtkWidgetSetParent(c, v.widget)
-		part := &view{widget: c, props: driver.ViewProps{Label: n.Label, TestID: n.TestID, Selected: n.Selected}}
+		vp := driver.CanvasNodeViewProps(n)
+		vp.TestID = cmp.Or(n.TestID, n.ID)
+		part := &view{widget: c, props: vp}
 		w.updateAccess(part)
-		v.parts = append(v.parts, canvasPart{widget: c, bounds: n.Bounds})
+		setCanvasPartWidget(c, partRef{w: w, v: v, node: n})
+		v.parts = append(v.parts, canvasPart{widget: c, bounds: n.Bounds, node: n})
+		if w.focusedPartCanvas == v && w.focusedPartID != "" && n.NodeID() == w.focusedPartID {
+			refocus = c
+		}
 	}
-	gtkWidgetQueueAllocate(v.widget)
+	if refocus != 0 {
+		gtkWidgetSetFocusable(refocus, 1)
+		gtkWidgetGrabFocus(refocus)
+	} else if w.focusedPartCanvas == v {
+		w.focusedPartCanvas, w.focusedPartID = nil, ""
+	}
+	w.queueAllocate(v.widget)
+	for _, a := range driver.CanvasLiveChanges(prev, nodes) {
+		w.announce(a.Text, a.Live == driver.LiveRegionAssertive)
+	}
 }
 
-// canvasPart is a canvas's named part: its widget and its bounds.
+// focusCanvasPart moves GTK / AT-SPI focus to the named canvas part.
+func (w *window) focusCanvasPart(v *view, nodeID string) {
+	if v == nil || nodeID == "" {
+		return
+	}
+	for i := range v.parts {
+		if v.parts[i].node.NodeID() == nodeID {
+			w.setControlFocus(nil)
+			gtkWidgetSetFocusable(v.parts[i].widget, 1)
+			gtkWidgetGrabFocus(v.parts[i].widget)
+			w.focusedPartCanvas, w.focusedPartID = v, nodeID
+			return
+		}
+	}
+}
+
+// canvasPartKey handles standard keyboard actions when a canvas part holds focus.
+func (w *window) canvasPartKey(keyval, state uint32, repeat bool) bool {
+	cv := w.focusedPartCanvas
+	if cv == nil || cv.deleted || w.focusedPartID == "" || state&(gdkControl|gdkAlt|gdkSuper|gdkMeta) != 0 {
+		return false
+	}
+	var target *canvasPart
+	for i := range cv.parts {
+		if cv.parts[i].node.NodeID() == w.focusedPartID {
+			target = &cv.parts[i]
+			break
+		}
+	}
+	if target == nil || target.node.Disabled {
+		return false
+	}
+	var action string
+	switch keyval {
+	case gdkUp, gdkRight:
+		action = driver.ActionIncrement
+	case gdkDown, gdkLeft:
+		action = driver.ActionDecrement
+	case gdkReturn, gdkKPEnter, gdkSpace:
+		if repeat {
+			return true
+		}
+		action = driver.ActionActivate
+	case gdkEscape:
+		action = driver.ActionDismiss
+	case gdkPageUp, gdkPageDown:
+		action = driver.ActionScroll
+	default:
+		return false
+	}
+	if cv.events.Has(driver.EventAccessibilityAction) && target.node.HasAction(action) {
+		w.engine.Dispatch(driver.Event{
+			Kind:       driver.EventAccessibilityAction,
+			ID:         cv.id,
+			Text:       action,
+			CanvasNode: target.node.NodeID(),
+		})
+		return true
+	}
+	if action == driver.ActionActivate && cv.events.Has(driver.EventPress) {
+		b := target.bounds
+		at := driver.Point{X: b.Origin.X + b.Size.Width/2, Y: b.Origin.Y + b.Size.Height/2}
+		if sb, ok := w.surfaceBounds(cv); ok {
+			w.press(driver.Point{X: sb.Origin.X + at.X, Y: sb.Origin.Y + at.Y})
+			return true
+		}
+	}
+	return false
+}
+
+// canvasPart is a canvas's named part: its widget, bounds and node metadata.
 type canvasPart struct {
 	widget uintptr
 	bounds driver.Bounds
+	node   driver.CanvasNode
 }
 
 // part returns the canvas part whose widget is c, if any.
@@ -542,6 +865,7 @@ func (v *view) part(c uintptr) *canvasPart {
 // releaseCanvasParts lets a deleted canvas's parts go.
 func (v *view) releaseCanvasParts() {
 	for _, c := range v.parts {
+		forgetCanvasPartWidget(c.widget)
 		gtkWidgetUnparent(c.widget)
 		gObjectUnref(c.widget)
 	}

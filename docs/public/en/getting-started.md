@@ -7,7 +7,7 @@ order: 10
 
 ## Requirements
 
-- [Go](https://go.dev/dl/) 1.27.3 or later.
+- [Go](https://go.dev/dl/) 1.27.4 or later.
 - To build for iOS, tvOS and watchOS, a Mac with Xcode. Every other target builds from macOS with Go alone; the x86_64 Android emulator's also needs an Android NDK.
 - To run on an iPhone, an Apple ID in Xcode's Accounts and the iPhone trusted, with Developer Mode on.
 - To run on Android, `adb` from the Android SDK's platform-tools.
@@ -34,7 +34,7 @@ Or with Go, on any system, Windows included:
 go install github.com/nsgo-dev/nsgo/cmd/nsgo@latest
 ```
 
-`nsgo version` prints the version installed.
+`nsgo version` prints the version installed. By default these install the latest official release; to track recent changes with a nightly prerelease (`vX.Y.(Z+1)-nightly.YYYYMMDD`) or try a `main` commit directly, see [Releases](contributing.md#releases).
 
 ## Create an app
 
@@ -52,10 +52,13 @@ cd hello
 | `app.go` | The app, a counter: a `Root` component and `main`, which calls `nsgo.Run(Root)` |
 | `app_test.go` | A test that presses the button |
 | `nsgo.yaml` | The app's name, id, version and targets |
+| `.gitignore` | Ignores `.nsgo/` and `dist/`, which `nsgo` writes; a `.gitignore` already in the directory is kept |
 | `go.mod` | The module, named by `-module` or else after the directory, requiring the NSGo that ran `init` and running it as a tool |
 | `go.sum` | The checksums of what the app needs, which `init` fills with `go mod tidy` |
 
 In a module of your own, `nsgo init` without `-module` writes the app into the current directory, and adds NSGo's `require` and `tool` lines to `go.mod` when it lacks them, changing nothing else. A development build of `nsgo`, with no version to require, writes `go.mod` without them and prints the `go get` commands that add them. `nsgo init -template tsx` writes a TSX app instead, and `-template mixed` a Go app whose TSX entry uses Go components of its own.
+
+Two arguments are the template and the directory: `nsgo init tsx hello` is `nsgo init -template tsx hello`. A template name that is neither built in nor a module path, such as `platformer2d`, is the [NSGo Game](https://github.com/nsgo-dev/game) template of that name, the module `github.com/nsgo-dev/game/template/<name>`, with an optional `@version`: `nsgo init platformer2d mygame`.
 
 ### The project's NSGo
 

@@ -10,7 +10,7 @@ type workObserver struct{ active func(bool) }
 // Install it once, before building the scope's views. Disposal removes it.
 func (cx *Scope) ObserveWork(active func(bool)) {
 	cx.rt.check()
-	if cx.work != nil || active == nil || cx.disposed {
+	if cx.work != nil || active == nil || cx.Disposed() {
 		panic("core: invalid work observer")
 	}
 	cx.work = &workObserver{active: active}
@@ -71,7 +71,7 @@ func (rt *runtime) setWork(next *workObserver) {
 func (t *Tree) observeLayoutWork() {
 	for _, n := range t.nodes {
 		if n != nil && n.owner != nil {
-			n.lstate.BeginWork = n.owner.BeginWork
+			n.lstate.SetBeginWork(n.owner.BeginWork)
 		}
 	}
 }

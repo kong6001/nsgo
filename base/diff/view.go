@@ -146,14 +146,20 @@ type DiffView struct {
 	// Language colors the text; a patch's files by their paths without
 	// it.
 	Language string
+	// LanguageFunc replaces Language and updates syntax highlighting when
+	// the signals it reads change.
+	LanguageFunc func() string
 	// Highlighter gives the app's highlighter for a language's name or a
 	// file's path, nil for the built-in one.
 	Highlighter func(language string) Highlighter
 	// Unified shows one column, the deleted lines over the added ones,
 	// rather than two sides.
-	Unified    bool
-	Inline     Inline
-	Indicators Indicators
+	Unified bool
+	// UnifiedFunc replaces Unified and switches between unified and split
+	// layout in place when the signals it reads change.
+	UnifiedFunc func() bool
+	Inline      Inline
+	Indicators  Indicators
 	// ContextLines is the unchanged lines shown around each change: 3 when
 	// 0, none when negative. ExpandAll shows every one.
 	ContextLines int
@@ -324,6 +330,9 @@ type dv struct {
 	hoverStop   func() bool
 	annotations []Annotation
 	annH        map[string]float32
+	lang        string
+	unified     bool
+	unifiedSig  *core.Signal[bool]
 }
 
 // Render implements core.Node.
@@ -353,6 +362,12 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 	if p.Ref != nil {
 		p.Ref.v = v
 	}
+	initialUnified := p.Unified
+	if p.UnifiedFunc != nil {
+		cx.Untrack(func() { initialUnified = p.UnifiedFunc() })
+	}
+	v.unified = initialUnified
+	v.unifiedSig = core.NewSignal(cx, initialUnified)
 	v.window = core.NewMemo(cx, v.measureWindow)
 	v.followWidth()
 	if p.Annotations != nil {
@@ -368,7 +383,7 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 	}
 	// What the values read may change more often than they do, and loading
 	// makes every row again, which ends a text selection in them.
-	texts := core.NewMemo(cx, func() (t [3]string) {
+	texts := core.NewMemo(cx, func() (t [4]string) {
 		if p.OldValue != nil || p.NewValue != nil {
 			if p.OldValue != nil {
 				t[0] = p.OldValue()
@@ -379,12 +394,57 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 		} else if p.Patch != nil {
 			t[2] = p.Patch()
 		}
+		if p.LanguageFunc != nil {
+			t[3] = p.LanguageFunc()
+		} else {
+			t[3] = p.Language
+		}
 		return t
 	})
+	var loaded bool
+	var prev [3]string
 	cx.Effect(func() {
 		t := texts.Get()
-		cx.Untrack(func() { v.load(t[0], t[1], t[2]) })
+		cx.Untrack(func() {
+			cur := [3]string{t[0], t[1], t[2]}
+			if !loaded || cur != prev {
+				loaded, prev = true, cur
+				v.lang = t[3]
+				v.load(t[0], t[1], t[2])
+				return
+			}
+			if t[3] != v.lang {
+				v.setLanguage(t[3])
+			}
+		})
 	})
+	if p.UnifiedFunc != nil {
+		cx.Effect(func() {
+			u := p.UnifiedFunc()
+			cx.Untrack(func() {
+				if u == v.unified {
+					return
+				}
+				v.unified = u
+				v.scrollX = 0
+				if v.p.SoftWrap {
+					if vw := v.viewWidth(); vw > 0 {
+						sw := v.halfWidth()
+						if u {
+							sw = vw
+						}
+						v.wrapCols = max(int((sw-v.gutterWidth()-16)/v.charW), 8)
+					}
+				}
+				cx.Batch(func() {
+					v.unifiedSig.Set(u)
+					if v.m != nil {
+						v.build()
+					}
+				})
+			})
+		})
+	}
 	v.reportPosition()
 	return core.View{
 		Class:     p.Class,
@@ -452,7 +512,7 @@ func (v *dv) load(oldText, newText, patch string) {
 	}
 	if patch == "" {
 		old, new := splitLines(oldText), splitLines(newText)
-		add(segment{lexer: syntax.Lexer(v.p.Language), app: v.appHighlighter(v.p.Language)}, old, new, myers(old, new, maxSteps))
+		add(segment{lexer: syntax.Lexer(v.lang), app: v.appHighlighter(v.lang)}, old, new, myers(old, new, maxSteps))
 	} else {
 		files, err := parsePatch(patch)
 		if err != nil && v.p.OnError != nil {
@@ -481,7 +541,7 @@ func (v *dv) load(oldText, newText, patch string) {
 					}
 				}
 			}
-			lang := v.p.Language
+			lang := v.lang
 			if lang == "" {
 				lang = path.Base(f.path)
 			}
@@ -591,7 +651,7 @@ func (v *dv) build() {
 // hunkRows are a change's rows: side by side in pairs, or the deleted
 // lines over the added ones.
 func (v *dv) hunkRows(rows []row, h hunk, index int) []row {
-	if v.p.Unified {
+	if v.unified {
 		for i := h.oldStart; i < h.oldEnd; i++ {
 			rows = append(rows, row{kind: rowDeleted, old: i, new: -1, hunk: index, pair: h.pairOf(0, i)})
 		}
@@ -694,15 +754,32 @@ func (v *dv) patchRows(rows []row, s segment, gap *int) []row {
 	return rows
 }
 
+// setLanguage updates syntax highlighting in place without reloading rows,
+// preserving line selection, expanded gaps and scroll position.
+func (v *dv) setLanguage(lang string) {
+	v.lang = lang
+	for i := range v.segs {
+		segLang := lang
+		if segLang == "" && v.segs[i].patch {
+			segLang = path.Base(v.segs[i].file.Path)
+		}
+		v.segs[i].lexer = syntax.Lexer(segLang)
+		v.segs[i].app = v.appHighlighter(segLang)
+	}
+	v.highlight()
+}
+
 // highlight lexes each file's sides on a goroutine of its own.
 func (v *dv) highlight() {
 	v.hlOld, v.hlNew = make([][]syntax.Tok, len(v.m.old)), make([][]syntax.Tok, len(v.m.new))
 	v.job++
 	job := v.job
+	started := false
 	for _, s := range v.segs {
 		if s.lexer == nil && s.app == nil {
 			continue
 		}
+		started = true
 		strip := func(lines []string) []string {
 			out := make([]string, len(lines))
 			for i, l := range lines {
@@ -729,6 +806,9 @@ func (v *dv) highlight() {
 				v.hlRev.Update(func(n int) int { return n + 1 })
 			})
 		}()
+	}
+	if !started {
+		v.hlRev.Update(func(n int) int { return n + 1 })
 	}
 }
 
@@ -834,7 +914,7 @@ func (v *dv) halfWidth() float32 { return float32(math.Floor(float64(v.viewWidth
 
 // sideWidth is a side's width: half the view split, all of it unified.
 func (v *dv) sideWidth() float32 {
-	if v.p.Unified {
+	if v.unifiedSig.Get() {
 		return v.viewWidth()
 	}
 	return v.halfWidth()
@@ -879,11 +959,16 @@ func (v *dv) relayout() {
 }
 
 func (v *dv) box() core.Node {
-	var sides []core.Node
-	if v.p.Unified {
-		sides = []core.Node{v.side(-1)}
-	} else {
-		sides = []core.Node{v.side(int(Old)), v.side(int(New))}
+	sides := core.Show{
+		When: v.unifiedSig.Get,
+		Then: func(*core.Scope) core.Node {
+			v.hs = nil
+			return v.side(-1)
+		},
+		Else: func(*core.Scope) core.Node {
+			v.hs = nil
+			return core.Group{v.side(int(Old)), v.side(int(New))}
+		},
 	}
 	return core.View{
 		StyleFunc: func() core.Style {
@@ -891,7 +976,7 @@ func (v *dv) box() core.Node {
 			v.geo.Get()
 			return core.Style{Width: core.Pt(core.Points(v.viewWidth())), Height: core.Pt(core.Points(v.height())), Direction: core.Row}
 		},
-		Children: append(sides, v.bands(), v.actions(), v.annotationsView(), v.addControls(), v.region()),
+		Children: []core.Node{sides, v.bands(), v.actions(), v.annotationsView(), v.addControls(), v.region()},
 	}
 }
 
@@ -933,7 +1018,7 @@ func (v *dv) side(side int) core.Node {
 		Class: v.p.Classes.Gutter,
 		StyleFunc: func() core.Style {
 			v.rev.Get()
-			return merge(core.Style{Width: core.Pt(core.Points(v.gutterWidth())), FlexShrink: 0}, v.styles().Gutter)
+			return merge(core.Style{Width: core.Pt(core.Points(v.gutterWidth())), FlexShrink: core.NoShrink}, v.styles().Gutter)
 		},
 		Children: []core.Node{v.rowsOf(func(i int, r row) core.Node { return v.gutterPiece(i, r, side) })},
 	}
@@ -956,11 +1041,11 @@ func (v *dv) side(side int) core.Node {
 	}
 	var text core.Node
 	if v.p.SoftWrap {
-		text = core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1}, Children: []core.Node{rows}}
+		text = core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}, Children: []core.Node{rows}}
 	} else {
 		ref := &core.Ref{}
 		v.hs = append(v.hs, ref)
-		text = core.Scroll{Horizontal: true, Ref: ref, Style: core.Style{FlexGrow: 1, FlexShrink: 1},
+		text = core.Scroll{Horizontal: true, Ref: ref, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
 			OnScroll: func(e core.ScrollEvent) { v.scrolledX(ref, float32(e.Offset.X)) }, Children: []core.Node{rows}}
 	}
 	return core.View{
@@ -1131,7 +1216,8 @@ func (v *dv) gutterPiece(i int, r row, side int) core.Node {
 				press(ev)
 			}
 			if line >= 0 && v.p.OnLineNumberPress != nil {
-				v.p.OnLineNumberPress(Line{Side: sd, Line: v.index(sd, line)})
+				file, at := v.fileLine(sd, line)
+				v.p.OnLineNumberPress(Line{File: file, Side: sd, Line: at})
 			}
 		},
 	}
@@ -1386,19 +1472,6 @@ func (v *dv) number(side Side, at int) int {
 		}
 	}
 	return at + 1
-}
-
-// index is line at of side as Line counts it: from 0 in its file.
-func (v *dv) index(side Side, at int) int {
-	for _, s := range v.segs {
-		if side == Old && at >= s.oldAt && at < s.oldAt+s.oldLen {
-			return at - s.oldAt
-		}
-		if side == New && at >= s.newAt && at < s.newAt+s.newLen {
-			return at - s.newAt
-		}
-	}
-	return at
 }
 
 // spans is bytes from to to of a line in runs of one token and one inline
@@ -1697,8 +1770,9 @@ func found(i int) (int, bool) { return i, i >= 0 }
 // Change is the texts after a change was reverted or kept.
 type Change struct{ OldValue, NewValue string }
 
-// Line is a line number pressed: Line of Side, from 0.
+// Line is a line number pressed: Line of Side, from 0, and with Patch the file it is in, counted as a LineRange's.
 type Line struct {
+	File string
 	Side Side
 	Line int
 }

@@ -48,6 +48,7 @@ func TestDirectionMirrorsUIKitControls(t *testing.T) {
 			slides:   map[*view]*slide{},
 		}
 		defer s.native.Send(selRelease)
+		defer s.releaseSpareBar()
 		rootVC.Send(sel("view")).Send(selAddSubview, s.native)
 
 		// Build a tree: root (1) -> single-line input (2), multiline input (3),
@@ -143,7 +144,7 @@ func TestDirectionMirrorsUIKitControls(t *testing.T) {
 				}
 				subs := node.Send(sel("subviews"))
 				n := objc.Send[uint](subs, sel("count"))
-				for i := uint(0); i < n; i++ {
+				for i := range n {
 					if err := walk(subs.Send(sel("objectAtIndex:"), i)); err != nil {
 						return err
 					}
@@ -160,7 +161,7 @@ func TestDirectionMirrorsUIKitControls(t *testing.T) {
 			var xs []float64
 			subs := bar.Send(sel("subviews"))
 			n := objc.Send[uint](subs, sel("count"))
-			for i := uint(0); i < n; i++ {
+			for i := range n {
 				sub := subs.Send(sel("objectAtIndex:"), i)
 				cls := apple.GoString(sub.Send(sel("class")).Send(sel("description")))
 				if strings.Contains(cls, "TabBarButton") {

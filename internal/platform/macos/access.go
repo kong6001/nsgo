@@ -45,6 +45,8 @@ var (
 	selSetAccessibilityHelp         = sel("setAccessibilityHelp:")
 	selSetAccessibilityExpanded     = sel("setAccessibilityExpanded:")
 	selAccessibilityDisclosureLevel = sel("accessibilityDisclosureLevel")
+	selAccessibilityIndex           = sel("accessibilityIndex")
+	selAccessibilityRowCount        = sel("accessibilityRowCount")
 	selCustomAction                 = sel("nsgoAccessibilityAction:")
 
 	axPerform = map[objc.SEL]string{
@@ -105,6 +107,20 @@ func accessMethods() []objc.MethodDef {
 			}
 			return 0
 		}},
+		// A row's index and a table's row count, as WebKit gives ARIA's
+		// aria-rowindex and aria-rowcount: AXIndex and AXRowCount.
+		{Cmd: selAccessibilityIndex, Fn: func(self objc.ID, _ objc.SEL) int {
+			if v := views[self]; v != nil && v.props.Position.RowIndex > 0 {
+				return v.props.Position.RowIndex - 1
+			}
+			return 0
+		}},
+		{Cmd: selAccessibilityRowCount, Fn: func(self objc.ID, _ objc.SEL) int {
+			if v := views[self]; v != nil {
+				return v.props.Position.RowCount
+			}
+			return 0
+		}},
 		{Cmd: sel("accessibilityTitleUIElement"), Fn: func(self objc.ID, _ objc.SEL) objc.ID {
 			if v := views[self]; v != nil {
 				return v.titleUIElement()
@@ -160,9 +176,11 @@ var roles = map[driver.Role][2]string{
 	// WebKit's roles for ARIA's tables.
 	driver.RoleTable:        {"AXTable", ""},
 	driver.RoleGrid:         {"AXTable", ""},
+	driver.RoleTreeGrid:     {"AXTable", ""},
 	driver.RoleRowGroup:     {"AXGroup", ""},
 	driver.RoleRow:          {"AXRow", ""},
 	driver.RoleColumnHeader: {"AXCell", ""},
+	driver.RoleRowHeader:    {"AXCell", ""},
 	driver.RoleCell:         {"AXCell", ""},
 	// WebKit's subroles for ARIA's dialog and alert.
 	driver.RoleDialog: {"AXGroup", "AXApplicationDialog"},
@@ -570,41 +588,95 @@ func (v *view) announceLive(text string) {
 	}
 }
 
-// updateAccessibility sets v's attributes from its props, events and text.
+// axStrings holds the role and subrole NSStrings updateAccessibility has
+// sent, made once each and kept for the process: roles are a fixed set.
+// Only the main thread reads or writes it.
+var axStrings = map[string]objc.ID{}
+
+// axString returns the process-lived NSString for role or subrole s, or nil
+// for an empty one.
+func axString(s string) objc.ID {
+	if s == "" {
+		return 0
+	}
+	id, ok := axStrings[s]
+	if !ok {
+		id = objc.ID(apple.CFString(s))
+		axStrings[s] = id
+	}
+	return id
+}
+
+// boolArg is b as a BOOL argument to apple.Msg.
+func boolArg(b bool) uintptr {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// updateAccessibility sets v's attributes from its props, events and text,
+// sending AppKit only those that changed since the last call (axSet).
 func (v *view) updateAccessibility() {
 	native, p := v.native, &v.props
 	if sw := switchViewOf(v.component); sw != 0 {
-		native.Send(selSetAccessibilityElement, false)
-		v.axElement = false
+		if !v.axSet || v.axElement {
+			apple.Msg(native, selSetAccessibilityElement, 0)
+			v.axElement = false
+			v.axSet = true
+		}
 		setSwitchInvalid(v.component, p.Invalid)
-		sw.Send(sel("setAccessibilityLabel:"), nsOrNil(p.Label))
-		sw.Send(sel("setAccessibilityTitleUIElement:"), v.titleUIElement())
+		apple.Msg(sw, sel("setAccessibilityLabel:"), uintptr(nsOrNil(p.Label)))
+		apple.Msg(sw, sel("setAccessibilityTitleUIElement:"), uintptr(v.titleUIElement()))
 		return
 	}
 	role := v.axRole()
 	element := role[0] != "" && !p.ElementsHidden
-	native.Send(selSetAccessibilityElement, element)
-	v.axElement = element
-	native.Send(selSetAccessibilityHidden, p.ElementsHidden)
+	if !v.axSet || element != v.axElement {
+		apple.Msg(native, selSetAccessibilityElement, boolArg(element))
+		v.axElement = element
+	}
+	if !v.axSet || p.ElementsHidden != v.axHidden {
+		apple.Msg(native, selSetAccessibilityHidden, boolArg(p.ElementsHidden))
+		v.axHidden = p.ElementsHidden
+	}
 	v.axGrouped = p.ElementsHidden || (p.Accessible == driver.AccessibleYes && v.kind != driver.KindText)
 	if !element {
+		v.axSet = true
 		return
 	}
-	native.Send(selSetAccessibilityRole, apple.NSString(role[0]))
-	native.Send(selSetAccessibilitySubrole, nsOrNil(role[1]))
-	native.Send(selSetAccessibilityHelp, nsOrNil(p.HelpText()))
-	native.Send(selSetAccessibilityEnabled, !p.Disabled)
-	native.Send(selSetAccessibilitySelected, p.Selected)
-	if p.Expandable {
-		native.Send(selSetAccessibilityExpanded, p.Expanded)
+	if !v.axSet || role[0] != v.axRoleStr {
+		apple.Msg(native, selSetAccessibilityRole, uintptr(axString(role[0])))
+		v.axRoleStr = role[0]
+	}
+	if !v.axSet || role[1] != v.axSubroleStr {
+		apple.Msg(native, selSetAccessibilitySubrole, uintptr(axString(role[1])))
+		v.axSubroleStr = role[1]
+	}
+	if help := p.HelpText(); !v.axSet || help != v.axHelpStr {
+		apple.Msg(native, selSetAccessibilityHelp, uintptr(nsOrNil(help)))
+		v.axHelpStr = help
+	}
+	if enabled := !p.Disabled; !v.axSet || enabled != v.axEnabled {
+		apple.Msg(native, selSetAccessibilityEnabled, boolArg(enabled))
+		v.axEnabled = enabled
+	}
+	if !v.axSet || p.Selected != v.axSelected {
+		apple.Msg(native, selSetAccessibilitySelected, boolArg(p.Selected))
+		v.axSelected = p.Selected
+	}
+	if p.Expandable && (!v.axExpandedSet || p.Expanded != v.axExpanded) {
+		apple.Msg(native, selSetAccessibilityExpanded, boolArg(p.Expanded))
+		v.axExpandedSet, v.axExpanded = true, p.Expanded
 	}
 	val := p.Value
 	switch {
 	case val.IsRange() || p.Role == driver.RoleAdjustable || p.Role == driver.RoleProgressBar:
-		native.Send(sel("setAccessibilityMinValue:"), nsNumber(float64(val.Min)))
-		native.Send(sel("setAccessibilityMaxValue:"), nsNumber(float64(val.Max)))
-		native.Send(selSetAccessibilityValue, nsNumber(float64(val.Now)))
-		native.Send(sel("setAccessibilityValueDescription:"), nsOrNil(val.Text))
+		v.axValKind = 1
+		apple.Msg(native, sel("setAccessibilityMinValue:"), uintptr(nsNumber(float64(val.Min))))
+		apple.Msg(native, sel("setAccessibilityMaxValue:"), uintptr(nsNumber(float64(val.Max))))
+		apple.Msg(native, selSetAccessibilityValue, uintptr(nsNumber(float64(val.Now))))
+		apple.Msg(native, sel("setAccessibilityValueDescription:"), uintptr(nsOrNil(val.Text)))
 	case p.Role == driver.RoleCheckbox || p.Role == driver.RoleSwitch || p.Role == driver.RoleRadio ||
 		p.Role == driver.RoleMenuItemCheckbox || p.Role == driver.RoleMenuItemRadio || p.Pressed:
 		n := 0
@@ -614,15 +686,28 @@ func (v *view) updateAccessibility() {
 		case p.Checked || p.Selected || p.Pressed:
 			n = 1
 		}
-		native.Send(selSetAccessibilityValue, objc.ID(apple.Class("NSNumber")).Send(sel("numberWithInt:"), n))
+		if !v.axSet || v.axValKind != 2 || v.axValInt != n {
+			apple.Msg(native, selSetAccessibilityValue, uintptr(objc.ID(apple.Class("NSNumber")).Send(sel("numberWithInt:"), n)))
+			v.axValKind, v.axValInt = 2, n
+		}
 	case p.Role == driver.RoleHeader && p.Level > 0:
-		// VoiceOver reads an AXHeading's level from AXValue as a 1-based NSNumber.
-		native.Send(selSetAccessibilityValue, objc.ID(apple.Class("NSNumber")).Send(sel("numberWithInt:"), p.Level))
+		if !v.axSet || v.axValKind != 3 || v.axValInt != p.Level {
+			// VoiceOver reads an AXHeading's level from AXValue as a 1-based NSNumber.
+			apple.Msg(native, selSetAccessibilityValue, uintptr(objc.ID(apple.Class("NSNumber")).Send(sel("numberWithInt:"), p.Level)))
+			v.axValKind, v.axValInt = 3, p.Level
+		}
 	case val.Text != "":
-		native.Send(selSetAccessibilityValue, apple.NSString(val.Text))
+		if !v.axSet || v.axValKind != 4 || v.axValText != val.Text {
+			apple.Msg(native, selSetAccessibilityValue, uintptr(apple.NSString(val.Text)))
+			v.axValKind, v.axValText = 4, val.Text
+		}
 	default:
-		native.Send(selSetAccessibilityValue, 0)
+		if !v.axSet || v.axValKind != 0 {
+			apple.Msg(native, selSetAccessibilityValue, 0)
+			v.axValKind = 0
+		}
 	}
+	v.axSet = true
 	var custom []objc.ID
 	for _, a := range p.ActionList() {
 		if driver.IsStandardAction(a.Name) {
@@ -673,6 +758,14 @@ func accessibilityAllowed(self objc.ID, cmd objc.SEL, selector objc.SEL) bool {
 	if selector == selAccessibilityDisclosureLevel {
 		v := views[self]
 		return v != nil && v.props.Role != driver.RoleHeader && v.props.Level > 0
+	}
+	switch selector {
+	case selAccessibilityIndex:
+		v := views[self]
+		return v != nil && v.props.Position.RowIndex > 0
+	case selAccessibilityRowCount:
+		v := views[self]
+		return v != nil && v.props.Position.RowCount > 0
 	}
 	if name, ok := axPerform[selector]; ok {
 		v := views[self]

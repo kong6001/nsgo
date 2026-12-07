@@ -13,7 +13,9 @@ nsgo dev
 
 `dev` 为本机或 `nsgo.yaml` 中 `dev.target` 指定的目标构建并打开应用。热重载默认开启；保存 Go 文件，或保存纯 Go 应用中嵌入的文件时，应用会重新构建并重启。如果导入的包需要 `go.mod` 或 `go.sum` 中没有的模块，`dev` 会先执行 `go mod tidy`。仅修改 TSX bundle 的源文件时，应用会原地更新并保留状态。应用退出时运行结束。
 
-在 macOS 和 Windows 上，同一次 `dev` 会话中的原生开发构建会按主视图窗口上次的普通位置和大小重新打开该窗口。Windows 还会恢复全屏状态。在 Linux 上，GTK 会恢复窗口的普通大小，并请求恢复上次的全屏状态。窗口的位置由窗口管理器决定。
+在 macOS 和 Windows 上，同一次 `dev` 会话中的原生开发构建会按主视图窗口上次的普通位置和大小重新打开该窗口。Windows 还会恢复全屏状态。在 Linux 上，GTK 会恢复窗口的普通大小，并请求恢复上次的全屏状态。窗口的位置由窗口管理器决定。在 macOS 上，仅修改 Go 代码时会原地替换 `.app` 内的可执行文件，并保留旧窗口直到新进程绘制第一帧；修改 `nsgo.yaml`、资源、图标、翻译目录、附属命令或链接的原生库时会完整重建应用包。
+
+在同一次 `nsgo dev` 会话中，`base.NewNav` 会自动在 Go 重启间恢复具体可 JSON 序列化路由的导航栈；应用也可以用 `core.DevKeep(cx, key, sig)` 或 `core.DevKeepFunc(cx, key, read, restore)` 保留任意可 JSON 序列化的信号或状态。状态仅在本次开发会话中由开发服务器保存，发布构建不会包含任何相关代码。
 
 `-target` 在别处运行，`-device` 按名称、UDID 或序列号选择 iPhone、Apple TV、Apple Watch、模拟器或 Android 设备：
 
@@ -83,9 +85,9 @@ nsgo dev -target web -preview ./components
 
 保存文件会重新构建预览，保留已选的组件和显示设置。`nsgopreview` 标签将预览排除在普通发布构建之外。在使用同一标签的 `_test.go` 文件中用 `nsgotest.Start(t, PreviewEmpty)` 复用预览，然后用 `GOFLAGS=-tags=nsgopreview nsgo test -target macos ./components` 运行测试以生成原生截图。
 
-使用 `-target ios_simulator` 首次安装主应用后，只改 Go 代码会替换已安装的可执行文件并重新启动应用。修改 `nsgo.yaml`、打包资源或应用图标会重新安装。
+使用 `-target ios_simulator` 首次安装主应用后，只改 Go 代码会仅重新编译并签名可执行文件，直接替换已安装的模拟器应用包内的二进制并重新启动。修改 `nsgo.yaml`、打包资源、翻译目录、应用图标、启动画面或 Go 链接的原生框架会重新打包并安装。
 
-开发 Android 界面时，可以用 `nsgo dev -target android -android-host` 缩短 Go 重建流程。工具先安装原生运行时，再在开发机上运行 Go。每次 Go 重建都会通过 adb 重连到同一个 Activity。打包资源、预编译类、启动器图标或 `nsgo.yaml` 变化时，会重新安装运行时 APK。Go 进程使用开发机的构建约束、文件系统和网络。`Scope.DiskSpace` 报告开发机上 `DataDir` 所在卷的空间。验证 `_android.go` 文件或 Go 在设备上的行为时，请使用常规 Android dev 命令。
+开发 Android 界面时，可以用 `nsgo dev -target android -android-host` 缩短 Go 重建流程。工具先安装原生运行时，再在开发机上运行 Go。每次 Go 重建都会通过 adb 重连到同一个 Activity（如果 Activity 已被关闭，则直接重新启动而不重新安装）。打包资源、预编译类、启动器图标、启动画面、翻译目录或 `nsgo.yaml` 变化时，会重新安装运行时 APK。Go 进程使用开发机的构建约束、文件系统和网络。`Scope.DiskSpace` 报告开发机上 `DataDir` 所在卷的空间。验证 `_android.go` 文件或 Go 在设备上的行为时，请使用常规 Android dev 命令。
 
 ## 错误
 
@@ -121,7 +123,8 @@ nsgo dev -devtools
 
 - **Elements**：以树形展示视图。每个视图都标出构建它的组件、在编辑器中打开对应代码行的链接、测试用来查找它的选择器、它的 classes、位置和尺寸、布局后的外边距、边框和内边距，以及它设置的样式。鼠标悬停在某一行上，会像浏览器的 DevTools 一样在应用里画出它的外边距、内边距和内容；按下 **Pick** 后在任意窗口、面板、弹窗表（sheet）或嵌入式视图里点一个视图，就能在树中找到它。
 - **State**：按拥有它们的组件和计算列出代码创建的 signal 及其当前值、memo 的值，以及读取每个值的计算个数。没有计算读取的值，改动它不会改变屏幕上的任何内容。字符串、布尔值和数字可以直接修改，不用改代码就能试一种状态。NSGo 自己创建的值放在 **NSGo's own** 开关后面。
-- **Profiler**：每次提交的耗时，拆成提交前你的代码、提交本身（含布局）和在平台主线程上应用这三部分。它还列出写入导致这次提交的代码行，展开后可以看到这次提交运行的计算，耗时最长的排在前面。另一个列表按创建它们的代码行，列出过去一秒中运行最多的计算。Android 的运行时在自己的 Java 代码里应用批次，因此 Android 的提交没有平台耗时。
+- **Profiler**：每次提交的耗时，拆成提交前你的代码、提交本身（含布局）和在平台主线程上应用这三部分。它还列出写入导致这次提交的代码行，展开后可以看到这次提交运行的计算（耗时最长的排在前面）以及对应的 signal 触发因果链。另一个列表按创建它们的代码行，列出过去一秒中运行最多的计算。Android 的运行时在自己的 Java 代码里应用批次，因此 Android 的提交没有平台耗时。
+- **Causal**：提供两个实时视图用于追踪 `nsgodev` 构建中的响应式因果链。**Signal triggers** 将每次 signal 写入的序号、signal ID、代数与写入位置关联到它调度并执行的计算，并显示耗时与合并的重触发次数；**Scope disposals** 按原因（`dispose`、`rerun` 或 `cascade`）列出近期的作用域释放记录，包含所有者与根所有者 ID、释放调用点以及执行的每项清理（`window`、`panel`、`tray`、`overlay`、`audio-player`、`sound` 或 `cleanup`）。
 - **Recorder**：把你在应用里的按压、输入、清空和滚动记录成一个 `nsgotest` 测试文件，复制到 `_test.go` 文件即可使用。在 Elements 中，**Assert shown** 和 **Assert text** 会为选中的视图添加检查。文字检查记录的是应用当时显示的语言下的文字，因此录制时请使用测试运行时的语言。
 - **Highlight updates** 会像 `-highlight` 一样框出每次提交改动的视图。
 - **Layout** 在设备上显示或隐藏[布局审计](#布局)，与 `-layout` 启动时显示的相同。
@@ -200,6 +203,8 @@ nsgo dev -release -fps
 
 `-fps` 在 macOS、iOS、Windows、Linux、Android 和 Web 上于应用上方显示性能监视器。它测量帧和提交的开销，Android 还显示原生文本请求的往返耗时。开发构建带有开发客户端；测量时请加 `-release`，它与 `nsgo build` 的构建方式相同。
 
+要测量冷启动，可在 `nsgo.Run` 之前调用 `core.ProcessStart()`，再用首个可交互帧等里程碑的墙钟时间减去它。该值在整个进程生命周期内不变：在 macOS、iOS、Windows 和 Linux 上是操作系统启动进程的时间，在 Android 上是 Java 宿主启动的时间，在 Web 上是加载 WebAssembly 前的页面时间原点。测量前先检查 `IsZero()`：目标不支持或无法读取启动时间时，返回零值。
+
 ## 语言与外观
 
 ```sh
@@ -228,9 +233,24 @@ claude mcp add nsgo -- nsgo mcp
 
 智能体操作的是应用的真实数据，与 `dev` 运行时相同。只有 `dev -automation` 的构建带有它，也只有本机上持有 `.nsgo/automation.yaml` 中令牌的工具能连接它，而这个文件只有你能读取。
 
+### 录制测试
+
+智能体执行的每一步都会返回与之等价的[测试](testing.md#一个测试)代码行，例如 `app.Press("id:add")`；其中的 `view:` 引用会换成只命名该视图的最稳定选择器：依次是测试 ID、角色和名称、标签、完整文本，都不唯一时用它在某个选择器匹配结果中的位置，并在返回中注明。要把智能体探索过的流程保存为回归测试，让它在应用的首屏调用 `record`，执行这些步骤，然后调用 `export`，这里带上 `file`：
+
+```go
+func TestRecorded(t *testing.T) {
+	app := nsgotest.StartApp(t, App, nsgotest.Size(1280, 800), nsgotest.PendingAlerts())
+	app.Press("id:add")
+	app.Type("id:name", "Ada")
+	app.WaitFor(`text:"Hello, Ada"`, 5*time.Second)
+}
+```
+
+给出以 `_test.go` 结尾的文件名时，`export` 会把文件写在主包旁边，`go tool nsgo test` 可以无窗口或用 `-target` 重放它，不需要智能体。测试以主窗口的大小启动应用；平台报告过语言区域时，也以应用运行时的语言区域启动（`nsgotest.Locale`），让文本选择器匹配同样的文字。两步之间，测试会把时钟推进（`app.Advance`）智能体选择下一步时实时应用运行的时长，所以应用的定时器在这段时间里显示的内容，在测试中也会显示。`find` 只断言找到的内容存在，`wait` 按原来的方式等待。测试会以空存储重新启动应用，所以要从首屏开始录制，应用已经离开首屏时先 `reload`；录制期间应用重启过时 `export` 会说明，并列出各步骤无法保留的内容。
+
 ### 应用自定义的 MCP 工具
 
-Go 应用或库可以在引擎 goroutine 中调用 `automation.Register`，传入作用域以及包含名称、描述和 JSON 对象输入模式的 `automation.Tool`。名称在应用的响应式图内必须唯一，也不能与内置工具重名。作用域清理时，`nsgo mcp` 会移除该工具。`Handler` 与 `Start` 必须且只能设置一个。它们都在引擎 goroutine 中运行，可以读写信号，并接收 JSON 对象、自行检查所需的参数。`Handler` 直接返回可编码为 JSON 的值或错误，不能阻塞等待 `Scope.Post`、`audio.LoadSound` 或其他需要回到引擎 goroutine 的工作。
+Go 应用或库可以在引擎 goroutine 中调用 `automation.Register`，传入作用域以及包含名称、描述和 JSON 对象输入模式的 `automation.Tool`。名称在应用的响应式图内必须唯一，也不能与内置工具重名，包括 `record` 和 `export`。作用域清理时，`nsgo mcp` 会移除该工具。`Handler` 与 `Start` 必须且只能设置一个。它们都在引擎 goroutine 中运行，可以读写信号，并接收 JSON 对象、自行检查所需的参数。`Handler` 直接返回可编码为 JSON 的值或错误，不能阻塞等待 `Scope.Post`、`audio.LoadSound` 或其他需要回到引擎 goroutine 的工作。
 
 如果结果稍后才就绪，就用 `Start`：启动工作后立即返回，等结果就绪后从任意 goroutine 调用一次 `reply`。MCP 最多等待一分钟，包括在引擎队列中的时间。清理注册工具的作用域会以错误结束尚未完成的调用；重复回复、取消后或清理后的回复会被忽略。参见[注册工具的示例](https://nsgo.dev/docs/debugging.md#app-defined-mcp-tools)。
 

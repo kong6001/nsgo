@@ -8,7 +8,7 @@ import (
 
 // Video plays a video in the platform's player, filling the view: the picture fits it by ResizeMode, and Controls shows playback controls. It plays unless Paused; Ref.Seek jumps to a time.
 //
-// A video with an alpha channel shows what is behind its transparent pixels where the platform decodes the alpha: HEVC with alpha in a QuickTime or MPEG-4 file on macOS (iOS uses the same player layer but is unchecked), and VP8 or VP9 with alpha in WebM on Linux with GStreamer's codecalpha plug-in (gst-plugins-bad). On macOS, iOS, Windows and Linux, a local file whose alpha the platform cannot keep (WebM with alpha on Apple platforms; any clip with alpha on Windows, until a Windows machine has checked what Media Foundation's decoders output for it; HEVC with alpha on Linux, and VP8 or VP9 with alpha there without codecalpha) reports OnError, a *MediaError whose Reason is MediaErrorAlphaUnsupported, instead of showing an opaque picture. Android and the web, and a remote source anywhere, play such clips as their decoder outputs them, which may be opaque. With Controls, AVKit's player draws black behind the picture.
+// A video with an alpha channel shows what is behind its transparent pixels where the platform decodes the alpha: HEVC with alpha in a QuickTime or MPEG-4 file on macOS (iOS uses the same non-opaque player layer), and VP8 or VP9 with alpha in WebM on Linux with GStreamer's codecalpha plug-in (gst-plugins-bad), including with Controls (`GtkVideo` clears GTK's default black background). On macOS, iOS, Windows and Linux, a local file whose alpha the platform cannot keep (WebM with alpha on Apple platforms; any clip with alpha on Windows, until a Windows machine has checked what Media Foundation's decoders output for it; HEVC with alpha on Linux, and VP8 or VP9 with alpha there without codecalpha) reports OnError, a *MediaError whose Reason is MediaErrorAlphaUnsupported, instead of showing an opaque picture. Android (using a non-opaque TextureView) and the web (using a transparent `<video>` element), and a remote source anywhere, play such clips as their decoder outputs them, which may be opaque. With Controls, AVKit's player may still draw black behind the picture.
 type Video struct {
 	// Source is a URL, a file path or an "asset:" path in the app's resources.
 	Source     string
@@ -150,9 +150,11 @@ func (t *Tree) mountVideo(cx *Scope, parent *node, v Video) {
 	t.setClasses(n, v.Class)
 	t.bindStyle(cx, n, v.Style, v.StyleFunc)
 	t.setRef(n, v.Ref)
-	n.h = handlers{press: v.OnPress, layout: v.OnLayout}
-	n.props = driver.ViewProps{Label: v.Label, TestID: v.TestID}
-	t.bindAccessibilityText(cx, n, &n.props.Label, v.LabelFunc)
+	n.setHandlers(handlers{press: v.OnPress, layout: v.OnLayout})
+	n.setProps(driver.ViewProps{Label: v.Label, TestID: v.TestID})
+	if v.LabelFunc != nil {
+		t.bindAccessibilityText(cx, n, &n.ownProps().Label, v.LabelFunc)
+	}
 	vn := &videoNode{
 		config: driver.VideoConfig{Source: v.Source, Headers: driver.NewVideoHeaders(v.Headers), Paused: v.Paused, Muted: v.Muted, Volume: videoVolume(v.Volume),
 			Rate: videoRate(v.Rate), Repeat: v.Repeat, ResizeMode: v.ResizeMode, Controls: v.Controls, HitTestAlpha: alphaThreshold(v.HitTestAlpha),
@@ -164,7 +166,7 @@ func (t *Tree) mountVideo(cx *Scope, parent *node, v Video) {
 	if v.PictureInPicture {
 		vn.pip = &pictureInPictureNode{state: v.OnPictureInPicture, restore: v.OnPictureInPictureRestore}
 	}
-	n.video = vn
+	n.ownExtra().video = vn
 	if v.PictureInPicture && !videoPictureInPicturePlatform(cx) {
 		t.reports = append(t.reports, report{owner: n, fn: func() {
 			if !videoPictureInPicturePlatform(cx) && v.OnPictureInPicture != nil {

@@ -11,6 +11,9 @@ import SwiftUI
 import Observation
 import ImageIO
 import AuthenticationServices
+import AVFAudio
+import EventKit
+import CoreBluetooth
 
 // MARK: The bridge
 
@@ -39,6 +42,11 @@ struct Bridge {
 	var snapshot: @convention(c) (UnsafePointer<UInt8>?, Int) -> Void
 	/// Authentication session id ended: callback (0), cancelled (1), failed (2) or unavailable (3), with a callback URL or error in UTF-8.
 	var auth: @convention(c) (UInt32, UInt8, UnsafePointer<UInt8>?, Int) -> Void
+	/// Permission request id answered with driver.Permission* status code.
+	var permission: @convention(c) (UInt32, UInt8) -> Void
+	/// Digital Crown rotation: phase (0 began, 1 changed, 2 ended/idle),
+	/// delta in crown units since the last report, and velocity in units/sec.
+	var crown: @convention(c) (UInt8, Double, Double) -> Void
 }
 
 var bridge: Bridge?
@@ -47,7 +55,7 @@ var bridge: Bridge?
 /// order.
 @_cdecl("nsgo_watch_connect")
 public func nsgoWatchConnect(_ fns: UnsafePointer<UnsafeRawPointer>, _ n: Int) {
-	guard n >= 10 else { return }
+	guard n >= 12 else { return }
 	bridge = Bridge(
 		size: unsafeBitCast(fns[0], to: (@convention(c) (Double, Double, Double, Double, Double, Double, Double, UInt32) -> Void).self),
 		touch: unsafeBitCast(fns[1], to: (@convention(c) (UInt8, Double, Double, Double) -> Void).self),
@@ -58,7 +66,9 @@ public func nsgoWatchConnect(_ fns: UnsafePointer<UnsafeRawPointer>, _ n: Int) {
 		alert: unsafeBitCast(fns[6], to: (@convention(c) (UInt32, Int32) -> Void).self),
 		lifecycle: unsafeBitCast(fns[7], to: (@convention(c) (UInt8) -> Void).self),
 		snapshot: unsafeBitCast(fns[8], to: (@convention(c) (UnsafePointer<UInt8>?, Int) -> Void).self),
-		auth: unsafeBitCast(fns[9], to: (@convention(c) (UInt32, UInt8, UnsafePointer<UInt8>?, Int) -> Void).self))
+		auth: unsafeBitCast(fns[9], to: (@convention(c) (UInt32, UInt8, UnsafePointer<UInt8>?, Int) -> Void).self),
+		permission: unsafeBitCast(fns[10], to: (@convention(c) (UInt32, UInt8) -> Void).self),
+		crown: unsafeBitCast(fns[11], to: (@convention(c) (UInt8, Double, Double) -> Void).self))
 }
 
 /// nsgo_watch_main runs the app on the calling thread, the main thread,
@@ -164,6 +174,223 @@ final class AuthSessions {
 	}
 }
 
+// MARK: Permissions
+
+/// Permissions queries and requests watchOS microphone, calendar, reminder and
+/// Bluetooth authorization on the main thread, verifying the app's Info.plist
+/// usage descriptions before prompting so the system never terminates the app.
+final class Permissions: NSObject, CBCentralManagerDelegate {
+	// Driver PermissionStatus values (internal/driver/permissions.go).
+	private static let notAsked: UInt8 = 0
+	private static let granted: UInt8 = 1
+	private static let denied: UInt8 = 2
+	private static let unknown: UInt8 = 3
+	private static let unavailable: UInt8 = 5
+
+	// Host permission kinds (internal/platform/watchos/permissions.go).
+	private static let kindMicrophone: UInt8 = 1
+	private static let kindCalendars: UInt8 = 2
+	private static let kindReminders: UInt8 = 3
+	private static let kindBluetooth: UInt8 = 4
+
+	private var eventStore: EKEventStore?
+	private var centralManager: CBCentralManager?
+	private var bluetoothWaiters: [UInt32] = []
+	private var bluetoothTimer: Timer?
+	private var bluetoothDeadline: Date?
+
+	func handle(_ id: UInt32, kind: UInt8, ask: Bool) {
+		let current = status(for: kind)
+		if !ask || current != Self.notAsked {
+			report(id, current)
+			return
+		}
+		switch kind {
+		case Self.kindMicrophone:
+			guard checkUsage(name: "microphone", key: "NSMicrophoneUsageDescription") else {
+				report(id, Self.unavailable)
+				return
+			}
+			requestMicrophone(id)
+		case Self.kindCalendars:
+			requestEventKit(id, entity: .event, name: "calendars")
+		case Self.kindReminders:
+			requestEventKit(id, entity: .reminder, name: "reminders")
+		case Self.kindBluetooth:
+			guard checkUsage(name: "bluetooth", key: "NSBluetoothAlwaysUsageDescription") else {
+				report(id, Self.unavailable)
+				return
+			}
+			requestBluetooth(id)
+		default:
+			report(id, Self.unavailable)
+		}
+	}
+
+	private func status(for kind: UInt8) -> UInt8 {
+		switch kind {
+		case Self.kindMicrophone:
+			return microphoneStatus()
+		case Self.kindCalendars:
+			return eventKitStatus(.event)
+		case Self.kindReminders:
+			return eventKitStatus(.reminder)
+		case Self.kindBluetooth:
+			return bluetoothStatus()
+		default:
+			return Self.unavailable
+		}
+	}
+
+	private func microphoneStatus() -> UInt8 {
+		if #available(watchOS 10.0, *) {
+			switch AVAudioApplication.shared.recordPermission {
+			case .undetermined: return Self.notAsked
+			case .granted: return Self.granted
+			case .denied: return Self.denied
+			@unknown default: return Self.unknown
+			}
+		} else {
+			switch AVAudioSession.sharedInstance().recordPermission {
+			case .undetermined: return Self.notAsked
+			case .granted: return Self.granted
+			case .denied: return Self.denied
+			@unknown default: return Self.unknown
+			}
+		}
+	}
+
+	private func requestMicrophone(_ id: UInt32) {
+		if #available(watchOS 10.0, *) {
+			AVAudioApplication.requestRecordPermission { [weak self] _ in
+				DispatchQueue.main.async {
+					guard let self else { return }
+					self.report(id, self.microphoneStatus())
+				}
+			}
+		} else {
+			AVAudioSession.sharedInstance().requestRecordPermission { [weak self] _ in
+				DispatchQueue.main.async {
+					guard let self else { return }
+					self.report(id, self.microphoneStatus())
+				}
+			}
+		}
+	}
+
+	private func eventKitStatus(_ entity: EKEntityType) -> UInt8 {
+		switch EKEventStore.authorizationStatus(for: entity) {
+		case .notDetermined: return Self.notAsked
+		case .fullAccess: return Self.granted
+		case .restricted, .denied, .writeOnly: return Self.denied
+		@unknown default: return Self.unknown
+		}
+	}
+
+	private func sharedEventStore() -> EKEventStore {
+		if let store = eventStore { return store }
+		let store = EKEventStore()
+		eventStore = store
+		return store
+	}
+
+	private func requestEventKit(_ id: UInt32, entity: EKEntityType, name: String) {
+		if #available(watchOS 10.0, *) {
+			let key = entity == .reminder ? "NSRemindersFullAccessUsageDescription" : "NSCalendarsFullAccessUsageDescription"
+			guard checkUsage(name: name, key: key) else {
+				report(id, Self.unavailable)
+				return
+			}
+			let store = sharedEventStore()
+			let done: EKEventStoreRequestAccessCompletionHandler = { [weak self] _, _ in
+				DispatchQueue.main.async {
+					guard let self else { return }
+					self.report(id, self.eventKitStatus(entity))
+				}
+			}
+			if entity == .reminder {
+				store.requestFullAccessToReminders(completion: done)
+			} else {
+				store.requestFullAccessToEvents(completion: done)
+			}
+		} else {
+			let key = entity == .reminder ? "NSRemindersUsageDescription" : "NSCalendarsUsageDescription"
+			guard checkUsage(name: name, key: key) else {
+				report(id, Self.unavailable)
+				return
+			}
+			sharedEventStore().requestAccess(to: entity) { [weak self] _, _ in
+				DispatchQueue.main.async {
+					guard let self else { return }
+					self.report(id, self.eventKitStatus(entity))
+				}
+			}
+		}
+	}
+
+	private func bluetoothStatus() -> UInt8 {
+		switch CBManager.authorization {
+		case .notDetermined: return Self.notAsked
+		case .allowedAlways: return Self.granted
+		case .restricted, .denied: return Self.denied
+		@unknown default: return Self.unknown
+		}
+	}
+
+	private func requestBluetooth(_ id: UInt32) {
+		bluetoothWaiters.append(id)
+		if centralManager == nil {
+			centralManager = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+		}
+		bluetoothDeadline = Date().addingTimeInterval(600)
+		if bluetoothTimer == nil {
+			bluetoothTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+				self?.finishBluetoothIfReady()
+			}
+		}
+		finishBluetoothIfReady()
+	}
+
+	func centralManagerDidUpdateState(_ central: CBCentralManager) {
+		finishBluetoothIfReady()
+	}
+
+	private func finishBluetoothIfReady() {
+		guard !bluetoothWaiters.isEmpty else { return }
+		let st = bluetoothStatus()
+		let expired = bluetoothDeadline.map { Date() >= $0 } ?? false
+		guard st != Self.notAsked || expired else { return }
+		let waiters = bluetoothWaiters
+		bluetoothWaiters.removeAll()
+		bluetoothTimer?.invalidate()
+		bluetoothTimer = nil
+		bluetoothDeadline = nil
+		centralManager?.delegate = nil
+		centralManager = nil
+		for id in waiters {
+			report(id, st)
+		}
+	}
+
+	private func checkUsage(name: String, key: String) -> Bool {
+		if let value = Bundle.main.object(forInfoDictionaryKey: key) {
+			if let text = value as? String {
+				if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+					return true
+				}
+			} else {
+				return true
+			}
+		}
+		NSLog("nsgo: requesting %@ needs %@ in the app's Info.plist (nsgo.yaml's apple.info)", name, key)
+		return false
+	}
+
+	private func report(_ id: UInt32, _ status: UInt8) {
+		bridge?.permission(id, status)
+	}
+}
+
 // MARK: The tree
 
 /// Reader reads what Go's writer wrote: little-endian numbers and
@@ -208,6 +435,20 @@ enum Kind: UInt8 {
 	case view = 1, text, input, scroll, image, modal, canvas
 }
 
+/// StickyCell is one sticky view's effective main-axis travel in its scroll
+/// view (opStickyCells), matching driver.StickyCell.StickyShift.
+struct StickyCell: Equatable {
+	let cell: UInt32
+	let start: Double
+	let end: Double
+
+	func shift(at offset: Double) -> Double {
+		let travel = end - start
+		if travel.isNaN { return 0 }
+		return min(max(offset - start, min(travel, 0)), max(travel, 0))
+	}
+}
+
 /// Node is one view the engine mounted.
 @Observable final class Node: Identifiable {
 	let id: UInt32
@@ -218,6 +459,9 @@ enum Kind: UInt8 {
 	var frame = CGRect.zero
 	var opacity = 1.0
 	var hidden = false
+	/// leaving is set while a deleted view animates out on the host, so it
+	/// takes no touches, text input, scrolling or VoiceOver focus.
+	var leaving = false
 	/// clips says the children show only inside the box, rounded by radii
 	/// (top left, top right, bottom right, bottom left).
 	var clips = false
@@ -243,6 +487,13 @@ enum Kind: UInt8 {
 	var position = ScrollPosition()
 	/// offset is where the scroll view last reported it was, from where its content rests.
 	@ObservationIgnored var offset = CGPoint.zero
+	/// stickyCells are the sticky views pinned within this scroll view.
+	@ObservationIgnored var stickyCells: [StickyCell] = []
+
+	// Sticky placement on a pinned cell (opStickyCells).
+	var sticky = false
+	var stickyShift = CGPoint.zero
+	@ObservationIgnored weak var stickyOwner: Node?
 
 	// A text field's.
 	var text = ""
@@ -297,9 +548,16 @@ struct Alert: Identifiable {
 
 	@ObservationIgnored var nodes: [UInt32: Node] = [:]
 	@ObservationIgnored private var authSessions = AuthSessions()
+	@ObservationIgnored private var permissions = Permissions()
 	var root: Node?
 	var ticking = false
 	var alert: Alert?
+	/// crownMode is 0 when SwiftUI's ScrollViews own the Digital Crown, 1 for
+	/// continuous wheel/pan views, and 2 for detent value-turning views.
+	var crownMode: UInt8 = 0
+	/// focusedField is the host ID of the TextField/SecureField currently
+	/// holding SwiftUI keyboard focus, or 0 when none is focused.
+	var focusedField: UInt32 = 0
 	/// The surface's size and pixels a point, for snapshots.
 	@ObservationIgnored var size = CGSize.zero
 	@ObservationIgnored var scale = 2.0
@@ -307,7 +565,7 @@ struct Alert: Identifiable {
 	/// The ops Go writes, as watchos.go's op constants number them.
 	enum Op: UInt8 {
 		case create = 1, insert, remove, delete, frame, look, ink, redraw, scroll, scrollTo, input, focus, blur,
-			alert, root, lock, dismiss, cull, access, authSession
+			alert, root, lock, dismiss, cull, access, authSession, permission, stickyCells, retire, crown
 	}
 
 	func apply(_ r: Reader) {
@@ -333,7 +591,11 @@ struct Alert: Identifiable {
 				if let n = nodes[r.u32()] { detach(n) }
 			case .delete:
 				let id = r.u32()
-				if let n = nodes.removeValue(forKey: id) { detach(n) }
+				if focusedField == id { focusedField = 0 }
+				if let n = nodes.removeValue(forKey: id) {
+					clearSticky(n)
+					detach(n)
+				}
 			case .frame:
 				let id = r.u32(), f = r.rect()
 				if let n = nodes[id], n.frame != f { n.frame = f }
@@ -362,17 +624,22 @@ struct Alert: Identifiable {
 				let id = r.u32(), horizontal = r.u8() != 0, indicator = r.u8() != 0
 				let content = CGSize(width: r.f64(), height: r.f64())
 				guard let n = nodes[id] else { continue }
-				if n.horizontal != horizontal { n.horizontal = horizontal }
+				let axisChanged = n.horizontal != horizontal
+				if axisChanged { n.horizontal = horizontal }
 				if n.indicator != indicator { n.indicator = indicator }
 				if n.content != content { n.content = content }
+				if axisChanged && !n.stickyCells.isEmpty { pinSticky(n) }
 			case .scrollTo:
 				let id = r.u32(), x = r.f64(), y = r.f64(), animated = r.u8() != 0
 				guard let n = nodes[id] else { continue }
+				let pt = CGPoint(x: x, y: y)
 				// ScrollPosition measures a point from where the content rests, as Go does.
 				if animated {
-					withAnimation { n.position.scrollTo(point: CGPoint(x: x, y: y)) }
+					withAnimation { n.position.scrollTo(point: pt) }
 				} else {
-					n.position.scrollTo(point: CGPoint(x: x, y: y))
+					n.position.scrollTo(point: pt)
+					n.offset = pt
+					if !n.stickyCells.isEmpty { pinSticky(n) }
 				}
 			case .input:
 				let id = r.u32(), placeholder = r.string(), secure = r.u8() != 0, disabled = r.u8() != 0
@@ -383,9 +650,17 @@ struct Alert: Identifiable {
 				let text = r.string()
 				if n.text != text { n.text = text }
 			case .focus:
-				nodes[r.u32()]?.focused = true
+				let id = r.u32()
+				if let n = nodes[id] {
+					n.focused = true
+					if n.kind == .input { focusedField = id }
+				}
 			case .blur:
-				nodes[r.u32()]?.focused = false
+				let id = r.u32()
+				if let n = nodes[id] {
+					n.focused = false
+				}
+				if focusedField == id { focusedField = 0 }
 			case .alert:
 				let id = r.u32(), title = r.string(), message = r.string()
 				var actions: [(String, UInt8)] = []
@@ -419,7 +694,69 @@ struct Alert: Identifiable {
 				} else if command == 2 {
 					authSessions.cancel(id)
 				}
+			case .permission:
+				let id = r.u32(), kind = r.u8(), ask = r.u8() != 0
+				permissions.handle(id, kind: kind, ask: ask)
+			case .stickyCells:
+				let id = r.u32()
+				let count = Int(r.u32())
+				var cells: [StickyCell] = []
+				cells.reserveCapacity(count)
+				for _ in 0..<count {
+					cells.append(StickyCell(cell: r.u32(), start: r.f64(), end: r.f64()))
+				}
+				guard let n = nodes[id] else { continue }
+				setSticky(n, cells: cells)
+			case .retire:
+				let id = r.u32()
+				if focusedField == id { focusedField = 0 }
+				if let n = nodes[id] {
+					n.leaving = true
+					n.focused = false
+					n.locked = true
+				}
+			case .crown:
+				let mode = r.u8()
+				if crownMode != mode { crownMode = mode }
 			}
+		}
+	}
+
+	func setSticky(_ scroll: Node, cells: [StickyCell]) {
+		let nextIDs = Set(cells.map(\.cell))
+		for old in scroll.stickyCells where !nextIDs.contains(old.cell) {
+			if let cell = nodes[old.cell], cell.stickyOwner === scroll {
+				cell.stickyOwner = nil
+				if cell.sticky { cell.sticky = false }
+				if cell.stickyShift != .zero { cell.stickyShift = .zero }
+			}
+		}
+		scroll.stickyCells = cells
+		pinSticky(scroll)
+	}
+
+	func clearSticky(_ scroll: Node) {
+		guard !scroll.stickyCells.isEmpty else { return }
+		for old in scroll.stickyCells {
+			if let cell = nodes[old.cell], cell.stickyOwner === scroll {
+				cell.stickyOwner = nil
+				if cell.sticky { cell.sticky = false }
+				if cell.stickyShift != .zero { cell.stickyShift = .zero }
+			}
+		}
+		scroll.stickyCells = []
+	}
+
+	func pinSticky(_ scroll: Node) {
+		guard !scroll.stickyCells.isEmpty else { return }
+		let axis = scroll.horizontal ? scroll.offset.x : scroll.offset.y
+		for entry in scroll.stickyCells {
+			guard let cell = nodes[entry.cell] else { continue }
+			let d = entry.shift(at: axis)
+			let shift = scroll.horizontal ? CGPoint(x: d, y: 0) : CGPoint(x: 0, y: d)
+			cell.stickyOwner = scroll
+			if !cell.sticky { cell.sticky = true }
+			if cell.stickyShift != shift { cell.stickyShift = shift }
 		}
 	}
 
@@ -448,9 +785,10 @@ struct NodeView: View {
 		content
 			.modifier(NodeAccess(node: node))
 			.opacity(node.hidden ? 0 : node.opacity)
-			.allowsHitTesting(!node.hidden)
+			.allowsHitTesting(!node.hidden && !node.leaving)
 			.transformEffect(node.transform)
-			.offset(x: node.frame.minX, y: node.frame.minY)
+			.offset(x: node.frame.minX + node.stickyShift.x, y: node.frame.minY + node.stickyShift.y)
+			.zIndex(node.sticky ? 1 : 0)
 	}
 
 	@ViewBuilder var content: some View {
@@ -497,7 +835,7 @@ struct NodeAccess: ViewModifier {
 
 	@ViewBuilder func body(content: Content) -> some View {
 		if node.kind == .input {
-			content.accessibilityHidden(node.a11yHidden)
+			content.accessibilityHidden(node.a11yHidden || node.leaving)
 		} else if node.a11yElement {
 			content
 				.accessibilityElement(children: .ignore)
@@ -505,12 +843,12 @@ struct NodeAccess: ViewModifier {
 				.accessibilityHint(Text(verbatim: node.a11yHint))
 				.accessibilityValue(Text(verbatim: node.a11yValue))
 				.accessibilityAddTraits(node.swiftTraits)
-				.disabled(node.a11yDisabled)
-				.accessibilityHidden(node.a11yHidden)
+				.disabled(node.a11yDisabled || node.leaving)
+				.accessibilityHidden(node.a11yHidden || node.leaving)
 		} else {
 			content
 				.accessibilityAddTraits(node.swiftTraits)
-				.accessibilityHidden(node.a11yHidden)
+				.accessibilityHidden(node.a11yHidden || node.leaving)
 		}
 	}
 }
@@ -597,6 +935,7 @@ struct ScrollNode: View {
 		// A scroll view that starts within the top of the screen that is not safe extends up to the screen's edge and insets its content by as much, which leaves the content where Go put it: report where it is from there, as ScrollPosition measures it, so it rests at zero (#814).
 		.onScrollGeometryChange(for: CGPoint.self) { CGPoint(x: $0.contentOffset.x + $0.contentInsets.leading, y: $0.contentOffset.y + $0.contentInsets.top) } action: { _, at in
 			node.offset = at
+			Store.shared.pinSticky(node)
 			bridge?.scroll(node.id, at.x, at.y, 0)
 		}
 		.onScrollPhaseChange { _, phase in
@@ -629,18 +968,23 @@ struct FieldNode: View {
 				}
 			}
 			.focused($focus)
-			.disabled(node.disabled || node.a11yDisabled)
+			.disabled(node.disabled || node.a11yDisabled || node.leaving)
 			.accessibilityLabel(Text(verbatim: node.a11yLabel.isEmpty ? node.placeholder : node.a11yLabel))
 			.accessibilityHint(Text(verbatim: node.a11yHint))
 			.accessibilityValue(Text(verbatim: fieldValue))
 			.accessibilityAddTraits(node.swiftTraits)
-			.accessibilityHidden(node.a11yHidden)
+			.accessibilityHidden(node.a11yHidden || node.leaving)
 			.opacity(0.02)
 			.frame(width: node.frame.width, height: node.frame.height)
 			.onChange(of: node.text) { _, text in sendText(node.id, 0, text) }
 			.onSubmit { sendText(node.id, 1, node.text) }
 			.onChange(of: focus) { _, on in
 				node.focused = on
+				if on {
+					Store.shared.focusedField = node.id
+				} else if Store.shared.focusedField == node.id {
+					Store.shared.focusedField = 0
+				}
 				sendText(node.id, on ? 2 : 3, node.text)
 			}
 			.onChange(of: node.focused, initial: true) { _, on in
@@ -655,6 +999,51 @@ struct FieldNode: View {
 		if node.a11yValue.isEmpty { return node.text }
 		if node.text.isEmpty || node.a11yValue == node.text { return node.a11yValue }
 		return "\(node.text), \(node.a11yValue)"
+	}
+}
+
+/// CrownReceiver attaches SwiftUI's Digital Crown rotation modifier while Go
+/// has an active view that pans or turns a value, and unmounts when none is
+/// active so SwiftUI's ScrollView keeps native crown scrolling.
+struct CrownReceiver: View {
+	let mode: UInt8
+	@FocusState private var focused: Bool
+	@State private var value = 0.0
+	@State private var lastOffset = 0.0
+	@State private var active = false
+
+	var body: some View {
+		Color.clear
+			.frame(width: 1, height: 1)
+			.allowsHitTesting(false)
+			.accessibilityHidden(true)
+			.focusable(true)
+			.focused($focused)
+			.digitalCrownRotation($value, onChange: { event in
+				let delta = event.offset - lastOffset
+				lastOffset = event.offset
+				if !active {
+					active = true
+					bridge?.crown(0, delta, event.velocity)
+				} else if delta != 0 || event.velocity != 0 {
+					bridge?.crown(1, delta, event.velocity)
+				}
+			}, onIdle: {
+				if active {
+					active = false
+					bridge?.crown(2, 0, 0)
+				}
+			})
+			.onAppear { focused = true }
+			.onChange(of: mode) { _, _ in
+				if !focused { focused = true }
+			}
+			.onDisappear {
+				if active {
+					active = false
+					bridge?.crown(2, 0, 0)
+				}
+			}
 	}
 }
 
@@ -688,6 +1077,9 @@ struct Root: View {
 		GeometryReader { geo in
 			ZStack(alignment: .topLeading) {
 				if store.ticking { Ticker().frame(width: 0, height: 0) }
+				if store.crownMode != 0 && store.focusedField == 0 {
+					CrownReceiver(mode: store.crownMode)
+				}
 				if let root = store.root { NodeView(node: root) }
 			}
 			.frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)

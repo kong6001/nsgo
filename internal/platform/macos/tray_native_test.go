@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"slices"
 	"testing"
 	"time"
 
@@ -30,8 +31,12 @@ func TestTrayTitleAndClickBoundsNative(t *testing.T) {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
 		cmd.Env = append(os.Environ(), "NSGO_TEST_TRAY_PROCESS="+t.Name(), "HOME="+t.TempDir())
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("%v\n%s", err, out)
+		}
+		if bytes.Contains(out, []byte("--- SKIP: "+t.Name())) {
+			t.Skipf("%s", out)
 		}
 		return
 	}
@@ -47,6 +52,9 @@ func TestTrayTitleAndClickBoundsNative(t *testing.T) {
 	}
 	onMain(func() {
 		loadAppKit()
+		// An accessory app, as tray apps are, which the status bar may place.
+		const accessory = 1
+		nsApp().Send(sel("setActivationPolicy:"), accessory)
 		nsApp().Send(sel("finishLaunching"))
 		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
 		defer pool.Send(sel("drain"))
@@ -75,6 +83,18 @@ func TestTrayTitleAndClickBoundsNative(t *testing.T) {
 					tr.remove()
 				}
 			}()
+			// The menu bar may leave a test binary's status item unplaced, so it has no frame to check. The visibility test skips the same way.
+			shownDeadline := time.Now().Add(time.Second)
+			for !tr.shown() && time.Now().Before(shownDeadline) {
+				until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.01)
+				e := nsApp().Send(sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), ^uint64(0), until, apple.NSString("kCFRunLoopDefaultMode"), true)
+				if e != 0 {
+					nsApp().Send(sel("sendEvent:"), e)
+				}
+			}
+			if !tr.shown() {
+				t.Skip("the menu bar did not place the status item, as it may not for a test binary")
+			}
 			button := tr.item.Send(sel("button"))
 			clickedButton = button
 			var view objc.ID
@@ -136,6 +156,95 @@ func TestTrayTitleAndClickBoundsNative(t *testing.T) {
 				}
 			}
 			tr.remove()
+		}
+	})
+}
+
+// A status item reports whether the menu bar shows it, as its button window's occlusion says: hidden while the menu bar leaves it below the screen, as it may for a test binary, or once the item is hidden, and visible again as it shows. It skips when the menu bar never places the item, as the observer then has nothing to report.
+func TestTrayVisibleFollowsOcclusionNative(t *testing.T) {
+	// AppKit's launch and status-bar tracking own process state.
+	if os.Getenv("NSGO_TEST_TRAY_PROCESS") != t.Name() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		cmd.Env = append(os.Environ(), "NSGO_TEST_TRAY_PROCESS="+t.Name(), "HOME="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if bytes.Contains(out, []byte("--- SKIP: "+t.Name())) {
+			t.Skipf("%s", out)
+		}
+		t.Logf("%s", out)
+		return
+	}
+	onMain(func() {
+		loadAppKit()
+		// An accessory app, as tray apps are, which the status bar may place.
+		const accessory = 1
+		nsApp().Send(sel("setActivationPolicy:"), accessory)
+		nsApp().Send(sel("finishLaunching"))
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		var reports []bool
+		owner := &surface{}
+		owner.engine = engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+			Event: func(_ uint32, e driver.Event) {
+				if e.Kind == driver.EventTrayVisible && e.Count == 2863 {
+					reports = append(reports, e.Finished)
+				}
+			},
+		})
+		defer owner.engine.Close()
+		owner.applyTray(driver.TrayConfig{ID: 2863, Title: "NSGo 2863"})
+		tr := trays[2863]
+		defer func() {
+			if tr.item != 0 {
+				tr.remove()
+			}
+		}()
+		// pump runs the app's events until done holds or a second passes.
+		pump := func(done func() bool) bool {
+			deadline := time.Now().Add(time.Second)
+			for !done() && time.Now().Before(deadline) {
+				until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.01)
+				e := nsApp().Send(sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), ^uint64(0), until, apple.NSString("kCFRunLoopDefaultMode"), true)
+				if e != 0 {
+					nsApp().Send(sel("sendEvent:"), e)
+				}
+			}
+			return done()
+		}
+		// reported is the state the engine last heard, true until it hears otherwise.
+		reported := func() bool { return len(reports) == 0 || reports[len(reports)-1] }
+		follows := func() bool { return reported() == tr.shown() }
+		pump(tr.shown)
+		if !pump(follows) {
+			t.Fatalf("new status item: shown %v, reported %v", tr.shown(), reports)
+		}
+		// Only a placed item reports through the occlusion observer: an unplaced one is hidden from its first report on, which would hold every step below without it.
+		if !tr.shown() {
+			t.Skipf("the menu bar did not place the status item, so the occlusion observer was not exercised; reported %v", reports)
+		}
+		tr.item.Send(sel("setVisible:"), false)
+		if !pump(func() bool { return !reported() }) || tr.shown() {
+			t.Fatalf("hidden status item: shown %v, reported %v", tr.shown(), reports)
+		}
+		hidden := len(reports)
+		tr.item.Send(sel("setVisible:"), true)
+		// The menu bar may place the item again only for a moment, so what counts is that the observer reported it shown at all.
+		shownAgain := func() bool { return slices.Contains(reports[hidden:], true) }
+		if !pump(func() bool { return shownAgain() || tr.shown() }) {
+			t.Skipf("the menu bar did not place the status item again, so showing it again was not checked; reported %v", reports)
+		}
+		if !pump(shownAgain) {
+			t.Fatalf("status item shown again: shown %v, reported %v", tr.shown(), reports)
+		}
+		tr.remove()
+		n := len(reports)
+		pump(func() bool { return len(reports) > n })
+		if len(reports) != n {
+			t.Fatalf("a removed status item reported %v", reports[n:])
 		}
 	})
 }

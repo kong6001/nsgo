@@ -57,6 +57,52 @@ var _ surface = (*testSurface)(nil)
 	}
 }
 
+func TestCheckTargetGuardsRepositoryWithGoFix(t *testing.T) {
+	if testing.Short() {
+		t.Skip("cross-checks with go fix")
+	}
+	p := checkFixture(t)
+	writeFiles(t, p.Dir, map[string]string{
+		"go.mod": "module " + nsgoModule + "\n\ngo 1.27\n",
+		"main.go": `package fixture
+
+var AnyValue interface{}
+`,
+		"internal/dev/dev.go": "package dev\n",
+		"nsgotest/test.go":    "package nsgotest\n",
+		"internal/platform/linux/host.go": `//go:build linux && (nsgotest || nsgoautomation)
+
+package linux
+
+var HostOK = true
+`,
+	})
+	err := checkTargets(t.Context(), p, "linux_x64", 0)
+	if err == nil || !strings.Contains(err.Error(), "go fix:") || !strings.Contains(err.Error(), "any") {
+		t.Fatalf("unmodernized repository code passed the target check: %v", err)
+	}
+	if !strings.Contains(err.Error(), "with: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go fix ./...") {
+		t.Fatalf("the failure does not name the command that applies the fix: %v", err)
+	}
+	writeFiles(t, p.Dir, map[string]string{
+		"main.go": `package fixture
+
+var AnyValue any
+`,
+	})
+	if err := checkTargets(t.Context(), p, "linux_x64", 0); err != nil {
+		t.Fatalf("modernized repository code failed the target check: %v", err)
+	}
+}
+
+func TestFixCommand(t *testing.T) {
+	got := fixCommand([]string{"GOOS=ios", "CGO_CFLAGS=-isysroot /SDKs/iPhone OS.sdk"}, []string{"fix", "-tags", "a,b", "-diff", "-p", "4", "./..."})
+	want := `GOOS=ios 'CGO_CFLAGS=-isysroot /SDKs/iPhone OS.sdk' go fix -tags a,b ./...`
+	if got != want {
+		t.Fatalf("fixCommand = %s, want %s", got, want)
+	}
+}
+
 // missingXcode also exercises a Mac whose selected Xcode has no mobile SDKs. The go command remains real, so the tests verify cross-target vetting.
 func missingXcode(t *testing.T) {
 	checkXcrun(t, "echo 'Xcode SDK unavailable' >&2\nexit 1\n")
@@ -374,7 +420,7 @@ func TestCheckTargetsJobs(t *testing.T) {
 			t.Fatal(err)
 		}
 		most := 0
-		for _, field := range strings.Fields(string(data)) {
+		for field := range strings.FieldsSeq(string(data)) {
 			n, err := strconv.Atoi(field)
 			if err != nil {
 				t.Fatal(err)
@@ -442,4 +488,76 @@ func TestCheckLockOutlivesItsHolder(t *testing.T) {
 		t.Fatalf("a stale lock file held the check: %v", err)
 	}
 	unlock()
+}
+
+// nsgo check -target android_arm64 warns about a linked module whose nsgo-module.yaml targets lacks that target, and says nothing about a module without the file or when the target is listed (#2462).
+func TestCheckTargetWarnsOnUnsupportedLinkedModule(t *testing.T) {
+	if testing.Short() {
+		t.Skip("cross-vets a real package")
+	}
+	root := t.TempDir()
+	mediaDir := filepath.Join(root, "media")
+	plainDir := filepath.Join(root, "plain")
+	appDir := filepath.Join(root, "app")
+	writeFiles(t, mediaDir, map[string]string{
+		"go.mod":           "module example.com/media\n\ngo 1.26\n",
+		"nsgo-module.yaml": "version: 1\ntargets: [macos, windows_x64, ios]\n",
+		"player/player.go": "package player\n\nfunc Play() {}\n",
+	})
+	writeFiles(t, plainDir, map[string]string{
+		"go.mod":   "module example.com/plain\n\ngo 1.26\n",
+		"plain.go": "package plain\n\nfunc Hello() {}\n",
+	})
+	writeFiles(t, appDir, map[string]string{
+		"go.mod": `module example.com/app
+
+go 1.26
+
+require (
+	example.com/media v0.0.0
+	example.com/plain v0.0.0
+)
+
+replace (
+	example.com/media => ` + filepath.ToSlash(mediaDir) + `
+	example.com/plain => ` + filepath.ToSlash(plainDir) + `
+)
+`,
+		"main.go": `package app
+
+import (
+	"example.com/media/player"
+	"example.com/plain"
+)
+
+func Run() {
+	player.Play()
+	plain.Hello()
+}
+`,
+	})
+	p, err := loadOrDir(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureStderr(t, func() { err = check(t.Context(), p, "android_arm64", 0) })
+	if err != nil {
+		t.Fatalf("check -target android_arm64: %v\n%s", err, out)
+	}
+	want := "example.com/media does not list android_arm64 in nsgo-module.yaml targets"
+	if !strings.Contains(out, want) {
+		t.Errorf("check -target android_arm64 output lacks %q:\n%s", want, out)
+	}
+	if strings.Contains(out, "example.com/plain") {
+		t.Errorf("check -target android_arm64 warned about a module without nsgo-module.yaml:\n%s", out)
+	}
+
+	out = captureStderr(t, func() { err = check(t.Context(), p, "macos_arm64", 0) })
+	if err != nil {
+		t.Fatalf("check -target macos_arm64: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "warn") {
+		t.Errorf("check -target macos_arm64 emitted an unexpected warning:\n%s", out)
+	}
 }

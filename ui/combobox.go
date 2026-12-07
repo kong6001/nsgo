@@ -69,7 +69,7 @@ func (c Combobox[T]) Render(cx *core.Scope) core.Node {
 		},
 		Offset: 4, Margin: 8, Label: c.Label, TestID: c.TestID, Style: core.Style{Position: core.Relative, AlignItems: core.AlignCenter}.Merge(c.Style),
 		Field: func(in core.Input) core.Node {
-			in.Style = in.Style.Merge(core.Style{FlexGrow: 1, FlexShrink: 1, Padding: core.Edges{Left: 10, Right: 28}})
+			in.Style = in.Style.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Padding: core.Edges{Left: 10, Right: 28}})
 			return Input(in)
 		},
 		TriggerButton: Icon(lucide.ChevronDown, iconSize-2, ColorsOf(cx).Muted),
@@ -78,6 +78,6 @@ func (c Combobox[T]) Render(cx *core.Scope) core.Node {
 		PopupStyleFunc: popup, BackdropStyle: backdrop, ListStyle: core.Style{MaxHeight: core.Pt(320)}, Empty: emptyList(cx, empty),
 		ItemStyle: row, ItemStyleFunc: look, GroupStyle: group, GroupStyleFunc: groupLook,
 		RenderItem: func(e base.SelectEntry) core.Node {
-			return optionRow(cx, c.Options[e.Index], "")
+			return optionRow(cx, c.Options[e.Index], c.Options[e.Index].TestID)
 		}}
 }

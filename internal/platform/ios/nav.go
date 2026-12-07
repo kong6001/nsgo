@@ -3,10 +3,12 @@
 package ios
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strings"
 	"structs"
+	"time"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -32,6 +34,11 @@ type navBar struct {
 	edge            objc.ID // the swipe back's UIScreenEdgePanGestureRecognizer
 	slide           *slide  // the swipe back's, while it lasts
 	itemsSet        bool
+	styled          bool
+	styledCollapsed bool
+	// refit: the bar's items or title view may have changed its height, so
+	// layoutBar measures it again even at the same width.
+	refit bool
 	// collapsed: the large title went into the bar as the content
 	// scrolled under it.
 	collapsed bool
@@ -80,10 +87,12 @@ type titleWrapState struct {
 var (
 	classNavDelegate, classSheet, classTitleView objc.Class
 	navDelegate                                  objc.ID // one delegate for every bar
+	defaultBarAppearance                         objc.ID // shared default UINavigationBarAppearance
 	bars                                         = map[objc.ID]*view{}
 	sheets                                       = map[objc.ID]*view{}
 	titleWraps                                   = map[objc.ID]*titleWrapState{}
 	selEdgeSwipe                                 = sel("nsgoEdgeSwipe:")
+	selKeepRate                                  = sel("nsgoKeepRate:")
 	selHeaderItem                                = sel("nsgoHeaderItem:")
 )
 
@@ -215,6 +224,8 @@ func registerNav() {
 func navMethods() []objc.MethodDef {
 	return []objc.MethodDef{
 		{Cmd: selEdgeSwipe, Fn: edgeSwiped},
+		// A slide's display link only keeps the screen's rate up.
+		{Cmd: selKeepRate, Fn: func(objc.ID, objc.SEL, objc.ID) {}},
 		{Cmd: selHeaderItem, Fn: headerItemPressed},
 		{Cmd: sel("safeAreaInsetsDidChange"), Fn: func(self objc.ID, cmd objc.SEL) {
 			apple.Super(self, cmd)
@@ -248,27 +259,122 @@ func headerHeights() [2]driver.Points {
 	return [2]driver.Points{driver.Points(h), driver.Points(h + 52)}
 }
 
+// newNavBar allocates and configures a fresh UINavigationBar and its items.
+func (s *surface) newNavBar() *navBar {
+	b := &navBar{}
+	b.bar = objc.ID(apple.Msg(objc.ID(apple.Class("UINavigationBar")), selNew))
+	apple.Msg(b.bar, selSetDeleg, uintptr(navDelegate))
+	s.directTree(b.bar)
+	const flexibleWidth = 2
+	apple.Msg(b.bar, sel("setAutoresizingMask:"), flexibleWidth)
+	if apple.MsgBool(b.bar, sel("respondsToSelector:"), uintptr(sel("setPreferredBehavioralStyle:"))) {
+		const pad = 2
+		apple.Msg(b.bar, sel("setPreferredBehavioralStyle:"), pad)
+	}
+	// Outside a navigation controller the bar has no margins of its own.
+	b.bar.Send(sel("setLayoutMargins:"), edgeInsets{Left: 16, Right: 16})
+	b.item = objc.ID(apple.Msg(objc.ID(apple.Class("UINavigationItem")), selNew))
+	b.back = objc.ID(apple.Msg(objc.ID(apple.Class("UINavigationItem")), selNew))
+	return b
+}
+
+// warmNavBar creates one clean spare UINavigationBar and runs an initial hidden
+// layout pass inside the surface's window so UIKit instantiates the bar's
+// internal content subviews and backdrop off the push frame.
+func (s *surface) warmNavBar() {
+	if s.closed || s.spareBar != nil || s.native == 0 || s.uiWindow() == 0 || onTV() {
+		return
+	}
+	b := s.newNavBar()
+	b.item.Send(sel("setTitle:"), apple.NSString(" "))
+	b.back.Send(sel("setTitle:"), apple.NSString(" "))
+	b.item.Send(sel("setLeftItemsSupplementBackButton:"), true)
+	s.showLargeTitle(b)
+	array := objc.ID(apple.Class("NSMutableArray")).Send(selNew)
+	array.Send(sel("addObject:"), b.back)
+	array.Send(sel("addObject:"), b.item)
+	b.bar.Send(sel("setItems:animated:"), array, false)
+	array.Send(selRelease)
+	s.styleBar(b, &driver.ScreenConfig{})
+	w := objc.Send[apple.CGRect](s.native, selBounds).Size.Width
+	if w <= 0 {
+		w = 390
+	}
+	h := float64(s.headers[0])
+	if h <= 0 {
+		h = 44
+	}
+	b.bar.Send(selSetFrame, apple.Rect(0, 0, w, h))
+	b.bar.Send(selSetHidden, true)
+	apple.Msg(s.native, selAddSubview, uintptr(b.bar))
+	b.bar.Send(sel("layoutIfNeeded"))
+	b.bar.Send(selRemoveFromSuperview)
+	b.bar.Send(selSetHidden, false)
+	s.spareBar = b
+}
+
+const warmNavBarDelay = 50 * time.Millisecond
+
+// scheduleWarmNavBar prepares one spare UINavigationBar after a short delay so
+// warming runs after the current frame commits (off both the launch frame and
+// the push frame). If a slide transition is active when the timer fires,
+// warming is skipped and endSlide reschedules it once idle.
+func (s *surface) scheduleWarmNavBar() {
+	if s.spareBar != nil || s.warmBarTimer != nil || s.closed || onTV() {
+		return
+	}
+	gen := s.warmBarGen
+	s.warmBarTimer = time.AfterFunc(warmNavBarDelay, func() {
+		apple.OnMain(func() {
+			if s.closed || gen != s.warmBarGen {
+				return
+			}
+			s.warmBarTimer = nil
+			if len(s.slides) > 0 {
+				return
+			}
+			s.warmNavBar()
+		})
+	})
+}
+
+// releaseSpareBar cancels any pending pre-warm and releases any pre-warmed
+// spare navigation bar held by s.
+func (s *surface) releaseSpareBar() {
+	s.warmBarGen++
+	if s.warmBarTimer != nil {
+		s.warmBarTimer.Stop()
+		s.warmBarTimer = nil
+	}
+	if b := s.spareBar; b != nil {
+		s.spareBar = nil
+		b.bar.Send(selRelease)
+		b.item.Send(selRelease)
+		b.back.Send(selRelease)
+	}
+}
+
 // configureScreen applies screen v's header.
 func (s *surface) configureScreen(v *view, c *driver.ScreenConfig) {
 	b := v.bar
 	if b == nil {
-		b = &navBar{}
-		b.bar = objc.ID(apple.Class("UINavigationBar")).Send(selNew)
-		b.bar.Send(selSetDeleg, navDelegate)
-		s.directTree(b.bar)
-		const flexibleWidth = 2
-		b.bar.Send(sel("setAutoresizingMask:"), flexibleWidth)
-		if objc.Send[bool](b.bar, sel("respondsToSelector:"), sel("setPreferredBehavioralStyle:")) {
-			const pad = 2
-			b.bar.Send(sel("setPreferredBehavioralStyle:"), pad)
+		if s.spareBar != nil {
+			b = s.spareBar
+			s.spareBar = nil
+		} else {
+			b = s.newNavBar()
 		}
-		// Outside a navigation controller the bar has no margins of its own.
-		b.bar.Send(sel("setLayoutMargins:"), edgeInsets{Left: 16, Right: 16})
-		b.item = objc.ID(apple.Class("UINavigationItem")).Send(selNew)
-		b.back = objc.ID(apple.Class("UINavigationItem")).Send(selNew)
-		v.native.Send(selAddSubview, b.bar)
+		apple.Msg(v.native, selAddSubview, uintptr(b.bar))
 		bars[b.bar] = v
 		v.bar = b
+		s.scheduleWarmNavBar()
+		// Core already lays out a new screen using s.headers[0]/[1]; only
+		// dispatch EventScreenHeader if UIKit's measured bar height differs.
+		if c.LargeTitle {
+			b.reported = s.headers[1]
+		} else {
+			b.reported = s.headers[0]
+		}
 	}
 	old := b.config
 	b.config = *c
@@ -297,7 +403,8 @@ func (s *surface) configureScreen(v *view, c *driver.ScreenConfig) {
 		b.titleWidth = 0
 		b.item.Send(sel("setTitleView:"), wrap)
 	}
-	if !b.itemsSet || old.CanGoBack != c.CanGoBack {
+	// UIKit draws a shown bar's back button from the item under the top one as it was set, and does not follow a later change of that item's title: the items are set again when the label changes, as when the screen below is renamed in another language.
+	if !b.itemsSet || old.CanGoBack != c.CanGoBack || (c.CanGoBack && old.BackTitle != c.BackTitle) {
 		b.itemsSet = true
 		items := []objc.ID{b.item}
 		if c.CanGoBack {
@@ -310,17 +417,56 @@ func (s *surface) configureScreen(v *view, c *driver.ScreenConfig) {
 		b.bar.Send(sel("setItems:animated:"), array, false)
 		array.Send(selRelease)
 	}
+	// The items and title view set above may have made views UIKit gives
+	// no direction to, as an embedded surface sets no appearance proxy.
 	s.directTree(b.bar)
-	s.styleBar(b, c)
+	if !b.styled || b.styledCollapsed != b.collapsed || barStyleChanged(old, *c) {
+		s.styleBar(b, c)
+	}
+	b.refit = true
 	s.layoutBar(v)
 	v.native.Send(sel("bringSubviewToFront:"), b.bar)
 	s.setSwipeBack(v)
+}
+
+func fontEqual(a, b driver.Font) bool {
+	return a.Family == b.Family &&
+		a.Language == b.Language &&
+		a.Size == b.Size &&
+		a.Weight == b.Weight &&
+		a.Italic == b.Italic &&
+		a.Variant == b.Variant &&
+		maps.Equal(a.Axes, b.Axes) &&
+		maps.Equal(a.Features, b.Features)
+}
+
+func fontIsZero(f driver.Font) bool {
+	return f.Family == "" &&
+		f.Language == "" &&
+		f.Size == 0 &&
+		f.Weight == 0 &&
+		!f.Italic &&
+		f.Variant == 0 &&
+		len(f.Axes) == 0 &&
+		len(f.Features) == 0
+}
+
+func barStyleChanged(a, b driver.ScreenConfig) bool {
+	return a.TintColor != b.TintColor ||
+		a.HeaderTransparent != b.HeaderTransparent ||
+		a.LargeTitle != b.LargeTitle ||
+		a.Background != b.Background ||
+		a.TitleColor != b.TitleColor ||
+		!fontEqual(a.TitleFont, b.TitleFont) ||
+		!fontEqual(a.LargeTitleFont, b.LargeTitleFont)
 }
 
 // styleBar sets the bar's appearance from the header's colors, UIKit's
 // own where they are unset, as NSH's header_appearance. A large title has
 // no background until it collapses, as under a navigation controller.
 func (s *surface) styleBar(b *navBar, c *driver.ScreenConfig) {
+	b.styled = true
+	b.styledCollapsed = b.collapsed
 	tint := objc.ID(0)
 	if c.TintColor != 0 {
 		tint = uiColor(c.TintColor)
@@ -330,6 +476,18 @@ func (s *surface) styleBar(b *navBar, c *driver.ScreenConfig) {
 		// tvOS refuses UINavigationBarAppearance but takes the title's attributes on the bar. Without them the title is in the system appearance's color, which need not show on the app's own background; without a TitleColor it goes back to that default.
 		attrs := headerTitleAttributes(c.TitleColor, c.TitleFont, false)
 		b.bar.Send(sel("setTitleTextAttributes:"), attrs)
+		return
+	}
+	if !c.HeaderTransparent && !(c.LargeTitle && !b.collapsed) && c.Background == 0 && c.TitleColor == 0 && fontIsZero(c.TitleFont) && fontIsZero(c.LargeTitleFont) && c.TintColor == 0 {
+		if defaultBarAppearance == 0 {
+			const systemChromeMaterial = 10
+			defaultBarAppearance = objc.ID(apple.Class("UINavigationBarAppearance")).Send(selNew)
+			defaultBarAppearance.Send(sel("configureWithDefaultBackground"))
+			defaultBarAppearance.Send(sel("setBackgroundEffect:"), objc.ID(apple.Class("UIBlurEffect")).Send(sel("effectWithStyle:"), systemChromeMaterial))
+		}
+		b.bar.Send(sel("setStandardAppearance:"), defaultBarAppearance)
+		b.bar.Send(sel("setScrollEdgeAppearance:"), defaultBarAppearance)
+		b.bar.Send(sel("setCompactAppearance:"), defaultBarAppearance)
 		return
 	}
 	a := objc.ID(apple.Class("UINavigationBarAppearance")).Send(selNew)
@@ -385,7 +543,8 @@ func (s *surface) showLargeTitle(b *navBar) {
 func (s *surface) layoutBar(v *view) {
 	b := v.bar
 	w := objc.Send[apple.CGRect](v.native, selBounds).Size.Width
-	if w != b.barWidth {
+	widthChanged := w != b.barWidth
+	if widthChanged {
 		b.barWidth = w
 		if tw := titleWraps[b.titleWrap]; tw != nil {
 			if tw.fills {
@@ -395,7 +554,8 @@ func (s *surface) layoutBar(v *view) {
 			}
 		}
 	}
-	if !b.config.LargeTitle {
+	if !b.config.LargeTitle && (b.fit == 0 || widthChanged || b.refit) {
+		b.refit = false
 		if fit := objc.Send[apple.CGSize](b.bar, sel("sizeThatFits:"), apple.CGSize{Width: w}); fit.Height > 0 {
 			b.fit = driver.Points(fit.Height)
 		}
@@ -555,8 +715,8 @@ func (s *surface) symbolItems(v *view, c *driver.ScreenConfig) objc.ID {
 	class := objc.ID(apple.Class("UIBarButtonItem"))
 	array := objc.ID(apple.Class("NSMutableArray")).Send(selNew)
 	lines := strings.Split(c.RightSymbols, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		name, label, _ := strings.Cut(lines[i], "\t")
+	for i, line := range slices.Backward(lines) {
+		name, label, _ := strings.Cut(line, "\t")
 		image := objc.ID(apple.Class("UIImage")).Send(sel("systemImageNamed:"), apple.NSString(name))
 		const plain = 0
 		item := class.Send(selAlloc).Send(sel("initWithImage:style:target:action:"), image, plain, v.native, selHeaderItem)
@@ -793,6 +953,8 @@ type slide struct {
 	// fade crossfades the top screen in or out instead of moving it
 	// (ScreenFade).
 	fade bool
+	// link holds the screen at its full rate while the slide lasts.
+	link objc.ID
 }
 
 // stackChange is a stack whose screens a batch changes: the screen it
@@ -834,8 +996,8 @@ func (s *surface) touchStack(stack *view) {
 // topScreen returns the last screen of stack the core shows.
 func (s *surface) topScreen(stack *view) *view {
 	subs := apple.Subviews(stack.children())
-	for i := len(subs) - 1; i >= 0; i-- {
-		if v := views[subs[i]]; v != nil && v.bar != nil && !v.style.Hidden {
+	for _, sub := range slices.Backward(subs) {
+		if v := views[sub]; v != nil && v.bar != nil && !v.style.Hidden {
 			return v
 		}
 	}
@@ -1017,6 +1179,7 @@ func (s *surface) slideWidth(sl *slide) float64 {
 // startSlide puts the dimming view under the top screen of sl.
 func (s *surface) startSlide(sl *slide) {
 	s.slides[sl.stack] = sl
+	sl.link = s.fullRateLink(sl.stack.native, selKeepRate)
 	sl.dim = objc.ID(apple.Class("UIView")).Send(selNew)
 	sl.dim.Send(sel("setBackgroundColor:"), objc.ID(apple.Class("UIColor")).Send(sel("blackColor")))
 	sl.dim.Send(sel("setUserInteractionEnabled:"), false)
@@ -1050,23 +1213,25 @@ func (s *surface) animateSlide(sl *slide, from, to, seconds float64) {
 	tx.Send(sel("begin"))
 	done := objcblock.New(func(objc.Block) { s.endSlide(sl) })
 	tx.Send(sel("setCompletionBlock:"), done)
+	rate := s.screenRate()
 	if sl.fade {
 		// Off is transparent: the top screen fades in over the one below,
 		// or out of it.
-		slideLayer(top, "opacity", 1-from, 1-to, seconds, false)
+		slideLayer(top, "opacity", 1-from, 1-to, seconds, false, rate)
 	} else {
 		sl.dim.Send(sel("setAlpha:"), (1-to)*dimmed)
-		slideLayer(top, "transform.translation.x", from*w, to*w, seconds, true)
-		slideLayer(below, "transform.translation.x", -(1-from)*w*parallax, -(1-to)*w*parallax, seconds, true)
-		slideLayer(sl.dim, "opacity", (1-from)*dimmed, (1-to)*dimmed, seconds, false)
+		slideLayer(top, "transform.translation.x", from*w, to*w, seconds, true, rate)
+		slideLayer(below, "transform.translation.x", -(1-from)*w*parallax, -(1-to)*w*parallax, seconds, true, rate)
+		slideLayer(sl.dim, "opacity", (1-from)*dimmed, (1-to)*dimmed, seconds, false, rate)
 	}
 	tx.Send(sel("commit"))
 	done.Release()
 }
 
 // slideLayer animates key of view's layer from from to to, over its
-// value when additive, and holds the end until the slide ends.
-func slideLayer(view objc.ID, key string, from, to, seconds float64, additive bool) {
+// value when additive, at up to rate, the screen's highest refresh rate,
+// and holds the end until the slide ends.
+func slideLayer(view objc.ID, key string, from, to, seconds float64, additive bool, rate int) {
 	if view == 0 {
 		return
 	}
@@ -1081,6 +1246,7 @@ func slideLayer(view objc.ID, key string, from, to, seconds float64, additive bo
 		sel("functionWithControlPoints::::"), c.X1, c.Y1, c.X2, c.Y2))
 	anim.Send(sel("setFillMode:"), apple.NSString("forwards"))
 	anim.Send(sel("setRemovedOnCompletion:"), false)
+	apple.SetAnimationFrameRate(anim, rate)
 	view.Send(selLayer).Send(sel("addAnimation:forKey:"), anim, apple.NSString(slideKey))
 }
 
@@ -1091,6 +1257,7 @@ func (s *surface) endSlide(sl *slide) {
 		return
 	}
 	sl.ended = true
+	stopLink(sl.link)
 	if s.slides[sl.stack] == sl {
 		delete(s.slides, sl.stack)
 	}
@@ -1111,6 +1278,7 @@ func (s *surface) endSlide(sl *slide) {
 				v.native.Send(selSetHidden, v.style.Hidden)
 			}
 		}
+		s.scheduleWarmNavBar()
 		return
 	}
 	for _, v := range []*view{sl.top, sl.below} {
@@ -1126,6 +1294,7 @@ func (s *surface) endSlide(sl *slide) {
 	} else {
 		s.engine.Dispatch(driver.Event{Kind: driver.EventBackCancelled})
 	}
+	s.scheduleWarmNavBar()
 }
 
 // edgeSwiped follows a swipe back: the screen follows the finger over the
@@ -1276,8 +1445,7 @@ func (s *surface) orientations() uint {
 }
 
 func (s *surface) modalOrientations() uint {
-	for i := len(s.oriented) - 1; i >= 0; i-- {
-		v := s.oriented[i]
+	for _, v := range slices.Backward(s.oriented) {
 		if s.views[v.id] != v || (v.sheet == nil && !v.presented) || (v.sheet != nil && v.sheet.gone) {
 			continue
 		}
@@ -1364,7 +1532,7 @@ func (s *surface) barAnimation() int {
 
 // headerTitleAttributes preserves UIKit's own font unless the app overrides it.
 func headerTitleAttributes(color driver.Color, font driver.Font, large bool) objc.ID {
-	if color == 0 && font == (driver.Font{}) {
+	if color == 0 && font.IsZero() {
 		return 0
 	}
 	attrs := objc.ID(apple.Class("NSMutableDictionary")).Send(selNew)
@@ -1372,7 +1540,7 @@ func headerTitleAttributes(color driver.Color, font driver.Font, large bool) obj
 	if color != 0 {
 		attrs.Send(sel("setObject:forKey:"), uiColor(color), apple.Global(uikitPath, "NSForegroundColorAttributeName"))
 	}
-	if font != (driver.Font{}) {
+	if !font.IsZero() {
 		style, size, weight := "UIFontTextStyleHeadline", float64(17), driver.FontWeightSemibold
 		if large {
 			style, size, weight = "UIFontTextStyleLargeTitle", 34, driver.FontWeightBold

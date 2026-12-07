@@ -19,7 +19,7 @@ func TestEveryTargetHasABuildCase(t *testing.T) {
 			continue
 		}
 		label := strings.TrimSuffix(strings.TrimSpace(line), ":")
-		for _, part := range strings.Split(label[len("case "):], ",") {
+		for part := range strings.SplitSeq(label[len("case "):], ",") {
 			handled[strings.Trim(strings.TrimSpace(part), `"`)] = true
 		}
 	}
@@ -41,6 +41,9 @@ func TestEveryTargetHasABuildCase(t *testing.T) {
 			continue
 		}
 		if _, ok := miniProgramPlatformOf(name); ok {
+			continue
+		}
+		if _, ok := miniGamePlatformOf(name); ok {
 			continue
 		}
 		ok := false

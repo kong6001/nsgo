@@ -82,6 +82,8 @@ func init() {
 		}, "defaultValue?: SliderValue"),
 		custom("OnChange", sliderEvent("onChange"), "onChange?: (e: { value: SliderValue }) => void"),
 		custom("OnChangeEnd", sliderEvent("onChangeEnd"), "onChangeEnd?: (e: { value: SliderValue }) => void"))...)
+	Register("nsgo/base", map[string]core.Node{"Rating": base.Rating{}}, options(Event("OnChange", "value"),
+		custom("Star", ratingStar, "star?: (index: number, fill: () => number) => JSX.Element"))...)
 	Register("nsgo/base", map[string]core.Node{"NumberInput": base.NumberInput{}}, options(Event("OnChange", "value"), Event("OnSubmit", "value"))...)
 	Register("nsgo/base", map[string]core.Node{"OtpInput": base.OtpInput{}}, options(Event("OnChange", "value"), Event("OnComplete", "value"))...)
 	Register("nsgo/base", map[string]core.Node{"Tree": base.Tree{}}, options(Event("OnExpandedChange", "expanded"),
@@ -108,6 +110,20 @@ func init() {
 	// A theme restyles the whole window's scroll bars, not a sandbox's alone.
 	RegisterStatics("nsgo/base", "Scrollbar", map[string]any{"setTheme": base.SetScrollbarTheme})
 	Shape("SliderValue", `export type SliderValue = number | [number, number];`, func(base.SliderValue) map[string]any { return nil }, nil)
+}
+
+// ratingStar draws each star with the star prop, which reads its fill
+// through an accessor that follows the score.
+func ratingStar(p *props, v reflect.Value) {
+	if !p.has("star") {
+		return
+	}
+	r := p.r
+	v.Set(reflect.ValueOf(func(i int, fill func() float64) core.Node {
+		render := p.peek("star")
+		f := r.accessor(func() js.Value { return r.vm.ToValue(fill()) })
+		return r.region(func() js.Value { return r.call(render, r.vm.ToValue(i), f) })
+	}))
 }
 
 // sliderValue reads a number or [start, end].

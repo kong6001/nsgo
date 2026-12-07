@@ -4,10 +4,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"text/template"
 )
 
 // TestInitTemplates writes each template's app and runs its tests, Go's
@@ -62,6 +64,21 @@ func TestInitTemplates(t *testing.T) {
 	}
 }
 
+// TestInitTestsAssumeNoStartingCount keeps the scaffolding tests from
+// asserting a count a press changes, which a person using the app in a
+// target window makes wrong.
+func TestInitTestsAssumeNoStartingCount(t *testing.T) {
+	for name, tmpl := range map[string]*template.Template{"go": initTest, "tsx": initTSXTest} {
+		var b strings.Builder
+		if err := tmpl.Execute(&b, initData{Name: "My App"}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if regexp.MustCompile(`Pressed \d`).MatchString(b.String()) {
+			t.Errorf("%s test assumes a starting count:\n%s", name, b.String())
+		}
+	}
+}
+
 func TestDirAppName(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if err := os.Mkdir("my.app", 0o755); err != nil {
@@ -113,7 +130,7 @@ func TestBuiltByGo(t *testing.T) {
 func TestInitNextNamesTheCommand(t *testing.T) {
 	// A module that already requires NSGo and runs it as a tool, which init leaves as it is.
 	parent := t.TempDir()
-	writeFiles(t, parent, map[string]string{"go.mod": "module example.com/apps\n\ngo 1.27.3\n\nrequire github.com/nsgo-dev/nsgo v0.99.0\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n"})
+	writeFiles(t, parent, map[string]string{"go.mod": "module example.com/apps\n\ngo 1.27.4\n\nrequire github.com/nsgo-dev/nsgo v0.99.0\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n"})
 	installed := filepath.Join("/home/ada/.local/bin", "nsgo")
 	tool := filepath.Join("/home/ada/.cache/go-build", "ab", strings.Repeat("ab", 32)+"-d", "nsgo")
 	for i, c := range []struct {
@@ -149,7 +166,7 @@ var stubNSGo = map[string][]byte{
 	"cmd/nsgo/main.go":     []byte("package main\n\nfunc main() {}\n"),
 }
 
-const stubNSGoMod = "module github.com/nsgo-dev/nsgo\n\ngo 1.27.3\n"
+const stubNSGoMod = "module github.com/nsgo-dev/nsgo\n\ngo 1.27.4\n"
 
 // offlineInit has init require NSGo at version from the module proxy at proxy, offline, with a module cache of its own.
 func offlineInit(t *testing.T, version, proxy string) {
@@ -203,12 +220,12 @@ func TestInitWritesACompleteModule(t *testing.T) {
 // Inside a module, init adds only the require and tool lines it lacks, keeps a required version, and changes nothing else, tidying nothing (#2420).
 func TestInitAddsNSGoToTheEnclosingModule(t *testing.T) {
 	offlineInit(t, "v0.99.0", "off")
-	const head = "module example.com/apps\n\ngo 1.27.3\n\nrequire example.com/other v1.2.3 // a comment\n"
+	const head = "module example.com/apps\n\ngo 1.27.4\n\nrequire example.com/other v1.2.3 // a comment\n"
 	for _, c := range []struct{ name, before, after string }{
-		{"bare", head, "module example.com/apps\n\ngo 1.27.3\n\nrequire (\n\texample.com/other v1.2.3 // a comment\n\tgithub.com/nsgo-dev/nsgo v0.99.0\n)\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n"},
+		{"bare", head, "module example.com/apps\n\ngo 1.27.4\n\nrequire (\n\texample.com/other v1.2.3 // a comment\n\tgithub.com/nsgo-dev/nsgo v0.99.0\n)\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n"},
 		{"required", head + "\nrequire github.com/nsgo-dev/nsgo v0.98.0\n", head + "\nrequire github.com/nsgo-dev/nsgo v0.98.0\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n"},
 		{"complete", head + "\nrequire github.com/nsgo-dev/nsgo v0.98.0\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n", head + "\nrequire github.com/nsgo-dev/nsgo v0.98.0\n\ntool github.com/nsgo-dev/nsgo/cmd/nsgo\n"},
-		{"nsgo", "module github.com/nsgo-dev/nsgo\n\ngo 1.27.3\n", "module github.com/nsgo-dev/nsgo\n\ngo 1.27.3\n"},
+		{"nsgo", "module github.com/nsgo-dev/nsgo\n\ngo 1.27.4\n", "module github.com/nsgo-dev/nsgo\n\ngo 1.27.4\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			parent := t.TempDir()
@@ -239,12 +256,67 @@ func TestInitDevelopmentBuildPrintsGoGet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(filepath.Join(dir, "go.mod")); err != nil || string(got) != "module hello\n\ngo 1.27.3\n" {
+		if got, err := os.ReadFile(filepath.Join(dir, "go.mod")); err != nil || string(got) != "module hello\n\ngo 1.27.4\n" {
 			t.Errorf("version %q: go.mod = %q, %v", version, got, err)
 		}
 		if want := "go get github.com/nsgo-dev/nsgo && go get -tool github.com/nsgo-dev/nsgo/cmd/nsgo && nsgo dev"; !strings.Contains(out, want) {
 			t.Errorf("version %q printed\n%s\nwant %q", version, out, want)
 		}
+	}
+}
+
+// Every template writes a .gitignore for .nsgo/ and dist/, which nsgo writes into any app, and keeps one the directory already has, warning when it lacks either (#2830).
+func TestInitWritesGitignore(t *testing.T) {
+	offlineInit(t, "", "off")
+	t.Setenv("NSGO_DELEGATED", "1")
+	for _, kind := range templates {
+		t.Run(kind, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "hello")
+			if err := initApp(t.Context(), dir, "Hello", "", kind); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, ".gitignore")); err != nil || string(got) != ".nsgo/\ndist/\n" {
+				t.Errorf(".gitignore = %q, %v; want .nsgo/ and dist/", got, err)
+			}
+		})
+		for _, c := range []struct{ name, ignore, warning string }{
+			{"complete", "*.log\n/.nsgo\ndist\n", ""},
+			{"globbed", "**/.nsgo/\n/dist/*\n", ""},
+			{"globbed contents", ".nsgo/**\n**/dist/\n", ""},
+			{"partial", "*.log\n.nsgo/\n", "does not ignore dist/"},
+			{"unrelated", "*.log\n", "does not ignore .nsgo/ or dist/"},
+		} {
+			t.Run(kind+"/"+c.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeFiles(t, dir, map[string]string{".gitignore": c.ignore})
+				var err error
+				out := captureStderr(t, func() { err = initApp(t.Context(), dir, "Hello", "", kind) })
+				if err != nil {
+					t.Fatalf("init refused a directory with a .gitignore: %v", err)
+				}
+				if got, err := os.ReadFile(filepath.Join(dir, ".gitignore")); err != nil || string(got) != c.ignore {
+					t.Errorf(".gitignore = %q, %v; want it kept as %q", got, err, c.ignore)
+				}
+				if c.warning == "" && strings.Contains(out, "does not ignore") || c.warning != "" && !strings.Contains(out, c.warning) {
+					t.Errorf("init printed\n%s\nwant warning %q", out, c.warning)
+				}
+			})
+		}
+		// A .gitignore init cannot read, here a directory, only warns: failing would leave the app written and a rerun refused.
+		t.Run(kind+"/unreadable", func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".gitignore"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			out := captureStderr(t, func() { err = initApp(t.Context(), dir, "Hello", "", kind) })
+			if err != nil {
+				t.Fatalf("init failed over an unreadable .gitignore: %v", err)
+			}
+			if !strings.Contains(out, "could not be checked") {
+				t.Errorf("init printed\n%s\nwant a warning that the .gitignore could not be checked", out)
+			}
+		})
 	}
 }
 
@@ -266,7 +338,7 @@ func TestInitModuleTemplateCompletesItsModule(t *testing.T) {
 	addTemplateVersion(t, proxy, module, "v1.0.0", map[string][]byte{
 		"nsgo.yaml":   []byte("name: {{.Name}}\nid: {{.ID}}\nversion: 0.1.0\n"),
 		"main.go":     []byte("package main\n\nimport _ \"github.com/nsgo-dev/nsgo/core\"\n\nfunc main() {}\n"),
-		"go.mod.tmpl": []byte("module {{.Module}}\n\ngo 1.27.3\n\nrequire github.com/nsgo-dev/nsgo v0.98.0\n"),
+		"go.mod.tmpl": []byte("module {{.Module}}\n\ngo 1.27.4\n\nrequire github.com/nsgo-dev/nsgo v0.98.0\n"),
 	})
 	addNSGoVersion(t, proxy, "v0.98.0", stubNSGoMod, stubNSGo)
 	offlineInit(t, "v0.99.0", "file://"+filepath.ToSlash(proxy))

@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
 	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
@@ -72,6 +73,7 @@ func (t *testSurface) setHeld(state *[256]byte, vk uintptr) {
 var (
 	_ testhost.Surface        = (*testSurface)(nil)
 	_ testhost.KeyHoldSurface = (*testSurface)(nil)
+	_ testhost.PinchSurface   = (*testSurface)(nil)
 	_ testhost.WindowSurfaces = (*testSurface)(nil)
 	_ testhost.CloseWindow    = (*testSurface)(nil)
 )
@@ -306,6 +308,79 @@ func (t *testSurface) Drag(path []driver.Point) error {
 	}
 	t.send(hostLButtonUp, 0, at)
 	return nil
+}
+
+// Pinch drives the window's pinch gesture or zooming scroll view under at through scales.
+func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
+	if len(scales) == 0 {
+		return nil
+	}
+	var err error
+	t.scripted(func() {
+		w := t.w
+		root := w.view(w.root)
+		if root == nil {
+			err = fmt.Errorf("no native pinch view at %v", at)
+			return
+		}
+		pinchView := w.gestureView(at, driver.EventPinch)
+		var scrollView *view
+		under := scrollsAt(root, at, nil)
+		for _, u := range slices.Backward(under) {
+			if u.scroll.Zooms() && !u.scroll.NoPinchZoom {
+				scrollView = u
+				break
+			}
+		}
+		if scrollView != nil && (pinchView == nil || viewContains(pinchView, scrollView)) {
+			w.interruptScroll(scrollView)
+			focus := scrollView.surfacePoint(at)
+			base := scrollView.zoomScale()
+			for _, scale := range scales {
+				z := scrollView.zoomScale()
+				center := scrollbar.ContentAt(scrollView.offset, focus, z)
+				next := scrollbar.LimitZoom(&scrollView.scroll, base*float64(scale), false)
+				to := scrollbar.ClampZoomOffset(&scrollView.scroll, scrollView.frame.Size, scrollView.size, scrollbar.OffsetFor(center, focus, next), next)
+				if next != z || to != scrollView.offset {
+					scrollView.zoom = next
+					w.moveOffset(scrollView, to)
+				}
+			}
+			return
+		}
+		if pinchView == nil {
+			err = fmt.Errorf("no native pinch view at %v", at)
+			return
+		}
+		if w.wheelPinching != nil {
+			killTimer.Call(w.hwnd, pinchTimer)
+			w.wheelPinching = nil
+		}
+		g := &twoFinger{v: pinchView, kind: driver.EventPinch, at: at}
+		w.pinch = g
+		w.reportGesture(g, driver.GestureBegan, scales[0])
+		for _, scale := range scales[1:] {
+			if g.v.deleted {
+				break
+			}
+			g.lastTime = g.lastTime.Add(-driver.FrameInterval)
+			w.reportGesture(g, driver.GestureChanged, scale)
+		}
+		if !g.v.deleted {
+			w.reportGesture(g, driver.GestureEnded, scales[len(scales)-1])
+		}
+		w.pinch = nil
+	})
+	return err
+}
+
+func viewContains(ancestor, v *view) bool {
+	for cur := v; cur != nil; cur = cur.parent {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
 }
 
 // Scroll delivers a precise touchpad-style scroll gesture at at by delta (the scroll-offset change in points, opposite to content movement): it begins, moves at most 20 points every 16 ms, and ends without momentum, carrying exact point distances to both native scroll views and OnWheel.
@@ -612,15 +687,8 @@ func (t *testSurface) strokeCode(code, name string, down bool) error {
 	return err
 }
 
-// Back is Escape, twice in a field, whose first only leaves it.
-func (t *testSurface) Back() error {
-	var editing bool
-	t.onMain(func() { editing = t.w.focusedField() != nil })
-	if editing {
-		t.Key("escape")
-	}
-	return t.Key("escape")
-}
+// Back is Escape, which goes back from a field too.
+func (t *testSurface) Back() error { return t.Key("escape") }
 
 // Answer clicks the button at index of the alert the window draws, or presses Escape for -1, as a user would.
 func (t *testSurface) Answer(id uint32, index int) error {
@@ -676,13 +744,26 @@ func (t *testSurface) Answer(id uint32, index int) error {
 
 // Screenshot copies the window's client area as it composed it.
 func (t *testSurface) Screenshot() ([]byte, error) {
-	var img *image.RGBA
-	var err error
-	t.onMain(func() { img, err = captureClient(t.w.hwnd) })
-	if err != nil {
-		return nil, err
+	type capture struct {
+		img *image.RGBA
+		err error
 	}
-	return encodeCapture(img, nil)
+	// onMain stops waiting once the window closes, maybe while the capture still runs: it hands its result over rather than writing what this reads.
+	ch := make(chan capture, 1)
+	t.onMain(func() {
+		img, err := captureClient(t.w.hwnd)
+		ch <- capture{img, err}
+	})
+	var c capture
+	select {
+	case c = <-ch:
+	default:
+		return nil, testhost.ErrSurfaceClosed
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	return encodeCapture(c.img, nil)
 }
 
 func (t *testSurface) PointerDelta(dx, dy float64) {

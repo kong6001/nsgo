@@ -13,7 +13,9 @@ nsgo dev
 
 `dev` builds and opens the app for this machine, or for the target `nsgo.yaml`'s `dev.target` names. With hot reload enabled (the default), saving a Go file or an embedded file in a Go-only app rebuilds and restarts the app. When an import needs a module missing from `go.mod` or `go.sum`, `dev` runs `go mod tidy` first. Changes only to a TSX bundle's sources update the running app in place, keeping its state. The run ends with the app.
 
-On macOS and Windows, a native dev rebuild reopens the main view’s window at its last regular position and size within the current session. Windows also restores full screen. On Linux, GTK restores its regular size and requests its last full-screen mode. The window manager chooses the position.
+On macOS and Windows, a native dev rebuild reopens the main view’s window at its last regular position and size within the current session. Windows also restores full screen. On Linux, GTK restores its regular size and requests its last full-screen mode. The window manager chooses the position. On macOS, Go-only rebuilds update the `.app` executable in place and keep the previous window visible until the new process draws its first frame; editing `nsgo.yaml`, resources, icons, catalogs, companion commands or linked native libraries rebuilds the full bundle.
+
+Within a single `nsgo dev` session, `base.NewNav` automatically restores stacks of concrete JSON-serializable routes across Go restarts, and apps can preserve any JSON-serializable signal or state with `core.DevKeep(cx, key, sig)` or `core.DevKeepFunc(cx, key, read, restore)`. State lives only in the dev server for that run and is compiled out of release builds.
 
 `-target` runs it elsewhere, and `-device` picks the iPhone, Apple TV, Apple Watch, simulator or Android device by name, UDID or serial:
 
@@ -83,9 +85,9 @@ Check the fixtures you want to display together and choose a locale, theme, ligh
 
 Saving a file rebuilds the preview and keeps your selection and display settings. The `nsgopreview` tag excludes the fixtures from ordinary release builds. Use the same fixture in a tagged `_test.go` file with `nsgotest.Start(t, PreviewEmpty)` and run it with `GOFLAGS=-tags=nsgopreview nsgo test -target macos ./components` to take a native screenshot.
 
-After the main app's first install with `-target ios_simulator`, a Go-only rebuild replaces the installed executable and relaunches the app. Editing `nsgo.yaml`, packaged resources or the app icon triggers a reinstall.
+After the main app's first install with `-target ios_simulator`, a Go-only rebuild compiles and signs only the executable, replaces it in the installed simulator bundle and relaunches the app. Editing `nsgo.yaml`, packaged resources, translation catalogs, the app icon, the launch screen or Go-linked native frameworks triggers a full bundle build and reinstall.
 
-Use `nsgo dev -target android -android-host` for Android UI work with a shorter Go rebuild loop. The tool installs the native runtime once and runs Go on the development machine. Each Go rebuild reconnects to the same Activity over adb. Changes to packaged resources, precompiled classes, launcher icons or `nsgo.yaml` install the runtime APK again. The Go process uses the host's build constraints, files and networking. `Scope.DiskSpace` reports the volume containing the host's `DataDir`. Use the regular Android dev command to exercise `_android.go` files and on-device Go behavior.
+Use `nsgo dev -target android -android-host` for Android UI work with a shorter Go rebuild loop. The tool installs the native runtime once and runs Go on the development machine. Each Go rebuild reconnects to the same Activity over adb (relaunching it without reinstalling if dismissed). Changes to packaged resources, precompiled classes, launcher icons, launch screen images, translation catalogs or `nsgo.yaml` install the runtime APK again. The Go process uses the host's build constraints, files and networking. `Scope.DiskSpace` reports the volume containing the host's `DataDir`. Use the regular Android dev command to exercise `_android.go` files and on-device Go behavior.
 
 ## Errors
 
@@ -121,7 +123,8 @@ nsgo dev -devtools
 
 - **Elements**: the views in a tree. Each shows the component that built it, a link to its line in your editor, the selector a test finds it by, its classes, its bounds, its margin, border and padding as laid out, and the style it sets. Hovering a row draws its margin, padding and content in the app, as a browser's DevTools do, and **Pick** lets you press a view in any window, panel, sheet or embedded view to find it in the tree.
 - **State**: the signals your code made, under the components and computations that own them, with their values, memos' values, and how many computations read each. A value no computation reads changes nothing on screen. Strings, booleans and numbers can be edited, so you can try a state without a code change. Values NSGo made for itself are behind **NSGo's own**.
-- **Profiler**: each commit's time, split into your code before it, the commit with its layout, and applying it on the platform's main thread. It also shows the lines whose writes caused the commit, and opens on the computations it ran, the longest first. A second list names the computations that ran most in the last second, by the line that made them. Android's runtime applies batches in its own Java code, so Android commits have no platform time.
+- **Profiler**: each commit's time, split into your code before it, the commit with its layout, and applying it on the platform's main thread. It also shows the lines whose writes caused the commit, and opens on the computations it ran, the longest first, along with the signal-trigger links for that commit. A second list names the computations that ran most in the last second, by the line that made them. Android's runtime applies batches in its own Java code, so Android commits have no platform time.
+- **Causal**: two live tables for tracing reactive chains in `nsgodev` builds. **Signal triggers** links each signal write sequence, signal ID, generation and write line to the computations it scheduled and ran, with duration and coalesced retrigger count. **Scope disposals** lists recent scope disposals by reason (`dispose`, `rerun` or `cascade`), owner and root owner IDs, disposal call site and each executed cleanup (`window`, `panel`, `tray`, `overlay`, `audio-player`, `sound` or `cleanup`).
 - **Recorder**: what you press, type, clear and scroll in the app, written as an `nsgotest` test file to copy into a `_test.go` file. In Elements, **Assert shown** and **Assert text** add a check of the selected view. A text check holds the text in the language the app showed it in, so record with the language your tests run in.
 - **Highlight updates** outlines each view a commit changes, as `-highlight` does.
 - **Layout** shows and hides the [layout audit](#layout) on the device, as `-layout` starts it.
@@ -200,6 +203,8 @@ nsgo dev -release -fps
 
 `-fps` shows the performance monitor over the app on macOS, iOS, Windows, Linux, Android and the web. It measures frames and commits, and Android also shows native text round-trip time. Dev builds carry the dev client; measure with `-release`, which builds as `nsgo build` does.
 
+To measure cold startup, read `core.ProcessStart()` even before `nsgo.Run`, and subtract it from the wall-clock time of a milestone such as the first interactive frame. The reading stays fixed: it is the OS process launch on macOS, iOS, Windows and Linux, the Java host launch on Android, and the page's time origin on the web, before WebAssembly loads. Check `IsZero()` before measuring: unsupported targets or an unavailable launch timestamp return zero.
+
 ## Languages and appearance
 
 ```sh
@@ -228,6 +233,21 @@ Other clients take the same command, `go` with the arguments `tool nsgo mcp`, ru
 
 The agent acts on the app's real data, as `dev` runs it. Only `dev -automation` builds carry it, and only tools on this machine holding the token in `.nsgo/automation.yaml`, which only you can read, reach it.
 
+### Record a test
+
+Each step an agent takes answers the [test](testing.md#a-test) line it equals, such as `app.Press("id:add")`, with a `view:` reference replaced by the most stable selector naming that view alone: its test ID, its role and name, its label, then its whole text, or its place among a selector's matches, which the answer notes. To keep a flow the agent explored as a regression test, it calls `record` on the app's first screen, takes the steps, then `export`, here with `file`:
+
+```go
+func TestRecorded(t *testing.T) {
+	app := nsgotest.StartApp(t, App, nsgotest.Size(1280, 800), nsgotest.PendingAlerts())
+	app.Press("id:add")
+	app.Type("id:name", "Ada")
+	app.WaitFor(`text:"Hello, Ada"`, 5*time.Second)
+}
+```
+
+`export` writes the file beside the main package when given a name ending in `_test.go`, and `go tool nsgo test` replays it headless or with `-target`, with no agent. The test starts the app at the main window's size and, when the platform reported one, in the locale the app ran in (`nsgotest.Locale`), so text selectors match the same text. Between steps the test advances its clock (`app.Advance`) by as long as the live app ran while the agent chose its next step, so what the app's timers showed in that time shows in the test too. A `find` asserts only that what it found exists, and a `wait` waits as it did. The test starts the app afresh, with empty storage, so record from the first screen, after `reload` if the app has moved on; `export` says when the app restarted while recording, and lists what a step could not keep.
+
 ### App-defined MCP tools
 
 Call `automation.Register` from a Go app or library on the engine goroutine. For example, this function gives agents the ID of the scene currently shown.
@@ -253,7 +273,7 @@ func registerSceneTool(cx *core.Scope, sceneID *core.Signal[string]) error {
 }
 ```
 
-The name must be unique on the app's graph and distinct from the built-in names. `nsgo mcp` lists the tool until the scope is cleaned up. Set exactly one of `Handler` and `Start`. Both run on the engine goroutine, so they can read or set signals. Both receive a JSON object and check the arguments they need. `Handler` returns a JSON-encodable value or an error directly; it must not block waiting for `Scope.Post`, `audio.LoadSound` or other work that calls back on the engine goroutine.
+The name must be unique on the app's graph and distinct from the built-in tools' names, `record` and `export` among them. `nsgo mcp` lists the tool until the scope is cleaned up. Set exactly one of `Handler` and `Start`. Both run on the engine goroutine, so they can read or set signals. Both receive a JSON object and check the arguments they need. `Handler` returns a JSON-encodable value or an error directly; it must not block waiting for `Scope.Post`, `audio.LoadSound` or other work that calls back on the engine goroutine.
 
 For a deferred result, use `Start` instead. Start the work, return without waiting, and call `reply` once when the result is ready. For example, replace the `Handler` above with:
 

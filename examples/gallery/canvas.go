@@ -502,7 +502,7 @@ func clock(cx *core.Scope) core.Node {
 	return Card{Title: tr.CanvasTransforms(), Description: tr.CanvasTranslateRotateSaveRestore(), Children: []core.Node{
 		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 16}, Children: []core.Node{
 			core.Canvas{Style: core.Style{Width: core.Pt(150), Height: core.Pt(150)}, Draw: draw, Label: tr.CanvasClock()},
-			core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, Gap: 8}, Children: []core.Node{
+			core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Gap: 8}, Children: []core.Node{
 				Caption{Label: tr.CanvasTicks(), Note: label(tr.Canvas60Rotations())}, Caption{Label: tr.CanvasHands(), Note: label(tr.CanvasSaveRestore())}, Caption{Label: tr.CanvasSecondHand(), Note: label(tr.CanvasALoop())},
 			}},
 		}},
@@ -656,14 +656,14 @@ func hitTests(cx *core.Scope) core.Node {
 	selected := core.NewSignal(cx, -1)
 	var last *core.Drawing
 	shapes := make([]*core.Path, len(values))
-	lineC, accentC := colors.Raised, colors.Accent
+	barC, accentC := colors.Track, colors.Accent
 	draw := func(d *core.Drawing, size core.Size) {
 		w, h := float32(size.Width), float32(size.Height)
 		slot := w / float32(len(values))
 		for i, v := range values {
 			x, bh := float32(i)*slot+slot*0.15, v*(h-24)
 			shapes[i] = new(core.Path).RoundRect(x, h-12-bh, slot*0.7, bh, 6)
-			fillC := lineC
+			fillC := barC
 			if selected.Get() == i {
 				fillC = accentC
 			}
@@ -696,5 +696,5 @@ func hitTests(cx *core.Scope) core.Node {
 // canvasDemo is core.Canvas: a 2D context recorded on the engine and
 // played by the platform, its arguments bound to animated values.
 func canvasDemo(cx *core.Scope) core.Node {
-	return demoPage(cx, pageProps{columns: 3}, dial, areaChart, ridgeline, dotMatrix, dumbbell, clock, paths, compositing, sketch, hitTests)
+	return demoPage(cx, pageProps{columns: 3}, dial, areaChart, ridgeline, dotMatrix, dumbbell, clock, paths, measuring, compositing, sketch, hitTests)
 }

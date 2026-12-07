@@ -18,6 +18,7 @@ type shaderOps struct {
 	shadeLater      func(*surface, *view)
 	changedShaders  func(*surface)
 	drawShaders     func(*surface)
+	drawEffects     func(*surface)
 	draw            func(*surface, *view)
 	staleEffects    func(*surface)
 	release         func(*surface, *view)
@@ -30,6 +31,7 @@ type canvasOps struct {
 	refreshScale     func(*surface, js.Value)
 	offscreenCanvas  func(*surface, *driver.OffscreenCanvas, *view) (js.Value, float64, bool)
 	releaseOffscreen func(*surface, uint64)
+	renderDrawing    func(*surface, uint32, *driver.RenderDrawingRequest)
 }
 
 type videoOps struct {
@@ -53,13 +55,35 @@ type nativeOps struct {
 	close          func(*view)
 }
 
+type gpuOps struct {
+	create      func(*surface, *view)
+	configure   func(*surface, *view, driver.GPUViewConfig)
+	resize      func(*surface, *view)
+	initPending func(*surface)
+	release     func(*gpuView)
+}
+
 var (
 	shaders  atomic.Pointer[shaderOps]
 	canvases atomic.Pointer[canvasOps]
 	videos   atomic.Pointer[videoOps]
 	webViews atomic.Pointer[webViewOps]
 	natives  atomic.Pointer[nativeOps]
+	gpus     atomic.Pointer[gpuOps]
 )
+
+func (*surface) EnableGPU() {
+	if gpus.Load() != nil {
+		return
+	}
+	gpus.Store(&gpuOps{
+		create:      (*surface).createGPU,
+		configure:   (*surface).configureGPU,
+		resize:      (*surface).resizeGPU,
+		initPending: (*surface).initPendingGPUs,
+		release:     (*gpuView).release,
+	})
+}
 
 func (*surface) EnableShaders() {
 	if shaders.Load() != nil {
@@ -73,6 +97,7 @@ func (*surface) EnableShaders() {
 		shadeLater:      (*surface).shadeLater,
 		changedShaders:  (*surface).changedShaders,
 		drawShaders:     (*surface).drawShaders,
+		drawEffects:     (*surface).drawEffects,
 		draw:            (*surface).drawShader,
 		staleEffects:    (*surface).staleEffects,
 		release: func(s *surface, v *view) {
@@ -95,6 +120,7 @@ func (*surface) EnableCanvas() {
 		refreshScale:     (*surface).refreshCanvasScale,
 		offscreenCanvas:  (*surface).offscreenCanvas,
 		releaseOffscreen: (*surface).releaseOffscreen,
+		renderDrawing:    (*surface).renderDrawing,
 	})
 }
 
@@ -128,7 +154,7 @@ func (*surface) EnableWebView() {
 		command: (*surface).webCommand,
 		close: func(v *view) {
 			if v.web != nil {
-				v.web.closePort()
+				v.web.close()
 			}
 		},
 	})

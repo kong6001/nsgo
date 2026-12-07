@@ -68,9 +68,9 @@ func nativeFixture(t *testing.T, target, name string, data []byte) *project {
 		t.Fatal(err)
 	}
 	writeFiles(t, dir, map[string]string{
-		"app/go.mod":                "module example.com/app\ngo 1.27.3\nrequire example.com/native v0.0.0\nreplace example.com/native => ../dep\n",
+		"app/go.mod":                "module example.com/app\ngo 1.27.4\nrequire example.com/native v0.0.0\nreplace example.com/native => ../dep\n",
 		"app/main.go":               "package main\nimport _ \"example.com/native\"\nfunc main() {}\n",
-		"dep/go.mod":                "module example.com/native\ngo 1.27.3\n",
+		"dep/go.mod":                "module example.com/native\ngo 1.27.4\n",
 		"dep/native.go":             "package native\n",
 		"dep/LICENSE":               string(license),
 		"dep/legal/native.txt":      string(license),
@@ -86,13 +86,13 @@ func TestPackageNativesFollowBuildTagsAndLicenses(t *testing.T) {
 	os.WriteFile(main, []byte("package main\nfunc main() {}\n"), 0o644)
 	os.WriteFile(filepath.Join(p.Dir, "native.go"), []byte("//go:build nativeextra\n\npackage main\nimport _ \"example.com/native\"\n"), 0o644)
 	env := []string{"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0"}
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_x64", env, nil, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_x64", env, nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.nativeLibraries["linux_x64"]) != 0 {
 		t.Fatal("excluded package shipped native libraries")
 	}
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_x64", env, []string{"nativeextra"}, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_x64", env, []string{"nativeextra"}, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.nativeLibraries["linux_x64"]) != 1 || !strings.Contains(p.thirdPartyNotices, "native library libfixture.so.1") || !strings.Contains(p.thirdPartyNotices, "legal/native.txt") || strings.Contains(p.thirdPartyNotices, filepath.Dir(p.Dir)) {
@@ -104,11 +104,11 @@ func TestPackageNativesFollowBuildTagsAndLicenses(t *testing.T) {
 	}
 	os.WriteFile(filepath.Join(filepath.Dir(p.Dir), "dep/legal/native.txt"), license, 0o644)
 	p.Licenses.Copyleft = "error"
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_x64", env, []string{"nativeextra"}, nil, ""); err == nil || !strings.Contains(err.Error(), "copyleft") {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_x64", env, []string{"nativeextra"}, nil, ""); err == nil || !strings.Contains(err.Error(), "copyleft") {
 		t.Fatalf("native license bypassed policy: %v", err)
 	}
 	p.Licenses.Allow = []string{"example.com/native"}
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_x64", env, []string{"nativeextra"}, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_x64", env, []string{"nativeextra"}, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -163,7 +163,7 @@ func TestPackageNativesLinuxPackageDependencies(t *testing.T) {
 	none := "version: 2\nlibraries:\n  linux_x64: []\n  linux_arm64: []\n"
 	media := "version: 2\nlibraries:\n  linux_x64:\n    - name: libfixture.so.1\n      path: lib/libfixture.so.1\n      sha256: " + nativeDigest(library) + "\n      licenses: [LICENSE]\n  linux_arm64: []\n"
 	files := map[string]string{
-		"app/go.mod":                "module example.com/app\ngo 1.27.3\nrequire (\n\texample.com/media v0.0.0\n\texample.com/neon v0.0.0\n\texample.com/sound v0.0.0\n\texample.com/tagged v0.0.0\n)\nreplace (\n\texample.com/media => ../media\n\texample.com/neon => ../neon\n\texample.com/sound => ../sound\n\texample.com/tagged => ../tagged\n)\n",
+		"app/go.mod":                "module example.com/app\ngo 1.27.4\nrequire (\n\texample.com/media v0.0.0\n\texample.com/neon v0.0.0\n\texample.com/sound v0.0.0\n\texample.com/tagged v0.0.0\n)\nreplace (\n\texample.com/media => ../media\n\texample.com/neon => ../neon\n\texample.com/sound => ../sound\n\texample.com/tagged => ../tagged\n)\n",
 		"app/main.go":               "package main\nimport (\n\t_ \"example.com/media\"\n\t_ \"example.com/sound\"\n)\nfunc main() {}\n",
 		"app/neon_arm64.go":         "package main\nimport _ \"example.com/neon\"\n",
 		"app/tagged.go":             "//go:build nativeextra\n\npackage main\nimport _ \"example.com/tagged\"\n",
@@ -181,7 +181,7 @@ func TestPackageNativesLinuxPackageDependencies(t *testing.T) {
 			"  linux_arm64:\n    depends:\n      deb: [libtagged1]\n      arch: [tagged]\n",
 	}
 	for _, name := range []string{"media", "neon", "sound", "tagged"} {
-		files[name+"/go.mod"] = "module example.com/" + name + "\ngo 1.27.3\n"
+		files[name+"/go.mod"] = "module example.com/" + name + "\ngo 1.27.4\n"
 		files[name+"/"+name+".go"] = "package " + name + "\n"
 		files[name+"/LICENSE"] = string(license)
 	}
@@ -259,7 +259,7 @@ func linuxPackageDependencies(t *testing.T, deb, pkg string) [4]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(tarFiles(t, arMembers(t, data)["control.tar.gz"])["./control"], "\n") {
+	for line := range strings.SplitSeq(tarFiles(t, arMembers(t, data)["control.tar.gz"])["./control"], "\n") {
 		if value, ok := strings.CutPrefix(line, "Depends: "); ok {
 			fields[0] = value
 		} else if value, ok := strings.CutPrefix(line, "Recommends: "); ok {
@@ -270,7 +270,7 @@ func linuxPackageDependencies(t *testing.T, deb, pkg string) [4]string {
 		t.Fatal(err)
 	}
 	var depend, optdepend []string
-	for _, line := range strings.Split(tarFiles(t, data)[".PKGINFO"], "\n") {
+	for line := range strings.SplitSeq(tarFiles(t, data)[".PKGINFO"], "\n") {
 		if value, ok := strings.CutPrefix(line, "depend = "); ok {
 			depend = append(depend, value)
 		} else if value, ok := strings.CutPrefix(line, "optdepend = "); ok {
@@ -332,13 +332,11 @@ func TestPackageNativesCacheAndCorruption(t *testing.T) {
 	cache := t.TempDir()
 	var group sync.WaitGroup
 	for range 6 {
-		group.Add(1)
-		go func() {
-			defer group.Done()
+		group.Go(func() {
 			if _, err := library.fetch(t.Context(), cache); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	group.Wait()
 	if requests.Load() != 1 {
@@ -416,7 +414,7 @@ func TestPackageNativesArchitectureAndCollisions(t *testing.T) {
 		}
 	}
 	p := nativeFixture(t, "linux_x64", "libfixture.so", nativeELF(false))
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_x64", []string{"GOOS=linux", "GOARCH=amd64"}, nil, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_x64", []string{"GOOS=linux", "GOARCH=amd64"}, nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := t.TempDir()
@@ -448,7 +446,7 @@ func TestPackageNativesMissingUniversalSlice(t *testing.T) {
 func TestPackageNativesSignBeforeMacBundle(t *testing.T) {
 	p := nativeFixture(t, "macos_arm64", "libfixture.dylib", nativeMachO(true))
 	app := filepath.Join(t.TempDir(), "Fixture.app")
-	if _, err := p.licenseNoticesFile(t.Context(), "macos_arm64", []string{"GOOS=darwin", "GOARCH=arm64"}, nil, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "macos_arm64", []string{"GOOS=darwin", "GOARCH=arm64"}, nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.addNativeLibraries(t.Context(), "macos_arm64", filepath.Join(app, "Contents/Frameworks")); err != nil {
@@ -510,7 +508,7 @@ func TestPackageNativesOverlayAndDevDiscovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "native.go")
 	os.WriteFile(path, []byte("package main\nimport _ \"example.com/native\"\n"), 0o644)
 	p.packageLicenses = false
-	if _, err := p.buildOverlay(t.Context(), "linux_x64", []string{"GOOS=linux", "GOARCH=amd64"}, nil, nil, map[string]string{"zz_native.go": path}); err != nil {
+	if _, _, err := p.buildOverlay(t.Context(), "linux_x64", []string{"GOOS=linux", "GOARCH=amd64"}, nil, nil, map[string]string{"zz_native.go": path}); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.nativeLibraries["linux_x64"]) != 1 {
@@ -533,7 +531,7 @@ func TestPackageNativesVendoredAssets(t *testing.T) {
 	if err := os.Rename(dep, dep+"-unused"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_x64", []string{"GOOS=linux", "GOARCH=amd64"}, nil, []string{"-mod=vendor"}, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_x64", []string{"GOOS=linux", "GOARCH=amd64"}, nil, []string{"-mod=vendor"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := t.TempDir()
@@ -547,13 +545,13 @@ func TestPackageNativesVendoredAssets(t *testing.T) {
 
 func TestPackageNativesRequireExplicitArchitecture(t *testing.T) {
 	p := nativeFixture(t, "linux_x64", "libfixture.so", nativeELF(false))
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_arm64", []string{"GOOS=linux", "GOARCH=arm64"}, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "no linux_arm64 entry") {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_arm64", []string{"GOOS=linux", "GOARCH=arm64"}, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "no linux_arm64 entry") {
 		t.Fatalf("missing target: %v", err)
 	}
 	dep := filepath.Join(filepath.Dir(p.Dir), "dep", nativeManifestName)
 	data, _ := os.ReadFile(dep)
 	os.WriteFile(dep, append(data, []byte("  linux_arm64: []\n")...), 0o644)
-	if _, err := p.licenseNoticesFile(t.Context(), "linux_arm64", []string{"GOOS=linux", "GOARCH=arm64"}, nil, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "linux_arm64", []string{"GOOS=linux", "GOARCH=arm64"}, nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 }

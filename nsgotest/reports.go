@@ -16,11 +16,33 @@ import (
 // The platform's reports: what a platform tells the app about its media,
 // menus, modals and gestures, sent as the platform sends them.
 
-// selector matches, as a screen reader would: an action the view offers,
-// or ActionActivate on a pressable view without it, which presses it.
+// AccessibilityAction performs the accessibility action named name on what
+// selector matches, as a screen reader would: an action the view or canvas
+// node offers, or ActionActivate on a pressable view without it, which presses it.
 func (a *App) AccessibilityAction(selector, name string) {
 	a.t.Helper()
 	v := a.Find(selector)
+	if v.Node != nil {
+		if v.Node.Disabled {
+			a.t.Fatalf("nsgotest: %q is disabled", selector)
+		}
+		canvas := v.Parent
+		switch {
+		case canvas != nil && canvas.Events.Has(driver.EventAccessibilityAction) && v.Node.HasAction(name):
+			a.dispatch(driver.Event{
+				Kind:       driver.EventAccessibilityAction,
+				ID:         canvas.ID,
+				Text:       name,
+				CanvasNode: v.Node.NodeID(),
+			})
+		case name == driver.ActionActivate && canvas != nil && canvas.Events.Has(driver.EventPress):
+			at, page := v.center()
+			a.dispatch(driver.Event{Kind: driver.EventPress, ID: canvas.ID, Point: at, Page: page, Count: 1})
+		default:
+			a.t.Fatalf("nsgotest: %q offers no %q action", selector, name)
+		}
+		return
+	}
 	switch {
 	case v.Props.HasAction(name) && v.Events.Has(driver.EventAccessibilityAction):
 		a.dispatch(driver.Event{Kind: driver.EventAccessibilityAction, ID: v.ID, Text: name})
@@ -256,6 +278,30 @@ func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core
 	if a.target != nil {
 		a.t.Skip("nsgotest: ClickTray runs headless only until a tray test-host surface is available")
 	}
+	id := a.trayID(selector)
+	var data any
+	if len(bounds) == 1 {
+		data = bounds[0]
+	}
+	index := 0
+	if button == core.MouseButtonRight {
+		index = 1
+	}
+	a.dispatch(driver.Event{Kind: driver.EventTray, Count: id, Index: index, Data: data})
+}
+
+// SetTrayVisible reports that a tray icon can or cannot be seen, as macOS reports an icon its menu bar has no room for, such as one behind a MacBook's notch, so a test can check what the app shows in its place: Tray.Visible follows. selector picks the icon as ClickTray's does. Icons are visible until a test says otherwise.
+func (a *App) SetTrayVisible(selector string, visible bool) {
+	a.t.Helper()
+	if a.target != nil {
+		a.t.Skip("nsgotest: SetTrayVisible runs headless only until a tray test-host surface is available")
+	}
+	a.dispatch(driver.Event{Kind: driver.EventTrayVisible, Count: a.trayID(selector), Finished: visible})
+}
+
+// trayID finds the open tray icon selector names, index:N in the order icons were opened or title:Title, and fails the test unless exactly one matches.
+func (a *App) trayID(selector string) uint32 {
+	a.t.Helper()
 	kind, value, ok := strings.Cut(selector, ":")
 	if !ok || (kind != "index" && kind != "title") {
 		a.t.Fatalf("nsgotest: invalid tray selector %q: use title: or index:", selector)
@@ -294,15 +340,7 @@ func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core
 	if !found {
 		a.t.Fatalf("nsgotest: tray selector %q matched no open icon", selector)
 	}
-	var data any
-	if len(bounds) == 1 {
-		data = bounds[0]
-	}
-	index := 0
-	if button == core.MouseButtonRight {
-		index = 1
-	}
-	a.dispatch(driver.Event{Kind: driver.EventTray, Count: id, Index: index, Data: data})
+	return id
 }
 
 // ClickTrayIndex clicks the live tray icon at index in opening order.
@@ -468,7 +506,7 @@ func (a *App) CloseEditMenu() {
 	a.Settle()
 }
 
-// CloseWindow asks the main window to close, as its close button does, and reports whether it closed: its OnClosing handlers run newest first, and Windows and Linux also ask OnQuitRequest if the close would end the app. It needs a main window open, which a macOS environment, or StartApp with a Windows or Linux one, opens, and runs headless only.
+// CloseWindow asks the main window to close, as its close button does, and reports whether it closed: its OnClosing handlers run newest first, then OnQuitRequest handlers if the close would end the desktop app. It needs a main window open, which a macOS environment, or StartApp with a Windows or Linux one, opens, and runs headless only.
 func (a *App) CloseWindow() bool {
 	a.t.Helper()
 	if a.target == nil && (a.appTree == nil || a.tree == a.appTree) {
@@ -564,12 +602,13 @@ func (a *App) Load(selector string, pixels driver.Size) {
 	}
 }
 
-// Play reports that the video selector matches opened and loaded
-// info, including its rate capability, as a platform does: it starts loading,
-// then loads.
+// Play reports that the video selector matches opened and loaded info,
+// including its rate capability, as a platform does: it starts loading, then
+// loads. The video need only be mounted, including inside a detached
+// mobile.PictureInPicture tree.
 func (a *App) Play(selector string, info core.VideoInfo) {
 	a.t.Helper()
-	v := a.Find(selector)
+	v := a.FindMounted(selector)
 	for _, k := range []driver.EventKind{driver.EventLoadStart, driver.EventLoad} {
 		if v.Events.Has(k) {
 			a.dispatch(driver.Event{Kind: k, ID: v.ID, Duration: info.Duration, Size: info.Size, RateChangeable: info.RateChangeable})
@@ -578,10 +617,11 @@ func (a *App) Play(selector string, info core.VideoInfo) {
 }
 
 // Progress reports that the video selector matches played to position:
-// its progress, then its end when position reaches duration.
+// its progress, then its end when position reaches duration. The video need
+// only be mounted, as Play's.
 func (a *App) Progress(selector string, position, duration time.Duration) {
 	a.t.Helper()
-	v := a.Find(selector)
+	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventProgress) {
 		a.dispatch(driver.Event{Kind: driver.EventProgress, ID: v.ID, Time: position, Duration: duration})
 	}
@@ -590,19 +630,19 @@ func (a *App) Progress(selector string, position, duration time.Duration) {
 	}
 }
 
-// PauseVideo reports that the platform paused the video selector matches for reason, as its controls or the system do (Video.OnPause).
+// PauseVideo reports that the platform paused the video selector matches for reason, as its controls or the system do (Video.OnPause). The video need only be mounted, as Play's.
 func (a *App) PauseVideo(selector string, reason core.VideoPauseReason) {
 	a.t.Helper()
-	v := a.Find(selector)
+	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventVideoPause) {
 		a.dispatch(driver.Event{Kind: driver.EventVideoPause, ID: v.ID, Index: int(reason)})
 	}
 }
 
-// PlayVideo reports that the platform played the video selector matches, as its controls or the system do (Video.OnPlay).
+// PlayVideo reports that the platform played the video selector matches, as its controls or the system do (Video.OnPlay). The video need only be mounted, as Play's.
 func (a *App) PlayVideo(selector string) {
 	a.t.Helper()
-	v := a.Find(selector)
+	v := a.FindMounted(selector)
 	if v.Events.Has(driver.EventVideoPlay) {
 		a.dispatch(driver.Event{Kind: driver.EventVideoPlay, ID: v.ID})
 	}
@@ -757,6 +797,25 @@ func (a *App) DropFiles(selector string, uris ...string) {
 		a.dispatch(driver.Event{Kind: driver.EventFileDragEnter, ID: v.ID})
 	}
 	a.dispatch(driver.Event{Kind: driver.EventFileDrop, ID: v.ID, URIs: uris})
+}
+
+// DragFilesOut drags files out of the app from the view selector matches, as a desktop does when the user drags them to Finder, Explorer or another app: from the match or the nearest view around it with Desktop.DragFiles, within the modal it is in. It returns the paths the drag carries, then ends the drag with op, which OnDragFilesEnd receives; DragCancelled is a drag dropped where nothing took the files. It fails when that view offers no files or is disabled, or there is none.
+func (a *App) DragFilesOut(selector string, op core.DragOperation) []string {
+	a.t.Helper()
+	v := a.pick(selector, "view dragging files out", func(m *View) (*View, bool) {
+		for p := m; p != nil; p = p.Parent {
+			if p.Events.Has(driver.EventDragFilesEnd) {
+				return p, !p.disabled(nil) && len(p.Props.DragFileList()) > 0
+			}
+			if p.Kind == KindModal {
+				break
+			}
+		}
+		return nil, false
+	})
+	files := slices.Clone(v.Props.DragFileList())
+	a.dispatch(driver.Event{Kind: driver.EventDragFilesEnd, ID: v.ID, Index: int(op)})
+	return files
 }
 
 // Emit reports that the component of the native view selector matches

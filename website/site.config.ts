@@ -3,14 +3,13 @@
 // astro.config.mjs and the share-cards command read this file.
 import { defineSite } from 'nsgo-website/config';
 import { docGroups } from './src/lib/docs';
+import { gallery } from './src/gallery';
 import { buildHomeSections } from './src/lib/home-sections';
 import { SITE_LANGS } from './src/locales';
 import { platforms } from './src/platforms';
 import { goApp } from './src/snippets';
 
 const repo = 'https://github.com/nsgo-dev/nsgo';
-/** The gallery's web build, which opens full page in a new tab. */
-const gallery = 'https://nsgo.dev/gallery/';
 
 const { pages, groups } = docGroups();
 const platformCount = platforms.length;
@@ -304,6 +303,8 @@ export default defineSite({
   // The icons of the workflow's steps, which its component draws.
   icons: ['folder-plus', 'play', 'test-tube', 'package-check'],
   customCss: ['./src/styles/site.css'],
+  // These replace nsgo-website's own route middleware, so its share cards come first; src/seo.ts adds the pages' structured data.
+  starlight: { routeMiddleware: ['nsgo-website/share', './src/seo.ts'] },
   home: {
     status: {
       en: 'Open source · Early preview',

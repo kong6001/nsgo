@@ -552,10 +552,10 @@ func TestInstallerFiles(t *testing.T) {
 	var b bytes.Buffer
 	png.Encode(&b, icon)
 	writeFiles(t, dir, map[string]string{"assets/Icon.png": b.String(), "assets/Setup.ico": "ico", "assets/bg.jpg": "jpg"})
-	p := &project{Dir: dir}
+	p := &project{Dir: dir, Name: "App"}
 	p.Icon.PNG = filepath.Join(dir, "assets/Icon.png")
 	p.Windows.InstallerIcon = "assets/Setup.ico"
-	if err := p.resolveInstallerFiles(); err != nil {
+	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	if data, _ := p.iconFile(p.Windows.InstallerIcon, ".ico"); string(data) != "ico" {
@@ -568,11 +568,11 @@ func TestInstallerFiles(t *testing.T) {
 		t.Error("no .icns of a PNG")
 	}
 	p.MacOS.DMGBackground = "assets/bg.jpg"
-	if err := p.resolveInstallerFiles(); err == nil || !strings.Contains(err.Error(), "macos.dmg_background") {
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "macos.dmg_background") {
 		t.Errorf("a JPEG background: %v", err)
 	}
 	p.MacOS.DMGBackground = "assets/missing.png"
-	if err := p.resolveInstallerFiles(); err == nil {
+	if err := p.Validate(); err == nil {
 		t.Error("a missing background")
 	}
 }

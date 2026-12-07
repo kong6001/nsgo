@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
 	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
@@ -198,6 +200,76 @@ func (t *testSurface) Drag(path []driver.Point) error {
 		dragEndCallback(0, float64(at.X-path[0].X), float64(at.Y-path[0].Y), t.w.handle)
 	})
 	return nil
+}
+
+var _ testhost.PinchSurface = (*testSurface)(nil)
+
+// Pinch drives the window's pinch gesture or zooming scroll view under at through scales.
+func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
+	if len(scales) == 0 {
+		return nil
+	}
+	var err error
+	t.scripted(func() {
+		w := t.w
+		root := w.view(w.root)
+		if root == nil {
+			err = fmt.Errorf("no native pinch view at %v", at)
+			return
+		}
+		pinchView := w.hitEvent(at, driver.EventPinch)
+		var scrollView *view
+		under := scrollsAt(root, at, nil)
+		for _, u := range slices.Backward(under) {
+			if u.scroll.Zooms() && !u.scroll.NoPinchZoom {
+				scrollView = u
+				break
+			}
+		}
+		if scrollView != nil && (pinchView == nil || descendant(scrollView, pinchView)) {
+			w.stopWheelGlide()
+			w.interruptScroll(scrollView)
+			focus := scrollView.surfacePoint(at)
+			base := scrollView.zoomScale()
+			for _, scale := range scales {
+				z := scrollView.zoomScale()
+				center := scrollbar.ContentAt(scrollView.offset, focus, z)
+				next := scrollbar.LimitZoom(&scrollView.scroll, base*float64(scale), false)
+				to := scrollbar.ClampZoomOffset(&scrollView.scroll, scrollView.frame.Size, scrollView.size, scrollbar.OffsetFor(center, focus, next), next)
+				if next != z || to != scrollView.offset {
+					scrollView.zoom = next
+					w.moveOffset(scrollView, to)
+				}
+			}
+			return
+		}
+		if pinchView == nil {
+			err = fmt.Errorf("no native pinch view at %v", at)
+			return
+		}
+		if w.pinchTimeout != 0 {
+			gSourceRemove(w.pinchTimeout)
+			w.pinchTimeout = 0
+		}
+		g := &twoFinger{v: pinchView, kind: driver.EventPinch, value: scales[0], lastTime: time.Now(), at: at}
+		w.pinching = g
+		w.reportGesture(driver.Event{
+			Kind:  driver.EventPinch,
+			ID:    pinchView.id,
+			Phase: driver.GestureBegan,
+			Value: scales[0],
+			Point: w.pinchPoint(pinchView, driver.EventPinch, at),
+		})
+		for _, scale := range scales[1:] {
+			if w.pinching == nil || w.pinching.v.deleted {
+				break
+			}
+			w.pinching.lastTime = w.pinching.lastTime.Add(-driver.FrameInterval)
+			w.reportTwoFinger(driver.EventPinch, scale, at)
+		}
+		gestureEndCallback(0, 0, w.handle)
+	})
+	return err
 }
 
 func absPoints(v driver.Points) driver.Points {
@@ -584,7 +656,7 @@ func (t *testSurface) keyAt(name string, keyval, identity, state uint32, press, 
 	return nil
 }
 
-// Back is Escape, twice in a field, whose first only leaves it.
+// Back is Escape, with the field the test focused left first, so that no key goes to it afterwards.
 func (t *testSurface) Back() error {
 	var editing bool
 	t.onLoop(func() { editing = t.focused() != nil })
@@ -687,8 +759,12 @@ func (t *testSurface) answer(id uint32, index int) (done bool, err error) {
 // Screenshot renders the surface, hosted views included, offscreen.
 func (t *testSurface) Screenshot() ([]byte, error) {
 	var img *image.RGBA
+	var closed bool
 	t.onLoop(func() {
 		w := t.w
+		if closed = w.surface == 0; closed {
+			return
+		}
 		width, height := int(gtkWidgetGetWidth(w.surface)), int(gtkWidgetGetHeight(w.surface))
 		if width <= 0 || height <= 0 {
 			return
@@ -710,6 +786,9 @@ func (t *testSurface) Screenshot() ([]byte, error) {
 		cairoDestroy(cr)
 		cairoSurfaceDestroy(surface)
 	})
+	if closed {
+		return nil, testhost.ErrSurfaceClosed
+	}
 	if img == nil {
 		return nil, errors.New("the window has no size")
 	}

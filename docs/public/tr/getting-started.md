@@ -7,7 +7,7 @@ order: 10
 
 ## Gereksinimler
 
-- [Go](https://go.dev/dl/) 1.27.3 veya sonrası.
+- [Go](https://go.dev/dl/) 1.27.4 veya sonrası.
 - iOS, tvOS ve watchOS için derlemek üzere Xcode yüklü bir Mac. Diğer tüm hedefler macOS'ta yalnızca Go ile derlenir; x86_64 Android emülatörününki ayrıca bir Android NDK gerektirir.
 - Bir iPhone'da çalıştırmak için Xcode'un Accounts bölümünde bir Apple ID ve Developer Mode açık, güvenilir olarak işaretlenmiş bir iPhone.
 - Android'de çalıştırmak için Android SDK'nın platform-tools paketinden `adb`.
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | Uygulama, bir sayaç: bir `Root` bileşeni ve `nsgo.Run(Root)` çağıran `main` |
 | `app_test.go` | Düğmeye basan bir test |
 | `nsgo.yaml` | Uygulamanın adı, kimliği, sürümü ve hedefleri |
+| `.gitignore` | `nsgo`'nun yazdığı `.nsgo/` ve `dist/` dizinlerini yok sayar; dizinde zaten bulunan bir `.gitignore` korunur |
 
 `go tool nsgo init -template tsx` bunun yerine bir TSX uygulaması yazar; `-template mixed` ise TSX girişi kendi Go bileşenlerini kullanan bir Go uygulaması yazar.
+
+İki argüman şablon ve dizindir: `nsgo init tsx hello`, `nsgo init -template tsx hello` ile aynıdır. Ne yerleşik ne de modül yolu olan bir şablon adı, örneğin `platformer2d`, [NSGo Game](https://github.com/nsgo-dev/game) içindeki aynı adlı şablondur, yani `github.com/nsgo-dev/game/template/<name>` modülü; isteğe bağlı `@version` alır: `nsgo init platformer2d mygame`.
 
 Kütüphaneleri `go get` yerine `nsgo add <modül>` ile ekleyin: yazmadan önce `go.mod` ve `go.sum`'ın ne alacağını gösterir ve projenin NSGo'sunu hiçbir zaman sürümlerinin dışına taşımaz ([Kütüphane ekleme](building.md#kütüphane-ekleme)).
 

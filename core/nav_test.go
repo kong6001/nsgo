@@ -74,7 +74,7 @@ func TestScreenSystemHeader(t *testing.T) {
 	want := driver.ScreenConfig{Title: "Detail", CanGoBack: true, BackTitle: "Back to Home",
 		Background: RGB(0x0a141e), TitleColor: RGB(0xffffff), TintColor: RGB(0x0000ff),
 		Right: action.parent.id, HeaderHeight: 84, Header: h.find("drawn-Detail").parent.id}
-	if !ok || c != want {
+	if !ok || !c.Equal(want) {
 		t.Errorf("detail's header = %+v, want %+v", c, want)
 	}
 	if home := screenItems(b)[h.find("Home").id]; home.CanGoBack || home.HeaderHeight != 84 {
@@ -374,8 +374,9 @@ func TestBackPreviewNamesTheScreenBackPops(t *testing.T) {
 	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventBackCancelled})
 	h.commit()
-	if f := h.find("home").frame; f.Size.Width != 0 {
-		t.Errorf("home's frame = %v after the gesture was cancelled", f)
+	// Covered again, home hides and keeps its layout for the next uncover.
+	if n := h.find("home"); n.style.Display != DisplayNone || n.frame.Size.Width == 0 {
+		t.Errorf("home's display = %v, frame = %v after the gesture was cancelled, want hidden as laid out", n.style.Display, n.frame)
 	}
 	open.Set(true)
 	if got := preview(); got != 0 {
@@ -385,6 +386,129 @@ func TestBackPreviewNamesTheScreenBackPops(t *testing.T) {
 	cx0.OnBackPress(func() bool { return false })
 	if got := preview(); got != 0 {
 		t.Errorf("preview = %v with a back handler, want none", got)
+	}
+}
+
+func TestBackPreviewNamesAHandlersViews(t *testing.T) {
+	var page, below, shade Ref
+	var viewing *Signal[bool]
+	var backs, previewed int
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		viewing = NewSignal(cx, false)
+		cx.OnBackPressWith(func() bool { backs++; return true }, BackOptions{
+			Preview:   func() (moving, uncovered, scrim *Ref) { return &page, &below, &shade },
+			Previewed: func() { previewed++ },
+		})
+		return View{Style: Style{FlexGrow: 1}, Children: []Node{
+			View{Ref: &below, TestID: "below", Style: Style{FlexGrow: 1}, Children: []Node{View{Ref: &shade, TestID: "shade"}}},
+			View{Ref: &page, TestID: "page", Style: Style{FlexGrow: 1}},
+			Show{When: viewing.Get, Then: func(cx *Scope) Node {
+				cx.OnBackPress(func() bool { return true })
+				return View{}
+			}},
+		}}
+	})
+	h.commit()
+	preview := func() driver.MountItem {
+		h.tree.Dispatch(driver.Event{Kind: driver.EventBackStarted})
+		for _, it := range h.commit().Items {
+			if it.Kind == driver.ItemBackPreview {
+				return it
+			}
+		}
+		t.Fatal("no ItemBackPreview")
+		return driver.MountItem{}
+	}
+	if it := preview(); it.ID != h.find("page").id || it.Uncovered != h.find("below").id || it.Scrim != h.find("shade").id {
+		t.Errorf("preview = %v over %v under %v, want the handler's page over the view below and its scrim", it.ID, it.Uncovered, it.Scrim)
+	}
+	// The finished gesture takes the page away through Previewed; a later
+	// back, as a button's, goes to the handler.
+	h.tree.Dispatch(driver.Event{Kind: driver.EventBack, ID: h.find("page").id})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventBack})
+	if previewed != 1 || backs != 1 {
+		t.Errorf("after a finished gesture and a back: Previewed ran %d times, the handler %d; want 1 and 1", previewed, backs)
+	}
+	// A newer handler without a preview takes back first.
+	viewing.Set(true)
+	if it := preview(); it.ID != 0 || it.Uncovered != 0 {
+		t.Errorf("preview = %v over %v under a newer handler, want none", it.ID, it.Uncovered)
+	}
+}
+
+func TestBackPreviewPassesOverAHandlerThatTakesNoBack(t *testing.T) {
+	var page, below, other Ref
+	var takes *Signal[bool]
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		takes = NewSignal(cx, false)
+		cx.OnBackPressWith(func() bool { return true }, BackOptions{
+			Preview:   func() (moving, uncovered, scrim *Ref) { return &page, &below, nil },
+			Previewed: func() {},
+		})
+		cx.OnBackPressWith(func() bool { return takes.GetUntracked() }, BackOptions{
+			Preview:   func() (moving, uncovered, scrim *Ref) { return &other, &page, nil },
+			Previewed: func() {},
+			Takes:     takes.Get,
+		})
+		return View{Style: Style{FlexGrow: 1}, Children: []Node{
+			View{Ref: &below, TestID: "below", Style: Style{FlexGrow: 1}},
+			View{Ref: &page, TestID: "page", Style: Style{FlexGrow: 1}},
+			View{Ref: &other, TestID: "other", Style: Style{FlexGrow: 1}},
+		}}
+	})
+	h.commit()
+	preview := func() driver.MountItem {
+		h.tree.Dispatch(driver.Event{Kind: driver.EventBackStarted})
+		for _, it := range h.commit().Items {
+			if it.Kind == driver.ItemBackPreview {
+				h.tree.Dispatch(driver.Event{Kind: driver.EventBackCancelled})
+				return it
+			}
+		}
+		t.Fatal("no ItemBackPreview")
+		return driver.MountItem{}
+	}
+	if it := preview(); it.ID != h.find("page").id || it.Uncovered != h.find("below").id {
+		t.Errorf("preview = %v over %v while the newer handler takes no back, want the older handler's page over the view below", it.ID, it.Uncovered)
+	}
+	takes.Set(true)
+	if it := preview(); it.ID != h.find("other").id || it.Uncovered != h.find("page").id {
+		t.Errorf("preview = %v over %v once the newer handler takes back, want its views", it.ID, it.Uncovered)
+	}
+}
+
+func TestBackOptionsTakesReportsItemHistory(t *testing.T) {
+	var takes *Signal[bool]
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		takes = NewSignal(cx, false)
+		cx.OnBackPressWith(func() bool { return takes.GetUntracked() }, BackOptions{
+			Takes: takes.Get,
+		})
+		return Text{ContentFunc: func() string {
+			if takes.Get() {
+				return "taken"
+			}
+			return "root"
+		}}
+	})
+	historyItem := func(b *driver.MountBatch) (driver.MountItem, bool) {
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemHistory {
+				return it, true
+			}
+		}
+		return driver.MountItem{}, false
+	}
+	if it, ok := historyItem(h.commit()); ok {
+		t.Fatalf("initial commit with Takes=false sent ItemHistory %+v, want none", it)
+	}
+	takes.Set(true)
+	if it, ok := historyItem(h.commit()); !ok || !it.BackTaken {
+		t.Fatalf("after Takes=true: ok=%v BackTaken=%v, want true", ok, it.BackTaken)
+	}
+	takes.Set(false)
+	if it, ok := historyItem(h.commit()); !ok || it.BackTaken {
+		t.Fatalf("after Takes=false: ok=%v BackTaken=%v, want false", ok, it.BackTaken)
 	}
 }
 
@@ -526,8 +650,8 @@ func TestScreenHeaderFontsFollowStyles(t *testing.T) {
 		if !c.LargeTitle || c.TitleView == 0 || !c.RightWithLargeTitle {
 			t.Fatalf("custom title removed the large title or placement: %+v", c)
 		}
-		if c.TitleFont != (driver.Font{Family: "serif", Size: size, Weight: FontWeightMedium}) ||
-			c.LargeTitleFont != (driver.Font{Family: "monospace", Size: size + 8, Weight: FontWeightSemibold}) {
+		if !c.TitleFont.Equal(driver.Font{Family: "serif", Size: size, Weight: FontWeightMedium}) ||
+			!c.LargeTitleFont.Equal(driver.Font{Family: "monospace", Size: size + 8, Weight: FontWeightSemibold}) {
 			t.Fatalf("title fonts: compact %+v, large %+v", c.TitleFont, c.LargeTitleFont)
 		}
 	}
@@ -829,5 +953,48 @@ func TestScreenHeaderTitleIntrinsicAndToggle(t *testing.T) {
 	}
 	if got := h2.find("compact").frame.Size.Width; got != 66 {
 		t.Fatalf("compact width after toggle back = %v, want 66", got)
+	}
+}
+
+// A screen another covers hides, and keeps its layout: its text and the
+// rows of its list are as they were when it shows again, with no pass to
+// lay them out first.
+func TestCoveredScreenKeepsItsLayout(t *testing.T) {
+	var top *Signal[bool]
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		top = NewSignal(cx, false)
+		return Stack{Style: Style{FlexGrow: 1}, Children: []Node{
+			Screen{TestID: "home", Children: []Node{
+				Text{TestID: "text", Content: "kept"},
+				List{TestID: "list", Count: func() int { return 50 }, EstimatedSize: 40, Style: Style{FlexGrow: 1},
+					Row: func(cx *Scope, r ListRow) Node { return View{Style: Style{Height: Pt(40)}} }},
+			}},
+			Show{When: top.Get, Then: func(*Scope) Node { return Screen{TestID: "detail"} }},
+		}}
+	})
+	h.commit()
+	frame, box := h.find("home").frame, h.find("text").text.box
+	rows := len(h.find("list").children)
+	if box.Size.Width == 0 || rows == 0 {
+		t.Fatalf("text box = %v, %d rows while shown", box, rows)
+	}
+	top.Set(true)
+	b := h.commit()
+	home := h.find("home")
+	if home.style.Display != DisplayNone {
+		t.Errorf("covered home's display = %v, want none", home.style.Display)
+	}
+	hidden := false
+	for _, it := range b.Items {
+		if it.Kind == driver.ItemViewStyle && it.ID == home.id {
+			hidden = it.ViewStyle.Hidden
+		}
+	}
+	if !hidden {
+		t.Error("covered home's view was not hidden")
+	}
+	if home.frame != frame || h.find("text").text.box != box || len(h.find("list").children) != rows {
+		t.Errorf("covered home: frame %v (was %v), text box %v (was %v), %d rows (was %d)",
+			home.frame, frame, h.find("text").text.box, box, len(h.find("list").children), rows)
 	}
 }

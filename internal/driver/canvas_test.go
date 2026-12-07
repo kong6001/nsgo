@@ -191,6 +191,15 @@ func TestTextsArePlacedByAlignAndBaseline(t *testing.T) {
 	if op := d.Ops[len(d.Ops)-1]; op.X1 != -6 {
 		t.Fatalf("restore lost the alignment: %+v", op)
 	}
+	// Right is end and left is start, whatever the text's direction.
+	d.SetTextAlign(TextAlignRight).FillText("ab", 0, 0, font)
+	if op := d.Ops[len(d.Ops)-1]; op.X1 != -12 {
+		t.Fatalf("right-aligned text = %+v, want 12 left of 0", op)
+	}
+	d.SetTextAlign(TextAlignLeft).StrokeText("שלום", 0, 0, font)
+	if op := d.Ops[len(d.Ops)-1]; op.X1 != 0 {
+		t.Fatalf("left-aligned right-to-left text = %+v, want at 0", op)
+	}
 	if w := d.MeasureText("abc", font); w != 18 {
 		t.Fatalf("width = %v, want 18", w)
 	}
@@ -344,5 +353,33 @@ func TestMeasurementPreparesTextOnce(t *testing.T) {
 	if e.prepares >= first {
 		t.Errorf("a second text ending in white space prepared %d texts, the first %d: the mark is measured again",
 			e.prepares, first)
+	}
+}
+
+func TestTextRenderingIsSavedAndStampedOnTexts(t *testing.T) {
+	texts := func(d *Drawing) string {
+		var got string
+		for _, op := range d.Ops {
+			if op.Kind == DrawFillText || op.Kind == DrawStrokeText {
+				got += op.Text + string("-+"[op.TextRendering])
+			}
+		}
+		return got
+	}
+	d := NewDrawing(nil)
+	d.FillText("a", 0, 0, Font{})
+	d.Save().SetTextRendering(TextRenderingGeometricPrecision)
+	d.FillText("b", 0, 0, Font{}).StrokeText("c", 0, 0, Font{}).FillTextBox("d", 0, 0, 100, Font{})
+	d.Save().SetTextRendering(TextRenderingAuto).Restore()
+	d.FillText("e", 0, 0, Font{})
+	d.Restore().FillText("f", 0, 0, Font{})
+	if got, want := texts(d), "a-b+c+d+e+f-"; got != want {
+		t.Errorf("texts = %q, want %q", got, want)
+	}
+	d.Save().SetTextRendering(TextRenderingGeometricPrecision)
+	d.Reset()
+	d.FillText("g", 0, 0, Font{})
+	if got := texts(d); got != "g-" {
+		t.Errorf("after Reset, texts = %q, want g-", got)
 	}
 }

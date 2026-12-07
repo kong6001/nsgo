@@ -4,6 +4,7 @@ package windows
 
 import (
 	"runtime"
+	"slices"
 	"unicode"
 	"unsafe"
 
@@ -13,21 +14,7 @@ import (
 
 // The window's chrome, as NSH's Windows backend has it:
 //
-//   - The hidden title bar: WM_NCCALCSIZE gives the client area the
-//     window's whole height (the side and bottom resize borders stay
-//     non-client), WM_NCPAINT, WM_NCUAHDRAWCAPTION and WM_NCUAHDRAWFRAME
-//     return 0 so Windows never paints the system caption buttons (such as
-//     during maximize or title updates), and WM_NCHITTEST answers the top
-//     resize border, the maximize button (HTMAXBUTTON, so Windows 11 shows
-//     snap layouts) and the views that drag the window (HTCAPTION: the
-//     system moves the window, maximizes it on a double click and opens its
-//     menu on a right click; with the system's title bar too). Minimize and
-//     close answer HTCLIENT and take client mouse messages before views, so
-//     Windows neither shows classic Win32 tooltips nor draws native button
-//     hover highlights over the custom buttons. The caption buttons are
-//     drawn over the app in Windows 11's style, and their non-client hover
-//     and clicks handled here, never by DefWindowProc, which would draw
-//     Windows 95's.
+//   - The hidden title bar: WM_NCCALCSIZE gives the client area the window's whole height (the side and bottom resize borders stay non-client), WM_NCUAHDRAWCAPTION and WM_NCUAHDRAWFRAME return 0 so Windows never paints the system caption buttons (such as during maximize or title updates). WM_NCPAINT is left to DefWindowProc while the window is restored, so it paints the resize border instead of leaving the Mica backdrop there, and returns 0 while it is maximized, when DefWindowProc would paint the caption buttons and there is no resize border. WM_NCHITTEST answers the top resize border, the maximize button (HTMAXBUTTON, so Windows 11 shows snap layouts) and the views that drag the window (HTCAPTION: the system moves the window, maximizes it on a double click and opens its menu on a right click; with the system's title bar too). Minimize and close answer HTCLIENT and take client mouse messages before views, so Windows neither shows classic Win32 tooltips nor draws native button hover highlights over the custom buttons. The caption buttons are drawn over the app in Windows 11's style, and their non-client hover and clicks handled here, never by DefWindowProc, which would draw Windows 95's.
 //   - Full screen: a borderless window the size of its monitor.
 //   - The menu bar: a Win32 menu (SetMenu), not shown while the title bar
 //     is hidden or in full screen; its shortcuts are matched on key downs
@@ -186,7 +173,9 @@ type monitorInfo struct {
 type chrome struct {
 	titleBar driver.TitleBarStyle
 	height   driver.Points // the app's title bar height; 0 for the default
-	controls driver.WindowControlsStyle
+	// background is the opaque color along the top of the content, which the default title bar blends with, or 0 when the core knows none (WindowSetBackground).
+	background driver.Color
+	controls   driver.WindowControlsStyle
 	// noButtons is set while the app draws its own caption buttons.
 	noButtons bool
 	hover     uint32 // the caption button under the mouse (HT*), 0 for none
@@ -288,6 +277,24 @@ func (w *window) frameChanged() {
 	setWindowPos.Call(w.hwnd, 0, 0, 0, 0, 0, swpFrameChanged|swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate)
 }
 
+// openTitleBar gives a window that has not shown yet the title bar it opened with (SurfaceConfig.TitleBar), whose chrome and environment already have it: its frame follows once the engine has the window, as the sizes the frame change sends reach the engine, which a window without one would start (wmSize). A window placed by its size (placeNew) is placed again so its client area, now reaching the window's top, keeps that size; one opened at a frame keeps the frame, which is the window's outer rectangle (windowFrame). It first shows after, with its first batch (presentFirst), so the system's title bar never shows.
+func (w *window) openTitleBar(placeBySize, fit bool) {
+	w.frameChanged()
+	w.chromeChanged()
+	if placeBySize {
+		w.placeNew(w.opts.Width, w.opts.Height, fit)
+	}
+}
+
+// openTitleBarHeld is openTitleBar for a window waiting for its first batch (showFirst): the frame change resizes the window, which applies the engine's batches at once (resize), so a first batch arriving then shows the window only once it is placed.
+func (w *window) openTitleBarHeld(placeBySize, fit bool) {
+	w.showFirst.hold()
+	w.openTitleBar(placeBySize, fit)
+	if w.showFirst.release(w.destroying) {
+		w.presentFirst()
+	}
+}
+
 // chromeChanged follows a change of the title bar or full screen: the
 // menu bar, the area reported to the app and the drawing.
 func (w *window) chromeChanged() {
@@ -298,8 +305,23 @@ func (w *window) chromeChanged() {
 
 // windowCommand carries out an ItemWindow.
 func (w *window) windowCommand(c *driver.WindowCommand) {
+	if w.primary && w.opts.PlatformMain {
+		if w.opts.Hidden && c.Action != driver.WindowDestroy {
+			return
+		}
+		if c.Action == driver.WindowClose {
+			// Like the close button, this can be canceled, including before first show.
+			w.engine.Dispatch(driver.Event{Kind: driver.EventWindowClose})
+			return
+		}
+	}
 	w.showFirst.command(c.Action)
 	switch c.Action {
+	case driver.WindowRetireMain:
+		w.showFirst.cancel()
+		w.opts.Hidden, w.visible = true, false
+		showWindow.Call(w.hwnd, swHide)
+		w.updateEnvironment()
 	case driver.WindowDestroy:
 		if w.testID != 0 {
 			delete(w.opts.test.windows, w.testID)
@@ -313,11 +335,19 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 			w.chrome.titleBar, w.chrome.height = c.TitleBar, c.Height
 			w.frameChanged()
 			w.chromeChanged()
+			w.applyCaption()
+		}
+	case driver.WindowSetBackground:
+		if c.Color != w.chrome.background {
+			w.chrome.background = c.Color
+			w.applyCaption()
 		}
 	case driver.WindowMinimize:
 		w.minimize()
 	case driver.WindowToggleMaximize:
 		w.toggleMaximize()
+	case driver.WindowSetMaximized:
+		w.setMaximized(c.On)
 	case driver.WindowToggleFullScreen:
 		w.toggleFullScreen()
 	case driver.WindowSetFullScreen:
@@ -347,8 +377,8 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 			}
 			w.orderFront()
 		} else {
-			// Without taking the focus from another app (core.Window.Show).
-			showWindow.Call(w.hwnd, swShowNA)
+			// Without taking the focus from another app (core.Window.Show), unless it first shows maximized, which SW_SHOWMAXIMIZED activates.
+			showWindow.Call(w.hwnd, w.firstShowCommand(swShowNA))
 		}
 	case driver.WindowHide:
 		w.cancelPanelFrame()
@@ -401,6 +431,10 @@ func (w *window) windowCommand(c *driver.WindowCommand) {
 	case driver.WindowSetSkipTaskbar:
 		if w.kind == driver.SurfaceWindow && !(w.primary && w.opts.Hidden) {
 			w.setSkipTaskbar(c.On)
+		}
+	case driver.WindowSetExcludedFromCapture:
+		if w.canExcludeFromCapture() {
+			w.setExcludedFromCapture(c.On)
 		}
 	case driver.WindowSetShadow:
 		if !w.embedded && w.kind == driver.SurfaceWindow && !(w.primary && w.opts.Hidden) {
@@ -506,6 +540,7 @@ func (w *window) minMaxInfo(lParam uintptr) {
 
 func (w *window) minimize() {
 	if !w.chrome.constraints.NoMinimize {
+		w.maximizeFirst = false
 		w.cancelPanelFrame()
 		w.showFirst.cancel()
 		showWindow.Call(w.hwnd, swMinimize)
@@ -514,6 +549,12 @@ func (w *window) minimize() {
 
 func (w *window) toggleMaximize() {
 	if w.chrome.fullScreen {
+		return
+	}
+	if w.maximizeFirst {
+		// Not shown yet, and reported maximized: it shows at its size instead.
+		w.maximizeFirst = false
+		w.updateEnvironment()
 		return
 	}
 	if w.zoomed() {
@@ -526,6 +567,21 @@ func (w *window) toggleMaximize() {
 		w.showFirst.cancel()
 		w.visible = true
 		showWindow.Call(w.hwnd, swMaximize)
+	}
+}
+
+// setMaximized maximizes the window, or restores it, unless it already is so. A window that does not show and is not maximized only takes it as it next shows (firstShowCommand), as one opened maximized does, rather than showing now at its size first; the environment reports it at once.
+func (w *window) setMaximized(on bool) {
+	if w.chrome.fullScreen || w.hwnd == 0 {
+		return
+	}
+	if shown, _, _ := isWindowVisible.Call(w.hwnd); shown == 0 && !w.zoomed() {
+		w.maximizeFirst = on && !w.chrome.constraints.NoMaximize
+		w.updateEnvironment()
+		return
+	}
+	if w.zoomed() != on {
+		w.toggleMaximize()
 	}
 }
 
@@ -1035,32 +1091,7 @@ func (w *window) windowDragAt(p driver.Point) bool {
 	if root == nil {
 		return false
 	}
-	var path []*view
-	for v := root; v != nil; {
-		self, children := v.reach(p)
-		if v.style.Hidden || !self && !children {
-			break
-		}
-		if self {
-			path = append(path, v)
-		}
-		if !children {
-			break
-		}
-		p = v.local(p)
-		p.X += v.offset.X
-		p.Y += v.offset.Y
-		var next *view
-		for i := len(v.children) - 1; i >= 0; i-- {
-			if c := v.children[i]; c.under(p) {
-				next = c
-				break
-			}
-		}
-		v = next
-	}
-	for i := len(path) - 1; i >= 0; i-- {
-		v := path[i]
+	for v := pick(root, p); v != nil; v = v.parent {
 		switch v.props.WindowDrag {
 		case driver.WindowDragOn:
 			return true
@@ -1079,13 +1110,11 @@ func takesPointer(v *view) bool {
 	if v.kind == driver.KindInput || v.kind == driver.KindScroll {
 		return true
 	}
-	for _, k := range []driver.EventKind{driver.EventPress, driver.EventPressDown, driver.EventLongPress,
-		driver.EventPan, driver.EventPinch, driver.EventRotation, driver.EventContextMenu} {
-		if v.events.Has(k) {
-			return true
-		}
+	if slices.ContainsFunc([]driver.EventKind{driver.EventPress, driver.EventPressDown, driver.EventLongPress,
+		driver.EventPan, driver.EventPinch, driver.EventRotation, driver.EventContextMenu}, v.events.Has) {
+		return true
 	}
-	return false
+	return v.dragsFiles()
 }
 
 // setMenu replaces the application menu; nil is Windows' default, none.
@@ -1169,7 +1198,7 @@ func (w *window) showMenuBar() {
 	shown := c.menuBar == driver.MenuBarShown || c.revealed || c.menuOpen
 	// A hidden root only ever shows as an app-modal alert's window (showAlertWindow), which must not offer the app's menus while the alert waits.
 	hiddenRoot := w.primary && w.opts.Hidden
-	if c.menu == nil || c.titleBar != driver.TitleBarDefault || c.fullScreen || !shown || hiddenRoot || w.transparent {
+	if c.menu == nil || c.titleBar == driver.TitleBarHidden || c.fullScreen || !shown || hiddenRoot || w.transparent {
 		c.entries = nil
 		if c.bar == 0 {
 			return

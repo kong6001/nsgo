@@ -55,10 +55,10 @@ func (p Editor) Render(cx *core.Scope) core.Node {
 	e := newEd(cx, p)
 	text := e.textArea()
 	if !p.SoftWrap {
-		text = core.Scroll{Horizontal: true, Ref: e.hs, Style: core.Style{FlexGrow: 1, FlexShrink: 1},
+		text = core.Scroll{Horizontal: true, Ref: e.hs, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
 			OnScroll: func(ev core.ScrollEvent) { e.scrollX.Set(ev.Offset.X) }, Children: []core.Node{text}}
 	} else {
-		text = core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1}, Children: []core.Node{text}}
+		text = core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}, Children: []core.Node{text}}
 	}
 	styleFunc := p.StyleFunc
 	if e.autoHeight() {
@@ -121,6 +121,26 @@ func (e *ed) rows() []int {
 	return out
 }
 
+// textRows is the non-block display rows made, for Each.
+func (e *ed) textRows() []int {
+	s, end := e.windowRows()
+	if len(e.blocks) == 0 {
+		out := make([]int, end-s)
+		for i := range out {
+			out[i] = s + i
+		}
+		return out
+	}
+	r := e.st.r()
+	out := make([]int, 0, end-s)
+	for row := s; row < end; row++ {
+		if e.st.disp.row(row, r).block == nil {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
 func (e *ed) gutter() core.Node {
 	s, c := e.styles, &e.p.Classes
 	reach := core.NewMemo(e.cx, e.reach)
@@ -128,7 +148,7 @@ func (e *ed) gutter() core.Node {
 		Class: c.Gutter,
 		StyleFunc: func() core.Style {
 			e.textRev.Get()
-			return merge(core.Style{Width: core.Pt(core.Points(e.gutterWidth())), FlexShrink: 0}, s().Gutter)
+			return merge(core.Style{Width: core.Pt(core.Points(e.gutterWidth())), FlexShrink: core.NoShrink}, s().Gutter)
 		},
 		Children: []core.Node{core.Each(e.rows, func(r int) int { return r }, func(cx *core.Scope, row func() int, _ func() int) core.Node {
 			line := func() int {
@@ -138,14 +158,17 @@ func (e *ed) gutter() core.Node {
 					return -1
 				}
 				d := e.st.disp.row(r, e.st.r())
-				if d.start != 0 {
-					return -1 // a wrapped line's continuation
+				if d.block != nil || d.start != 0 {
+					return -1 // a block row or wrapped line's continuation
 				}
 				return d.line
 			}
 			active := func() bool {
 				e.selRev.Get()
 				l := line()
+				if l < 0 {
+					return false
+				}
 				for _, sel := range e.st.sels {
 					if sel.head.line == l {
 						return true
@@ -170,7 +193,8 @@ func (e *ed) gutter() core.Node {
 						return ""
 					},
 					StyleFunc: func() core.Style {
-						st := merge(core.Style{FlexGrow: 1, TextAlign: core.TextAlignEnd, LineHeight: core.Points(e.lh)}, s().LineNumber)
+						e.textRev.Get()
+						st := merge(core.Style{FlexGrow: 1, TextAlign: core.TextAlignEnd, LineHeight: core.Points(e.rowHeight(row()))}, s().LineNumber)
 						if active() {
 							st = merge(st, s().ActiveLineNumber)
 						}
@@ -187,7 +211,7 @@ func (e *ed) gutter() core.Node {
 				folded := func() bool {
 					e.textRev.Get()
 					l := line()
-					return slices.ContainsFunc(e.st.folded, func(f foldRange) bool { return f.start == l })
+					return l >= 0 && slices.ContainsFunc(e.st.folded, func(f foldRange) bool { return f.start == l })
 				}
 				children = append(children, core.View{
 					Class:     c.FoldMarker,
@@ -211,7 +235,10 @@ func (e *ed) gutter() core.Node {
 							return "⌄"
 						}
 						return ""
-					}, Style: core.Style{LineHeight: core.Points(e.lh)}}},
+					}, StyleFunc: func() core.Style {
+						e.textRev.Get()
+						return core.Style{LineHeight: core.Points(e.rowHeight(row()))}
+					}}},
 				})
 			}
 			return core.View{
@@ -221,8 +248,9 @@ func (e *ed) gutter() core.Node {
 					if e.p.NoLineNumbers && e.p.NoFolding {
 						padding = core.Edges{}
 					}
-					return core.Style{Position: core.Absolute, Left: core.Pt(0), Right: core.Pt(0), Top: core.Pt(core.Points(float32(row()) * e.lh)),
-						Height: core.Pt(core.Points(e.lh)), Direction: core.Row, Padding: padding}
+					r := row()
+					return core.Style{Position: core.Absolute, Left: core.Pt(0), Right: core.Pt(0), Top: core.Pt(core.Points(e.rowTop(r))),
+						Height: core.Pt(core.Points(e.rowHeight(r))), Direction: core.Row, Padding: padding}
 				},
 				Children: children,
 			}
@@ -237,7 +265,11 @@ func (e *ed) boxWidth() float32 {
 	if e.p.SoftWrap {
 		return w
 	}
-	return max(float32(e.widest+2)*e.charW+2*pad, w)
+	wpx := e.widestPx
+	if wpx == 0 && e.widest > 0 {
+		wpx = float32(e.widest) * e.charW
+	}
+	return max(wpx+2*e.charW+2*pad, w)
 }
 
 func (e *ed) textArea() core.Node {
@@ -290,22 +322,40 @@ func (e *ed) textArea() core.Node {
 		e.layer(func() []rect { return e.matchRects() }),
 		e.layer(func() []rect { return e.selectionRects() }),
 		e.layer(func() []rect { return e.bracketRects() }),
-		core.Each(e.rows, func(r int) int { return r }, func(cx *core.Scope, row func() int, _ func() int) core.Node {
+		core.Each(e.textRows, func(r int) int { return r }, func(cx *core.Scope, row func() int, _ func() int) core.Node {
 			return core.View{
 				Class: c.Line,
 				StyleFunc: func() core.Style {
+					e.textRev.Get()
+					e.marksRev.Get()
+					r := row()
 					return merge(core.Style{Position: core.Absolute, Left: core.Pt(0), Right: core.Pt(0),
-						Top: core.Pt(core.Points(float32(row()) * e.lh)), Height: core.Pt(core.Points(e.lh))}, s().Line)
+						Top: core.Pt(core.Points(e.rowTop(r))), Height: core.Pt(core.Points(e.rowHeight(r)))}, s().Line)
 				},
 				Children: []core.Node{core.Text{
 					MaxLines:  1,
 					SpansFunc: func() []core.Span { return e.rowSpans(row()) },
-					Style: core.Style{Position: core.Absolute, Left: core.Pt(pad), Top: core.Pt(0), LineHeight: core.Points(e.lh),
-						WhiteSpace: core.WhiteSpaceNoWrap},
+					StyleFunc: func() core.Style {
+						e.textRev.Get()
+						e.marksRev.Get()
+						r := row()
+						base := core.Style{Position: core.Absolute, Left: core.Pt(pad), Top: core.Pt(0), LineHeight: core.Points(e.rowHeight(r)),
+							WhiteSpace: core.WhiteSpaceNoWrap}
+						if r < e.st.disp.count() {
+							d := e.st.disp.row(r, e.st.r())
+							if d.block == nil {
+								return merge(base, e.lineTextStyle(d.line))
+							}
+						}
+						return base
+					},
 				}},
 			}
 		}),
 		e.glyphs(),
+		e.replacementLayer(),
+		e.inlayLayer(),
+		e.blockLayer(),
 		e.layer(func() []rect { return e.linkRects() }),
 		e.layer(func() []rect { return e.caretRects() }),
 		e.inlineView(),
@@ -358,31 +408,53 @@ func (e *ed) spanRects(a, b pos, style *core.Style, class string, out []rect) []
 
 // rowRects is the boxes of the text from a to b on rows from to to.
 func (e *ed) rowRects(a, b pos, from, to int, style *core.Style, class string, out []rect) []rect {
+	if e.st.disp.count() == 0 || from >= to {
+		return out
+	}
 	r := e.st.r()
 	first := max(e.st.disp.rowOf(a), from)
 	last := min(e.st.disp.rowOf(b), to-1)
 	for row := first; row <= last; row++ {
 		d := e.st.disp.row(row, r)
+		y, h := e.rowTop(row), e.rowHeight(row)
+		if d.block != nil {
+			if !d.block.inserted && a.line <= d.block.endLine && b.line >= d.block.startLine {
+				w := max(e.boxWidth()-pad, e.charW)
+				out = append(out, rect{pad, y, w, h, style, class})
+			}
+			continue
+		}
 		if !e.st.disp.visibleLine(d.line) {
 			continue
 		}
 		l := r.line(d.line)
-		// Measure on this row: a wrapped row's end is the next row's start.
-		xAt := func(col int) float32 {
-			return pad + float32(colAt(l, col, e.st.tab)-colAt(l, d.start, e.st.tab))*e.charW
+		cw := e.lineCharW(d.line)
+		shapes, inlays := e.shapesIn(d.line), e.inlaysIn(d.line)
+		base := colOf(l, shapes, inlays, e.st.tab, d.start, edgeStart)
+		// Measure on this row: a wrapped row's end is the next row's start,
+		// whose inlays show on the next row. The boxes pass behind the
+		// inlays inside the range and leave out those at its ends.
+		xAt := func(col int, edge colEdge) float32 {
+			return pad + float32(colOf(l, shapes, inlays, e.st.tab, col, edge)-base)*cw
 		}
 		x0 := float32(pad)
 		if a.line == d.line && a.col >= d.start {
-			x0 = xAt(a.col)
+			x0 = xAt(a.col, edgeChar)
 		}
-		x1 := xAt(d.end)
-		if b.line == d.line && b.col <= d.end {
-			x1 = xAt(b.col)
-		} else if d.end == len(l) {
-			x1 += e.charW / 2
+		var x1 float32
+		switch {
+		case b.line == d.line && b.col <= d.end:
+			x1 = xAt(b.col, edgeStart)
+		case !e.ownsEnd(row):
+			x1 = xAt(d.end, edgeStart)
+		default:
+			x1 = xAt(d.end, edgeChar)
+			if d.end == len(l) {
+				x1 += cw / 2
+			}
 		}
 		if x1 > x0 {
-			out = append(out, rect{x0, float32(row) * e.lh, x1 - x0, e.lh, style, class})
+			out = append(out, rect{x0, y, x1 - x0, h, style, class})
 		}
 	}
 	return out
@@ -394,6 +466,22 @@ func (e *ed) lineRects() []rect {
 	var out []rect
 	w := e.boxWidth()
 	s, end := e.windowRows()
+	n := e.st.disp.count()
+	r := e.st.r()
+	emitLine := func(line int, style *core.Style, class string) {
+		if !e.st.disp.visibleLine(line) {
+			return
+		}
+		for row := e.st.disp.lineRow(line); row < n; row++ {
+			d := e.st.disp.row(row, r)
+			if d.block != nil || d.line != line {
+				break
+			}
+			if row >= s && row < end {
+				out = append(out, rect{0, e.rowTop(row), w, e.rowHeight(row), style, class})
+			}
+		}
+	}
 	if !e.p.NoActiveLine {
 		seen := map[int]bool{}
 		for _, sel := range e.st.sels {
@@ -401,21 +489,17 @@ func (e *ed) lineRects() []rect {
 				continue
 			}
 			seen[sel.head.line] = true
-			row := e.st.disp.lineRow(sel.head.line)
-			if row >= s && row < end {
-				out = append(out, rect{0, float32(row) * e.lh, w, e.lh, &e.styles().ActiveLine, e.p.Classes.ActiveLine})
-			}
+			emitLine(sel.head.line, &e.styles().ActiveLine, e.p.Classes.ActiveLine)
 		}
 	}
-	for _, m := range e.marks {
-		if m.deco == nil || m.deco.LineStyle.IsZero() && m.deco.LineClass == "" {
+	for i := range e.marks {
+		m := &e.marks[i]
+		if m.deco == nil || m.deco.Block || !hasLineBoxStyle(m.deco.LineStyle) && m.deco.LineClass == "" {
 			continue
 		}
-		for line := m.from.line; line <= m.to.line; line++ {
-			row := e.st.disp.lineRow(line)
-			if row >= s && row < end && e.st.disp.visibleLine(line) {
-				out = append(out, rect{0, float32(row) * e.lh, w, e.lh, &m.deco.LineStyle, m.deco.LineClass})
-			}
+		toLine := lastLine(m)
+		for line := m.from.line; line <= toLine; line++ {
+			emitLine(line, &m.deco.LineStyle, m.deco.LineClass)
 		}
 	}
 	return out
@@ -424,7 +508,7 @@ func (e *ed) lineRects() []rect {
 func (e *ed) matchRects() []rect {
 	e.marksRev.Get()
 	e.selRev.Get()
-	if len(e.matches) == 0 {
+	if len(e.matches) == 0 || e.st.disp.count() == 0 {
 		return nil
 	}
 	current := e.currentMatch()
@@ -453,6 +537,7 @@ func (e *ed) matchRects() []rect {
 
 func (e *ed) selectionRects() []rect {
 	e.selRev.Get()
+	e.marksRev.Get()
 	var out []rect
 	for _, sel := range e.st.sels {
 		if !sel.empty() {
@@ -464,6 +549,7 @@ func (e *ed) selectionRects() []rect {
 
 func (e *ed) bracketRects() []rect {
 	e.selRev.Get()
+	e.marksRev.Get()
 	if !e.focused.Get() || e.styles().MatchingBracket.IsZero() && e.p.Classes.MatchingBracket == "" {
 		return nil
 	}
@@ -486,17 +572,19 @@ func (e *ed) linkRects() []rect {
 	if !e.hasLink.Get() {
 		return nil
 	}
+	e.marksRev.Get()
 	l := e.link.Get()
 	var out []rect
 	for _, r := range e.spanRects(l.from, l.to, &e.styles().DefinitionLink, e.p.Classes.DefinitionLink, nil) {
-		out = append(out, rect{r.x, r.y + e.lh - 2, r.w, 1, r.style, r.class})
+		out = append(out, rect{r.x, r.y + r.h - 2, r.w, 1, r.style, r.class})
 	}
 	return out
 }
 
 func (e *ed) caretRects() []rect {
 	e.selRev.Get()
-	if !e.focused.Get() || e.composing.Get() != "" {
+	e.marksRev.Get()
+	if !e.focused.Get() || e.composing.Get() != "" || e.st.disp.count() == 0 {
 		return nil
 	}
 	s, end := e.windowRows()
@@ -506,7 +594,7 @@ func (e *ed) caretRects() []rect {
 		if row < s || row >= end {
 			continue
 		}
-		out = append(out, rect{e.xOf(sel.head), float32(row) * e.lh, 1, e.lh, &e.styles().Caret, e.p.Classes.Caret})
+		out = append(out, rect{e.xOf(sel.head), e.rowTop(row), 1, e.rowHeight(row), &e.styles().Caret, e.p.Classes.Caret})
 	}
 	return out
 }
@@ -523,6 +611,9 @@ func (e *ed) rowSpans(row int) []core.Span {
 		return nil
 	}
 	d := e.st.disp.row(row, r)
+	if d.block != nil {
+		return nil
+	}
 	l := r.line(d.line)
 	if d.end > len(l) {
 		d.end = len(l)
@@ -531,7 +622,9 @@ func (e *ed) rowSpans(row int) []core.Span {
 	if dark {
 		palette = &syntax.Dark
 	}
-	// The cuts: token bounds and marks' bounds within the row.
+	// The cuts: token bounds, marks' bounds and shapes' bounds within the
+	// row.
+	shapes := e.shapesIn(d.line)
 	cuts := []int{d.start, d.end}
 	toks := e.hl.line(d.line)
 	if e.p.NoHighlighting {
@@ -545,7 +638,7 @@ func (e *ed) rowSpans(row int) []core.Span {
 		if m.from.line > d.line {
 			break
 		}
-		if m.to.line < d.line || m.diag == nil && m.deco.Style.IsZero() && m.deco.Class == "" && m.deco.Token == "" {
+		if m.to.line < d.line || m.diag == nil && (m.deco.Inlay != "" || m.deco.Style.IsZero() && m.deco.Class == "" && m.deco.Token == "") {
 			continue
 		}
 		marks = append(marks, m)
@@ -556,13 +649,56 @@ func (e *ed) rowSpans(row int) []core.Span {
 			cuts = append(cuts, m.to.col)
 		}
 	}
+	for _, s := range shapes {
+		cuts = append(cuts, s.from, s.to)
+	}
+	inlays := e.inlaysIn(d.line)
+	for _, in := range inlays {
+		cuts = append(cuts, in.at)
+	}
 	slices.Sort(cuts)
 	cuts = slices.Compact(cuts)
 	var out []core.Span
-	col := colAt(l, d.start, e.st.tab)
+	col := colOf(l, shapes, inlays, e.st.tab, d.start, edgeStart)
+	// Each inlay's columns, as spaces its view draws over.
+	ii := 0
+	inlaysAt := func(at int) {
+		for ii < len(inlays) && inlays[ii].at < at {
+			ii++
+		}
+		w := 0
+		for ; ii < len(inlays) && inlays[ii].at == at; ii++ {
+			w += inlays[ii].cols
+		}
+		if w > 0 {
+			out = append(out, core.Span{Content: strings.Repeat(" ", w)})
+			col += w
+		}
+	}
 	for i := 0; i+1 < len(cuts); i++ {
 		a, b := cuts[i], cuts[i+1]
 		if a < d.start || b > d.end || a >= b {
+			continue
+		}
+		inlaysAt(a)
+		if s, ok := shapeAt(shapes, a); ok {
+			if b > s.to {
+				b = s.to
+			}
+			if s.hidden {
+				// Its columns collapse, so nothing follows them.
+				continue
+			}
+			// A replaced range keeps its columns for its view.
+			w := 0
+			for _, c := range l[a:b] {
+				n := runeCols(c, col, e.st.tab)
+				col += n
+				w += n
+			}
+			if w > 0 {
+				out = append(out, core.Span{Content: strings.Repeat(" ", w)})
+			}
 			continue
 		}
 		var style core.Style
@@ -601,6 +737,9 @@ func (e *ed) rowSpans(row int) []core.Span {
 			col += runeCols(c, col, e.st.tab)
 		}
 		out = append(out, core.Span{Content: text.String(), Class: class, Style: style})
+	}
+	if len(inlays) > 0 && e.ownsEnd(row) {
+		inlaysAt(d.end)
 	}
 	if folded := slices.ContainsFunc(e.st.folded, func(f foldRange) bool { return f.start == d.line && f.end > f.start }) &&
 		d.end == len(l); folded {
@@ -656,8 +795,9 @@ func (e *ed) diagClass(d *Diagnostic) string {
 func (e *ed) caretPage() core.Bounds {
 	b, _ := e.box.Bounds()
 	h := e.st.primary().head
-	return core.Bounds{Origin: core.Point{X: b.Origin.X + core.Points(e.xOf(h)), Y: b.Origin.Y + core.Points(float32(e.st.disp.rowOf(h))*e.lh)},
-		Size: core.Size{Width: 1, Height: core.Points(e.lh)}}
+	row := e.st.disp.rowOf(h)
+	return core.Bounds{Origin: core.Point{X: b.Origin.X + core.Points(e.xOf(h)), Y: b.Origin.Y + core.Points(e.rowTop(row))},
+		Size: core.Size{Width: 1, Height: core.Points(e.rowHeight(row))}}
 }
 
 // sinkView is the input that takes typing, at the primary caret in the
@@ -719,15 +859,18 @@ func (e *ed) sinkView() core.Node {
 		StyleFunc: func() core.Style {
 			e.selRev.Get()
 			e.textRev.Get()
+			e.marksRev.Get()
 			h := e.st.primary().head
+			row := e.st.disp.rowOf(h)
+			rh := e.rowHeight(row)
 			vp := e.viewport.Get()
 			x := e.gutterWidth() + e.xOf(h) - float32(e.scrollX.Get())
-			y := float32(e.st.disp.rowOf(h))*e.lh - float32(e.scrollY.Get())
+			y := e.rowTop(row) - float32(e.scrollY.Get())
 			x = max(min(x, float32(vp.Width)-2), 0)
-			y = max(min(y, float32(vp.Height)-e.lh), 0)
+			y = max(min(y, float32(vp.Height)-rh), 0)
 			return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(x)), Top: core.Pt(core.Points(y)),
-				Width: core.Pt(1), Height: core.Pt(core.Points(e.lh)), Color: clear, Background: clear,
-				SelectionColor: clear, FontSize: e.font.Size, Padding: core.Edges{}, BorderWidth: 0}
+				Width: core.Pt(1), Height: core.Pt(core.Points(rh)), Color: clear, Background: clear,
+				SelectionColor: clear, FontSize: e.lineFontSize(h.line), Padding: core.Edges{}, BorderWidth: 0}
 		},
 	}
 }
@@ -816,7 +959,7 @@ func (e *ed) completionList() core.Node {
 				Children: []core.Node{
 					core.Text{ContentFunc: func() string { it, _ := item(); return string(it.Kind) }, MaxLines: 1, Class: c.CompletionKind,
 						StyleFunc: func() core.Style { return s().CompletionKind }},
-					core.Text{MaxLines: 1, Style: core.Style{FlexGrow: 1, FlexShrink: 1}, SpansFunc: func() []core.Span {
+					core.Text{MaxLines: 1, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}, SpansFunc: func() []core.Span {
 						it, hits := item()
 						return matchSpans(it.Label, hits, s().CompletionMatch, c.CompletionMatch)
 					}},
@@ -836,9 +979,10 @@ func (e *ed) completionList() core.Node {
 		return core.Overlay{
 			AnchorBounds: func() core.Bounds {
 				e.selRev.Get()
+				e.marksRev.Get()
 				b := e.caretPage()
 				q := len(e.query())
-				b.Origin.X -= core.Points(float32(q) * e.charW)
+				b.Origin.X -= core.Points(float32(q) * e.lineCharW(e.st.primary().head.line))
 				return b
 			},
 			Placement: core.PlaceBottom, Align: core.AlignStart, Offset: 2, Margin: 4,
@@ -968,13 +1112,16 @@ func (e *ed) handles() core.Node {
 				TestID: map[bool]string{true: "selection-handle-start", false: "selection-handle-end"}[start],
 				StyleFunc: func() core.Style {
 					e.selRev.Get()
+					e.marksRev.Get()
 					p := end()
-					y := float32(e.st.disp.rowOf(p)) * e.lh
+					row := e.st.disp.rowOf(p)
+					rh := e.rowHeight(row)
+					y := e.rowTop(row)
 					if start {
 						y -= knob
 					}
 					return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(e.xOf(p) - knob)), Top: core.Pt(core.Points(y)),
-						Width: core.Pt(core.Points(2 * knob)), Height: core.Pt(core.Points(e.lh + knob)), AlignItems: core.AlignCenter,
+						Width: core.Pt(core.Points(2 * knob)), Height: core.Pt(core.Points(rh + knob)), AlignItems: core.AlignCenter,
 						JustifyContent: map[bool]core.Justify{true: core.JustifyStart, false: core.JustifyEnd}[start]}
 				},
 				Responder: &core.Responder{Claims: []core.TouchClaim{{}}, Keep: true, OnMove: func(ev core.ResponderEvent) {
@@ -1023,7 +1170,18 @@ func (r *Ref) Value() string {
 // SetValue replaces the text, as an edit undo takes back.
 func (r *Ref) SetValue(text string) {
 	if r.e != nil {
-		r.e.changed(r.e.st.replaceText(text), true)
+		r.e.changed(r.e.st.replaceText(text, true), true)
+	}
+}
+
+// SetValueOutsideHistory replaces the text as SetValue does, but adds no
+// step to the undo history: what another app or a sync server changed,
+// which the user's undo must not take back. The history and the
+// selections move through the change, so undo still goes back to the
+// user's own edits. The editor's Value does the same.
+func (r *Ref) SetValueOutsideHistory(text string) {
+	if r.e != nil {
+		r.e.changed(r.e.st.replaceText(text, false), true)
 	}
 }
 
@@ -1165,7 +1323,8 @@ func (r *Ref) CaretBounds() (b Bounds, ok bool) {
 		return Bounds{}, false
 	}
 	h := r.e.st.primary().head
-	return r.e.boxOf(rect{x: r.e.xOf(h), y: float32(r.e.st.disp.rowOf(h)) * r.e.lh, w: 1, h: r.e.lh})
+	row := r.e.st.disp.rowOf(h)
+	return r.e.boxOf(rect{x: r.e.xOf(h), y: r.e.rowTop(row), w: 1, h: r.e.rowHeight(row)})
 }
 
 // ShowCompletions asks for completions at the caret.

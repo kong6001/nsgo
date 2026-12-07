@@ -5,15 +5,20 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
-// goTags returns the tags a Go command for p takes: those in GOFLAGS, which a -tags on the command line would otherwise replace, then the app's build.tags, then extra, the tool's own, each once.
+// goTags merges GOFLAGS, project tags (including release_tags for the release variant), and the tool's tags.
 func goTags(ctx context.Context, p *project, env []string, extra ...string) ([]string, error) {
 	flags, err := goFlags(ctx, p.Dir, env)
 	if err != nil {
 		return nil, err
 	}
 	tags := append(goFlagTags(flags), p.Build.Tags...)
+	if p.buildReleaseTags && !p.devClient && !p.testBinary {
+		tags = append(tags, p.Build.ReleaseTags...)
+	}
 	if p.steamBuild(envTarget(env)) {
 		tags = append(tags, steamBuildTag)
 	}
@@ -43,7 +48,7 @@ func goFlags(ctx context.Context, dir string, env []string) (string, error) {
 // goFlagTags returns the tags of GOFLAGS's -tags settings. The go command takes each GOFLAGS entry as -flag=value, with one dash or two, and a later -tags replaces an earlier one, as on a command line.
 func goFlagTags(flags string) []string {
 	var tags []string
-	for _, field := range strings.Fields(flags) {
+	for field := range strings.FieldsSeq(flags) {
 		if strings.HasPrefix(field, "--") {
 			field = field[1:]
 		}
@@ -52,7 +57,7 @@ func goFlagTags(flags string) []string {
 			continue
 		}
 		tags = tags[:0]
-		for _, tag := range strings.Split(value, ",") {
+		for tag := range strings.SplitSeq(value, ",") {
 			if tag = strings.TrimSpace(tag); tag != "" {
 				tags = append(tags, tag)
 			}
@@ -75,17 +80,7 @@ func uniqueTags(tags []string) []string {
 }
 
 // validTag reports whether tag is a build tag a //go:build line can name: letters, digits, underscores and dots.
-func validTag(tag string) bool {
-	if tag == "" {
-		return false
-	}
-	for _, r := range tag {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.') {
-			return false
-		}
-	}
-	return true
-}
+func validTag(tag string) bool { return projectcfg.ValidTag(tag) }
 
 // targetTags are the tags target's build adds to the app's, as buildHarmony, watchos.go and miniprogram.go pass them: nsgoharmony for harmonyos, nsgowatch for watchos and watchos_simulator, and miniprogramTags for every miniprogram_<platform>.
 func targetTags(target string) []string {
@@ -98,6 +93,8 @@ func targetTags(target string) []string {
 		return []string{"nsgowatch"}
 	case "miniprogram":
 		return miniprogramTags
+	case "minigame":
+		return minigameTags
 	}
 	return nil
 }

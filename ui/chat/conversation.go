@@ -21,22 +21,34 @@ const (
 // ConversationState is a transcript's scrolling and its composer's
 // measurements. Keep one per transcript, and share it with the turns and
 // the glass composer in it. The transcript scrolls without virtualizing,
-// which keeps selection across turns, so the app bounds its history.
+// which keeps selection across turns, so the app bounds its history and
+// loads older turns with OnLoadMoreAtStart.
 type ConversationState struct {
 	scroll                 *core.Ref
 	following              *core.Signal[bool]
 	composer, card, footer *core.Signal[core.Points]
 	composers              *core.Signal[int]
 	search                 *textview.Search
-	// bar is the find bar's box; focusBack is where the focus was as it opened.
+	// bar is the find bar's box; focusBack is where the focus was as it opened, in cx's tree.
 	bar, focusBack *core.Ref
-	lastY          core.Points
+	// cx is the scope that renders the conversation once it shows, whose window may not be the one of the scope that made the state.
+	cx    *core.Scope
+	lastY core.Points
+	// nearStart is set once OnLoadMoreAtStart ran, until the transcript leaves its threshold.
+	nearStart bool
 }
 
 // NewConversationState makes a state at the latest turn.
 func NewConversationState(cx *core.Scope) *ConversationState {
-	return &ConversationState{scroll: &core.Ref{}, following: core.NewSignal(cx, true), composer: core.NewSignal(cx, core.Points(140)),
-		card: core.NewSignal(cx, chatRestingCard), footer: core.NewSignal(cx, core.Points(0)), composers: core.NewSignal(cx, 0), search: textview.NewSearch(cx), bar: &core.Ref{}}
+	s := &ConversationState{scroll: &core.Ref{}, following: core.NewSignal(cx, true), composer: core.NewSignal(cx, core.Points(140)),
+		card: core.NewSignal(cx, chatRestingCard), footer: core.NewSignal(cx, core.Points(0)), composers: core.NewSignal(cx, 0), search: textview.NewSearch(cx), bar: &core.Ref{}, cx: cx}
+	// A search closed through Search().Close keeps no focus to give back, which a later Escape would take.
+	cx.Effect(func() {
+		if !s.search.IsOpen() {
+			s.focusBack = nil
+		}
+	})
+	return s
 }
 
 // AtLatest reports whether the transcript follows its end.
@@ -48,6 +60,13 @@ func (s *ConversationState) JumpToLatest() {
 	s.scroll.ScrollToEnd(false)
 }
 
+// StopFollowing stops following the end until the user returns to it or JumpToLatest, so a reply that streams in does not pull the transcript away from what the app scrolls to, such as a turn it reveals. The jump button shows meanwhile.
+func (s *ConversationState) StopFollowing() {
+	if s != nil {
+		s.following.Set(false)
+	}
+}
+
 // Scroll is the transcript's scroll view, for a bar over it (View.EdgeBar).
 func (s *ConversationState) Scroll() *core.Ref { return s.scroll }
 
@@ -55,7 +74,7 @@ func (s *ConversationState) Scroll() *core.Ref { return s.scroll }
 // for what the app overlays on an empty conversation.
 func (s *ConversationState) ComposerHeight() core.Points { return s.composer.Get() }
 
-// Search returns the transcript's search, which Conversation and FloatingConversation provide to every TextView in their children and open with Mod+F in a find bar.
+// Search returns the transcript's search, which Conversation and FloatingConversation provide to every TextView in their children and open with Mod+F in a find bar. An app opens and closes the bar with OpenSearch and CloseSearch, which give the focus back as Mod+F and Escape do; Search().Open and Close do not.
 func (s *ConversationState) Search() *textview.Search { return s.search }
 
 // SearchOpen reports whether the transcript's find bar is open.
@@ -64,30 +83,22 @@ func (s *ConversationState) SearchOpen() bool { return s.search.IsOpen() }
 // searching reports whether the find bar is open with a query, which unfolds the turns and reasoning sharing the state so that their text is searched.
 func (s *ConversationState) searching() bool { return s.search.IsOpen() && s.search.Query() != "" }
 
-// openSearch opens the find bar, noting where the focus is to give it back as the bar closes.
-func (s *ConversationState) openSearch(cx *core.Scope) {
+// OpenSearch opens the find bar, as Mod+F does, noting where the focus is to give it back as the bar closes, such as for a Find button.
+func (s *ConversationState) OpenSearch() {
 	if !s.search.IsOpen() {
-		s.focusBack = core.FocusedRef(cx)
+		s.focusBack = core.FocusedRef(s.cx)
 		s.search.Open()
 	}
 }
 
-// closeSearch closes the find bar, giving the focus back to where it was as the bar opened unless it already left the bar.
-func (s *ConversationState) closeSearch() {
+// CloseSearch closes the find bar, as Escape does, giving the focus back to where it was as the bar opened unless it already left the bar.
+func (s *ConversationState) CloseSearch() {
 	back := s.focusBack
 	s.focusBack = nil
 	if back != nil && s.bar.HoldsFocus() {
 		back.Focus()
 	}
 	s.search.Close()
-}
-
-// pause stops following until the user returns to the end, so a disclosure
-// opening under the pointer keeps its header in place.
-func (s *ConversationState) pause() {
-	if s != nil {
-		s.following.Set(false)
-	}
 }
 
 // scrolled follows the user: moving up leaves the end, and reaching it
@@ -103,6 +114,33 @@ func (s *ConversationState) scrolled(e core.ScrollEvent) {
 	s.lastY = e.Offset.Y
 }
 
+// scrolledNearStart runs load once each time the transcript comes within threshold viewports of its start (1 when 0) while the user has left the end, or while it all fits: not as it opens, before it reaches its end. Reports from before a scroll the transcript asked for applied do not count.
+func (s *ConversationState) scrolledNearStart(e core.ScrollEvent, threshold float32, load func()) {
+	if load == nil || e.Stale {
+		return
+	}
+	if threshold <= 0 {
+		threshold = 1
+	}
+	if e.Offset.Y > e.Size.Height*core.Points(threshold) {
+		s.nearStart = false
+		return
+	}
+	fits := e.ContentSize.Height <= e.Size.Height
+	if !s.nearStart && (fits || !s.following.GetUntracked()) {
+		s.nearStart = true
+		load()
+	}
+}
+
+// onScroll is the transcript's OnScroll: it follows the user and asks for older turns near the start.
+func (s *ConversationState) onScroll(threshold float32, load func()) func(core.ScrollEvent) {
+	return func(e core.ScrollEvent) {
+		s.scrolled(e)
+		s.scrolledNearStart(e, threshold, load)
+	}
+}
+
 // grown keeps a following transcript at its end.
 func (s *ConversationState) grown(core.Bounds) {
 	if s.following.GetUntracked() {
@@ -115,12 +153,16 @@ func (s *ConversationState) grown(core.Bounds) {
 // its parent a bounded height. Label its button with JumpLabel. It follows
 // the end, and yields as the user scrolls up. ContentWidth caps the
 // transcript's reading width, centered; zero fills the conversation.
+//
+// OnLoadMoreAtStart asks for older turns, as List's does: it runs once each time the user scrolls within LoadMoreAtStartThreshold viewports (1 when 0) of the start, and again only after leaving that zone. Turns the app then puts before the others, in an Each keyed by turn, keep the turn the user reads in place (Scroll.AnchorContent).
 type Conversation struct {
-	State        *ConversationState
-	JumpLabel    string
-	ContentWidth core.Points
-	Children     []core.Node
-	TestID       string
+	State                    *ConversationState
+	JumpLabel                string
+	ContentWidth             core.Points
+	Children                 []core.Node
+	OnLoadMoreAtStart        func()
+	LoadMoreAtStartThreshold float32
+	TestID                   string
 }
 
 // Render implements core.Node.
@@ -128,7 +170,7 @@ func (v Conversation) Render(cx *core.Scope) core.Node {
 	s := v.State
 	setupSearch(cx, s)
 	return core.View{TestID: v.TestID, Style: ui.FillRest, Children: []core.Node{
-		core.Scroll{Ref: s.scroll, OnScroll: s.scrolled, Style: ui.FillRest, Children: []core.Node{
+		core.Scroll{Ref: s.scroll, OnScroll: s.onScroll(v.LoadMoreAtStartThreshold, v.OnLoadMoreAtStart), AnchorContent: true, Style: ui.FillRest, Children: []core.Node{
 			chatTranscript(s, v.ContentWidth, core.Edges{Top: 22, Right: 20, Bottom: 22, Left: 20}, v.Children, nil),
 		}},
 		core.Show{When: func() bool { return !s.AtLatest() }, Then: func(cx *core.Scope) core.Node {
@@ -142,9 +184,9 @@ func (v Conversation) Render(cx *core.Scope) core.Node {
 func chatTranscript(s *ConversationState, width core.Points, pad core.Edges, children []core.Node, clearance func() core.Style) core.Node {
 	column := []core.Node{core.View{Style: chatColumn(width).Merge(core.Style{Gap: 48}), Children: children}}
 	if clearance != nil {
-		column = append(column, core.View{Style: core.Style{FlexShrink: 0}, StyleFunc: clearance})
+		column = append(column, core.View{Style: core.Style{FlexShrink: core.NoShrink}, StyleFunc: clearance})
 	}
-	return core.View{OnLayout: s.grown, Style: core.Style{MinWidth: core.Pt(0), FlexShrink: 0, AlignItems: core.AlignCenter, Padding: pad}, Children: column}
+	return core.View{OnLayout: s.grown, Style: core.Style{MinWidth: core.Pt(0), FlexShrink: core.NoShrink, AlignItems: core.AlignCenter, Padding: pad}, Children: column}
 }
 
 // chatColumn is a reading column's style: the full width, capped at width
@@ -210,15 +252,18 @@ func chatGlassEdge(cx *core.Scope, rim core.Color) core.Color {
 // with Glass set. It manages no title bar: TopInset clears a bar the host
 // overlays, which the transcript scrolls under. ContentWidth caps the
 // reading width of the transcript and the composer, centered; zero fills
-// the conversation.
+// the conversation. OnLoadMoreAtStart and LoadMoreAtStartThreshold are
+// Conversation's.
 type FloatingConversation struct {
-	State        *ConversationState
-	JumpLabel    string
-	ContentWidth core.Points
-	Children     []core.Node
-	Composer     []core.Node
-	TopInset     core.Points
-	TestID       string
+	State                    *ConversationState
+	JumpLabel                string
+	ContentWidth             core.Points
+	Children                 []core.Node
+	Composer                 []core.Node
+	TopInset                 core.Points
+	OnLoadMoreAtStart        func()
+	LoadMoreAtStartThreshold float32
+	TestID                   string
 }
 
 // Render implements core.Node.
@@ -232,7 +277,7 @@ func (v FloatingConversation) Render(cx *core.Scope) core.Node {
 	return core.View{TestID: v.TestID, Style: ui.FillRest, Children: []core.Node{
 		// A transparent background keeps the edge a bare blur: its usual tint
 		// would wash out the transcript.
-		core.Scroll{Ref: s.scroll, OnScroll: s.scrolled, EdgeEffects: core.EdgeEffects{Top: core.EdgeEffectSoft, Bottom: core.EdgeEffectSoft}, TestID: "chat-transcript",
+		core.Scroll{Ref: s.scroll, OnScroll: s.onScroll(v.LoadMoreAtStartThreshold, v.OnLoadMoreAtStart), AnchorContent: true, EdgeEffects: core.EdgeEffects{Top: core.EdgeEffectSoft, Bottom: core.EdgeEffectSoft}, TestID: "chat-transcript",
 			Behavior: core.ScrollBehavior{KeyboardDismissMode: core.KeyboardDismissInteractive},
 			Style:    ui.FillRest.Merge(transparent), Children: []core.Node{
 				chatTranscript(s, v.ContentWidth, core.Edges{Top: 22 + inset, Right: 20, Left: 20}, v.Children, func() core.Style {
@@ -265,12 +310,13 @@ func (v FloatingConversation) Render(cx *core.Scope) core.Node {
 // setupSearch provides the transcript's search to its text views, opens it with Mod+F and stops following the end as a match is revealed, so a streaming reply does not pull the transcript away from it.
 func setupSearch(cx *core.Scope, s *ConversationState) {
 	textview.ProvideSearch(cx, s.search)
-	cx.OnKeyWith("mod+f", core.KeyOptions{When: core.KeyAlways}, func() { s.openSearch(cx) })
+	s.cx = cx
+	cx.OnKeyWith("mod+f", core.KeyOptions{When: core.KeyAlways}, s.OpenSearch)
 	last := 0
 	cx.Effect(func() {
 		selected := s.search.Selected()
 		if selected != 0 && selected != last {
-			s.pause()
+			s.StopFollowing()
 		}
 		last = selected
 	})

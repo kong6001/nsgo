@@ -72,20 +72,22 @@ var (
 	cbWebDownloadFailed      uintptr
 	cbWebScheme              uintptr
 
-	cbShield           uintptr
-	cbTouch            uintptr
-	cbViewClassInit    uintptr
-	cbViewDispose      uintptr
-	cbViewSizeAllocate uintptr
-	cbViewFocus        uintptr
-	cbViewSnapshot     uintptr
-	cbViewContains     uintptr
-	cbVideoPrepared    uintptr
-	cbVideoPlaying     uintptr
-	cbVideoSize        uintptr
-	cbVideoEnded       uintptr
-	cbVideoError       uintptr
-	cbVideoProgress    uintptr
+	cbShield               uintptr
+	cbTouch                uintptr
+	cbViewClassInit        uintptr
+	cbViewDispose          uintptr
+	cbViewSizeAllocate     uintptr
+	cbViewFocus            uintptr
+	cbViewSnapshot         uintptr
+	cbViewContains         uintptr
+	cbRangeIfaceInit       uintptr
+	cbRangeSetCurrentValue uintptr
+	cbVideoPrepared        uintptr
+	cbVideoPlaying         uintptr
+	cbVideoSize            uintptr
+	cbVideoEnded           uintptr
+	cbVideoError           uintptr
+	cbVideoProgress        uintptr
 
 	cbSettingsChanged       uintptr
 	cbDisplaysChanged       uintptr
@@ -95,6 +97,7 @@ var (
 	cbTick                  uintptr
 	cbTickWatch             uintptr
 	cbYield                 uintptr
+	cbRevealLayout          uintptr
 
 	cbNotificationAction    uintptr
 	cbNotificationClosed    uintptr
@@ -163,6 +166,8 @@ func init() {
 	cbViewFocus = newCallback(viewFocusCallback)
 	cbViewSnapshot = newCallback(viewSnapshotCallback)
 	cbViewContains = newCallback(viewContainsCallback)
+	cbRangeIfaceInit = newCallback(rangeIfaceInitCallback)
+	cbRangeSetCurrentValue = newCallback(rangeSetCurrentValueCallback)
 
 	cbSettingsChanged = newCallback(settingsChangedCallback)
 	cbDisplaysChanged = newCallback(displaysChangedCallback)
@@ -171,6 +176,7 @@ func init() {
 	cbTick = newCallback(tickCallback)
 	cbTickWatch = newCallback(tickWatchCallback)
 	cbYield = newCallback(yieldCallback)
+	cbRevealLayout = newCallback(revealLayoutCallback)
 	cbPreviewSelection = newCallback(previewSelectionCallback)
 	cbPreviewProperties = newCallback(previewPropertiesCallback)
 	cbPreviewOwner = newCallback(previewOwnerCallback)
@@ -183,12 +189,6 @@ func init() {
 	cbX11HotKeyEvent = newCallback(x11HotKeyEvent)
 	cbFrontmostEvent = newCallback(frontmostEvent)
 	cbSecretPrompt = newCallback(secretPromptCompleted)
-
-	cbGPURealize = newCallback(gpuRealizeCallback)
-	cbGPUResize = newCallback(gpuResizeCallback)
-	cbGPURender = newCallback(gpuRenderCallback)
-	cbGPUUnrealize = newCallback(gpuUnrealizeCallback)
-	cbGPUFlush = newCallback(gpuFlushCallback)
 
 	cbDropMotion = newCallback(dropMotionCallback)
 	cbDropLeave = newCallback(dropLeaveCallback)

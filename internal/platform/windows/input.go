@@ -21,7 +21,7 @@ package windows
 // gets it back when the modal goes; Tab moves the focus between the fields
 // within the newest modal. Return submits; the IME takes the keys it uses
 // while it composes (they come as VK_PROCESSKEY), so a return that commits
-// a composition submits nothing. Escape blurs the field.
+// a composition submits nothing. Escape goes back, then blurs the field.
 
 import (
 	"math"
@@ -282,7 +282,7 @@ func (in *textInput) onRichEditChange() {
 	in.reportSelection()
 	in.wakeCaret()
 	in.caretMoved()
-	in.w.placeIME()
+	in.w.followCaretIME()
 	if in.v != nil {
 		in.w.redrawView(in.v)
 	}
@@ -296,7 +296,7 @@ func (in *textInput) onRichEditSelChange() {
 	in.syncFromRichEdit()
 	in.reportSelection()
 	in.caretMoved()
-	in.w.placeIME()
+	in.w.followCaretIME()
 	if in.v != nil {
 		in.w.redrawView(in.v)
 	}
@@ -304,6 +304,10 @@ func (in *textInput) onRichEditSelChange() {
 
 // onRichEditScroll handles RichEdit's EN_VSCROLL / EN_HSCROLL notifications.
 func (in *textInput) onRichEditScroll() {
+	in.afterRichEditScroll(true)
+}
+
+func (in *textInput) afterRichEditScroll(showBar bool) {
 	if in == nil || in.w == nil {
 		return
 	}
@@ -313,8 +317,11 @@ func (in *textInput) onRichEditScroll() {
 			in.scroll = pos
 			in.contentHeight = ch
 		}
-		if in.scroll != old && in.v != nil {
+		if showBar && in.scroll != old && !in.config.HideIndicator && in.v != nil {
 			in.w.showBar(in.v)
+		}
+		if in.v != nil {
+			in.reportScroll(false)
 		}
 	}
 	in.caretMoved()
@@ -420,8 +427,9 @@ func (in *textInput) makeLayout(units []uint16, align uintptr) *comObject {
 		baseline := (lineHeight-(m.ascent+m.descent)*size)/2 + m.ascent*size
 		layout.callF(formatSetLineSpacing, 0b110, dwLineSpacingUniform, f32(lineHeight), f32(baseline))
 	}
-	if t := typography(s.Font.Variant); t != nil && n > 0 {
+	if t := typography(s.Font); t != nil && n > 0 {
 		layout.callRange(layoutSetTypography, 0, 0, uint32(n), t.ptr())
+		t.release()
 	}
 	if ls := float32(s.LetterSpacing); ls != 0 && n > 0 {
 		if l1 := layout.query(&iidDWriteTextLayout1); l1 != nil {
@@ -570,31 +578,38 @@ func (in *textInput) scrollDelta(dy driver.Points) bool {
 		return false
 	}
 	if in.re != nil {
+		if pos, _, ok := in.re.vScrollMetrics(); ok {
+			in.scroll = pos
+		}
+	}
+	return in.setScroll(in.scroll+float32(dy), true)
+}
+
+// setScroll moves the editor without acknowledging an app scroll command:
+// wheel and scrollbar drags use the same native offset as ScrollTo, while
+// showBar is true only for user-driven scrolls.
+func (in *textInput) setScroll(y float32, showBar bool) bool {
+	if !in.multiline() {
+		return false
+	}
+	if in.re != nil {
 		if pos, ch, ok := in.re.vScrollMetrics(); ok {
 			in.scroll = pos
 			in.contentHeight = ch
 		}
-		maxScroll := max(in.contentHeight-in.height, 0)
-		if maxScroll <= 0 {
+		to := min(max(y, 0), max(in.contentHeight-in.height, 0))
+		if to == in.scroll {
 			return false
 		}
-		to := min(max(in.scroll+float32(dy), 0), maxScroll)
-		if to == in.scroll || !in.re.setVScroll(to) {
+		old := in.scroll
+		in.re.suppressNotify++
+		moved := in.re.setVScroll(to)
+		in.re.suppressNotify--
+		if !moved {
 			return false
 		}
-		if pos, ch, ok := in.re.vScrollMetrics(); ok {
-			in.scroll = pos
-			in.contentHeight = ch
-		} else {
-			in.scroll = to
-		}
-		if in.w != nil && in.v != nil {
-			in.w.showBar(in.v)
-			in.w.redrawView(in.v)
-		}
-		if in.w != nil {
-			in.caretMoved()
-		}
+		in.scroll = old
+		in.afterRichEditScroll(showBar)
 		return true
 	}
 	if in.contentHeight == 0 && in.w != nil {
@@ -602,17 +617,13 @@ func (in *textInput) scrollDelta(dy driver.Points) bool {
 			in.contentHeight = layoutMetrics(l).height
 		}
 	}
-	maxScroll := max(in.contentHeight-in.height, 0)
-	if maxScroll <= 0 {
-		return false
-	}
-	to := min(max(in.scroll+float32(dy), 0), maxScroll)
+	to := min(max(y, 0), max(in.contentHeight-in.height, 0))
 	if to == in.scroll {
 		return false
 	}
 	in.scroll = to
 	if in.w != nil && in.v != nil {
-		if !in.config.HideIndicator {
+		if showBar && !in.config.HideIndicator {
 			in.w.showBar(in.v)
 		}
 		in.w.redrawView(in.v)
@@ -763,6 +774,11 @@ func (in *textInput) maxScroll() float32 {
 	if !in.multiline() || in.model.text == "" && !in.model.composing() {
 		return 0
 	}
+	if in.re != nil {
+		if _, height, ok := in.re.vScrollMetrics(); ok {
+			return max(height-in.height, 0)
+		}
+	}
 	layout := in.textLayout()
 	if layout == nil {
 		return 0
@@ -772,7 +788,7 @@ func (in *textInput) maxScroll() float32 {
 
 // reportScroll reports a multiline field's scroll offset and scrollable size.
 func (in *textInput) reportScroll(force bool) {
-	if !in.multiline() || in.v.deleted || in.w.engine == nil {
+	if !in.multiline() || in.v == nil || in.v.deleted || in.w == nil || in.w.engine == nil {
 		return
 	}
 	maxY := in.maxScroll()
@@ -803,13 +819,10 @@ func (in *textInput) scrollTo(p driver.Point) {
 	}
 	in.scrollApplied++
 	in.setSize(float32(in.config.Content.Size.Width), float32(in.config.Content.Size.Height))
-	maxY := in.maxScroll()
-	next := min(max(float32(p.Y), 0), maxY)
-	if next != in.scroll {
-		in.scroll = next
-		in.w.redrawView(in.v)
+	in.setScroll(float32(p.Y), false)
+	if in.lastScrollApplied != in.scrollApplied {
+		in.reportScroll(true)
 	}
-	in.reportScroll(true)
 }
 
 // wakeCaret shows the caret for a whole blink: typing and moving never
@@ -943,7 +956,7 @@ func (in *textInput) draw(p *painter, world matrix) {
 }
 
 func (in *textInput) drawScrollBar(p *painter) {
-	if in.v == nil || in.v.barAlpha <= 0 {
+	if in.config.HideIndicator || in.v == nil || in.v.barAlpha <= 0 {
 		return
 	}
 	if thumb, _, ok := in.bar().Indicator(); ok {
@@ -1027,6 +1040,7 @@ func (w *window) setFocus(in *textInput) {
 		old.relayout()
 		old.compose()
 		w.focus = nil
+		w.keyMatcher.Reset()
 		if w.selecting == old {
 			w.selecting = nil
 		}
@@ -1034,6 +1048,7 @@ func (w *window) setFocus(in *textInput) {
 	}
 	if in != nil {
 		w.focus = in
+		w.keyMatcher.Reset()
 		in.focused = true
 		in.active = !w.inactive
 		if re := in.ensureRichEdit(); re != nil {
@@ -1359,6 +1374,15 @@ func (w *window) placeIME() {
 	})
 }
 
+// followCaretIME places the IME's windows after a caret or layout change,
+// when imeFollowsCaret says to.
+func (w *window) followCaretIME() {
+	if in := w.focusedField(); in != nil && !imeFollowsCaret(in.re != nil, in.re != nil && in.re.composing) {
+		return
+	}
+	w.placeIME()
+}
+
 // compositionUnits returns a composition string of the context
 // (GCS_COMPSTR, GCS_RESULTSTR, GCS_COMPATTR) as bytes.
 func compositionBytes(himc, which uintptr) []byte {
@@ -1561,7 +1585,7 @@ func (in *textInput) afterEdit(changed bool) {
 	in.wakeCaret()
 	in.reveal()
 	w.invalidate()
-	w.placeIME()
+	w.followCaretIME()
 }
 
 // reportSelection reports the selection in UTF-16 units, if it moved.
@@ -1613,7 +1637,7 @@ func (in *textInput) selectRange(r driver.TextRange) {
 		if in.focused {
 			in.wakeCaret()
 			in.reveal()
-			in.w.placeIME()
+			in.w.followCaretIME()
 		}
 		in.w.invalidate()
 		return
@@ -1670,10 +1694,10 @@ func (in *textInput) caretColor() driver.Color {
 // configure applies an input's look and behavior.
 func (in *textInput) configure(c *driver.InputConfig) {
 	old := in.config
-	if old.Style.Font != c.Style.Font {
+	if !old.Style.Font.Equal(c.Style.Font) {
 		releaseAll(&in.format)
 	}
-	if old.Style != c.Style || old.Masked != c.Masked || old.Multiline != c.Multiline {
+	if !old.Style.Equal(c.Style) || old.Masked != c.Masked || old.Multiline != c.Multiline {
 		in.relayout()
 		in.scroll = 0
 		if old.Multiline != c.Multiline {

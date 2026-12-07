@@ -114,3 +114,28 @@ func TestScrollbarThemeReplacesPhoneHandle(t *testing.T) {
 		t.Fatalf("short scroll view custom scrollbar opacity = %v, want 0", op)
 	}
 }
+
+func TestScrollbarEscapeCancelsADrag(t *testing.T) {
+	var dragged *core.Ref
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		dragged = &core.Ref{}
+		bar := core.Style{Position: core.Absolute, Top: core.Pt(0), Bottom: core.Pt(0), Right: core.Pt(0), Width: core.Pt(24)}
+		return core.View{Style: core.Style{Width: core.Pt(390), Height: core.Pt(200)}, Children: []core.Node{
+			core.Scroll{Ref: dragged, TestID: "dragged", HideIndicator: true, Style: core.Style{FlexGrow: 1},
+				Children: []core.Node{core.View{Style: core.Style{Height: core.Pt(1000)}}}},
+			base.Scrollbar{TestID: "dbar", Mode: func() base.ScrollbarMode { return base.ScrollbarAlways }, Style: bar,
+				Scroll: func() *core.Ref { return dragged }},
+		}}
+	}, nsgotest.Environment(core.Environment{OS: core.OSIOS, Idiom: core.IdiomPhone}), nsgotest.Size(390, 400))
+	f := app.Touch("dbar", core.Point{X: 12, Y: 10})
+	f.Move(core.Point{X: 12, Y: 110})
+	if got := app.Find("dragged").Offset.Y; got <= 400 {
+		t.Fatalf("the drag scrolled to %v, want past 400", got)
+	}
+	app.Key("escape")
+	f.Move(core.Point{X: 12, Y: 150})
+	f.Lift()
+	if got := app.Find("dragged").Offset.Y; got != 0 {
+		t.Errorf("after Escape the target is at %v, want where the drag started", got)
+	}
+}

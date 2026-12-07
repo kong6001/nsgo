@@ -22,7 +22,9 @@ core.Canvas{
 }
 ```
 
-The recording follows the web's `CanvasRenderingContext2D`: `Save` and `Restore`, transforms, paths of lines, curves, rectangles and arcs, fills and strokes with colors and gradients, clipping, dashes, shadows, text and images. `core.ParsePath` makes a `core.Path` from SVG path data, and `FillFromView` and `StrokeFromView` take the canvas view's inherited `Fill` and `Stroke` styles, so a chart follows the app's theme.
+The recording follows the web's `CanvasRenderingContext2D`: `Save` and `Restore`, transforms, paths of lines, curves, rectangles and arcs, fills and strokes with colors and gradients, clipping, dashes, shadows, text and images. `core.ParsePath` makes a `core.Path` from SVG path data. A `Path` measures itself for animations along it: `Length`, the point and direction at a length (`PointAt`, `TangentAt`), `Trim` for the part between two lengths, which draws a path on as it grows, and `Segments`, its moves, lines, curves and closes with arcs and shapes turned into cubic curves, to interpolate between two paths. `FillFromView` and `StrokeFromView` take the canvas view's inherited `Fill` and `Stroke` styles, so a chart follows the app's theme.
+
+On `Drawing` and `Path`, `Ellipse`, `Arc`, `EllipseArc` and `ArcTo` leave the path unchanged if any radius passed to the method is negative. Zero is allowed.
 
 On the web, canvases inside a zoomed `core.Scroll` or a scaled `Style.Transform` / `AnimatedStyle` replay at the cumulative scale once the motion rests, up to four times the screen's pixel ratio. A canvas whose zoomed bitmap would exceed 4096 × 4096 pixels draws only its visible part and updates as it scrolls or pans, keeping lines and glyphs sharp without rerunning `Draw`. Apple, Android, Windows and Linux likewise keep zoomed canvases and text sharp under both scroll zoom and style transforms.
 
@@ -48,7 +50,7 @@ core.Canvas{
 
 ## Text, images and parts
 
-`MeasureText`, `TextMetrics` and `SetTextAlign` lay text out on the platform's text engine, so labels use the same fonts as the rest of the app. `DrawImage`, `DrawImageIn` and `DrawImageFrom` draw pictures, `DrawSVG` and `DrawSVGIn` draw parsed `*core.SVG` documents (`core.ParseSVG`) at their intrinsic size or fitted into a rectangle — with `<text>` and `<tspan>` elements measured and rendered by the platform's own text engine and `currentColor` taken from the drawing's fill color — and `OnPress` can test the last drawing with `IsPointInPath` and `IsPointInStroke`. Native backends cache the 64 most recently drawn unkept canvas image sources; call `release := cx.KeepImage(src)` to pin sprite atlases or long-lived textures out of that eviction bound until `release()` runs or `cx` disposes.
+`MeasureText`, `TextMetrics` and `SetTextAlign` lay text out on the platform's text engine, so labels use the same fonts as the rest of the app. `FillTextBox` and `StrokeTextBox` draw text wrapped at a width, each line aligned within it by `SetTextAlign`, and `WrapText` returns those lines, so a paragraph's height is the last line's bottom. `DrawImage`, `DrawImageIn` and `DrawImageFrom` draw pictures, `DrawSVG` and `DrawSVGIn` draw parsed `*core.SVG` documents (`core.ParseSVG`) at their intrinsic size or fitted into a rectangle — with `<text>` and `<tspan>` elements measured and rendered by the platform's own text engine and `currentColor` taken from the drawing's fill color — and `OnPress` can test the last drawing with `IsPointInPath` and `IsPointInStroke`. Native backends cache the 64 most recently drawn unkept canvas image sources; call `release := cx.KeepImage(src)` to pin sprite atlases or long-lived textures out of that eviction bound until `release()` runs or `cx` disposes.
 
 ```go
 badge := core.MustParseSVG([]byte(`<svg viewBox="0 0 120 40">
@@ -61,20 +63,28 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 Scaled bitmaps use smooth sampling by default. For pixel art, call `d.SetImageSmoothing(false)` before `DrawImage`, `DrawImageFrom` or `DrawAtlas`, or set `ctx.imageSmoothingEnabled = false` in TSX. `Save` and `Restore` keep the setting with the rest of the drawing state. Nearest-neighbor sampling is available on Apple platforms, Windows, Linux, Android and the web; HarmonyOS and mini programs apply it too, though their output is not yet checked on devices.
 
+Text snaps to the pixel grid by default, as the rest of the app's does, which keeps it crisp but makes text that moves by fractions of a pixel, such as a frame of an animation, jump. Call `d.SetTextRendering(core.TextRenderingGeometricPrecision)`, or set `ctx.textRendering = "geometricPrecision"` in TSX, to place glyphs exactly, so moving, scaling or rotating text glides and its fill stays on its `StrokeText` outline. `Save` and `Restore` keep the setting. Layout and measurement are the same either way. macOS, iOS, Windows, Linux and the web honor it, and Android's canvases always place glyphs exactly.
+
 `d.DrawVertices(image, vertices)` draws a textured mesh. Each consecutive three `core.CanvasVertex` values make one triangle. Set `Position` in canvas points and `TexCoord` in image points, as in `DrawImageFrom`. Each vertex's `Color` multiplies the texture and interpolates over the triangle. Its zero value leaves the texture unchanged. Update the points and record the drawing again to deform the mesh. The image can be any `ImageSource`, including a pixel buffer or an `OffscreenImage`'s `Source()`; Android's canvases and mini programs draw no offscreen images yet. `SetImageSmoothing(false)` applies to meshes too. The web needs inline or same-origin images for arbitrary meshes. Mini programs draw meshes with the web's player, which is not yet checked in WeChat DevTools or on a device. HarmonyOS clips each triangle and draws the image through its affine transform; as with `DrawImage`, it draws encoded images and pixel buffers but not offscreen images, and it plays each triangle's average vertex alpha but no color tint. It hides the seams between opaque triangles only, and is not yet checked on a device.
 
 `DrawTintedImage`, `DrawTintedImageIn` and `DrawTintedImageFrom` multiply an image's sRGB and alpha channels by a color before compositing. With the default source-over mode, transparent pixels leave the backdrop visible. Use `drawTintedImage(image, tint, ...args)` in TSX with the same coordinate forms as `drawImage`. A cross-origin source on the web must permit anonymous CORS requests for its pixels to be tinted. HarmonyOS tints images from bytes, the app's resources and pixel buffers, though it is not yet checked on a device; offscreen images are not drawn there yet.
 
 Use `d.DrawAtlas(source, rects, xforms, alphas)` to draw many sprites from one image in order. Each `core.Bounds` selects a tile in the image's own points. The matching `core.RSXform` maps the tile's top-left corner to `TX, TY`, with `SCos` and `SSin` set to the scale times the cosine and sine of the rotation. For example, `core.RSXform{SCos: 0.5, TX: 40, TY: 20}` draws a 32-point tile at half size at (40, 20). Pass `nil` for full sprite opacity, or supply factors that multiply the current drawing alpha.
 
-`Drawing.Node` names a part of a drawing, such as a chart's bar or a map's region, with bounds, a role, a label and a selected state. Assistive technology reads those parts as the canvas's children, and tests find them by label, text or test ID; a press on one is a press at its center.
+`Drawing.Node` names a part of a drawing — such as a chart's bar, a slider, a toggle or a dialog — with an `ID`, bounds, a role, a label, a `Hint`, numeric range (`Value`, `Min`, `Max`, `Step`) and `ValueText`, states (`Selected`, `Disabled`, `Expanded`, `Checked` tri-state and `Busy`), a `Live` region (`core.LiveRegionPolite` or `core.LiveRegionAssertive`) and `Actions` (`core.CanvasActionActivate`, `CanvasActionIncrement`, `CanvasActionDecrement`, `CanvasActionScroll`, `CanvasActionDismiss`). Assistive technology reads those parts as the canvas's children, delivers node actions to `Canvas.OnAccessibilityAction` (falling back to pressing at the node's center when unset) and moves focus to a node with `Ref.SetAccessibilityFocusNode(id)`. In `nsgotest`, selectors find nodes by `id:`, `label:`, `text:`, `role:`, `hint:`, `value:`, `live:` and `state:`, and `AccessibilityAction` runs their actions.
 
 ```go
 d.Node(core.CanvasNode{
-	Bounds: core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:   core.RoleButton,
-	Label:  "Open the report",
-	TestID: "report",
+	ID:        "volume",
+	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:      core.RoleAdjustable,
+	Label:     "Volume",
+	Hint:      "Swipe up or down to adjust",
+	Value:     level,
+	Min:       0,
+	Max:       100,
+	Step:      10,
+	ValueText: fmt.Sprintf("%.0f%%", level),
 })
 ```
 
@@ -160,6 +170,10 @@ d.ClearShader()
 `image0At` reads the texel under a point, so a program that magnifies blends neighboring texels itself. An `AnimatedNode` among the uniforms redraws the canvas on the frame clock, without a commit, as `Bind` does. A WGSL program reads `nsh.time` as 0 there. Apple platforms, Windows, Linux and the web shade canvases. Android, HarmonyOS, watchOS and mini programs leave `DrawShader` out and draw shaded images plain.
 
 `core.ShaderEffect` draws its children through WGSL and `core.ScreenEffect` covers the surface. `core.ShaderTransition` and `core.ScreenTransition` sample the pictures before and after `Value` changes. `core.TransitionShader` does this for navigation and dialogs. On Android, capturing views for effects requires Android 10 or later and OpenGL ES 3.0 with external texture support. `core.Canvas` and `core.Shader` both take `Label` and their children draw over them.
+
+## Exporting a drawing
+
+Call `cx.RenderDrawing(d, size, scale, done)` to rasterize a recorded `*core.Drawing` off the screen into an `image.Image` (`*image.RGBA`) without opening a window, ready for `image/png` export or thumbnailing. `cx.Env().CanRenderDrawings()` reports whether the target supports it (macOS, iOS, tvOS, watchOS, Windows, Linux and the web); elsewhere `RenderDrawing` calls `done` with `core.CodeUnavailable`. `size` is in points, `scale` is pixels per point (both finite and positive, up to 16 Mi pixels), and animation slots and view paints must already be resolved. A drawing recorded outside a canvas, such as for `RenderDrawing` or `nsgotest.Render`, measures its text with the engine `core.NewDrawing(engine)` gives it, such as `nsgotest.PlatformTextEngine()`; a zero `core.Drawing` approximates, placing centered and end-aligned text by an estimate.
 
 ## Next
 

@@ -15,6 +15,12 @@ func (s *Surface) Press(selector string) {
 	s.open().Press(selector)
 }
 
+// DoublePress delegates to App.DoublePress in this surface.
+func (s *Surface) DoublePress(selector string) {
+	s.app.t.Helper()
+	s.open().DoublePress(selector)
+}
+
 // PressWith delegates to App.PressWith in this surface.
 func (s *Surface) PressWith(selector string, mods core.Modifiers) {
 	s.app.t.Helper()
@@ -267,6 +273,12 @@ func (s *Surface) ScrollTo(selector string, offset core.Point) {
 	s.open().ScrollTo(selector, offset)
 }
 
+// ScrollIntoView delegates to App.ScrollIntoView in this surface.
+func (s *Surface) ScrollIntoView(selector string) {
+	s.app.t.Helper()
+	s.open().ScrollIntoView(selector)
+}
+
 // Pan delegates to App.Pan in this surface.
 func (s *Surface) Pan(selector string, translations ...core.Point) {
 	s.app.t.Helper()
@@ -343,6 +355,12 @@ func (s *Surface) PresentModal(selector string, size core.Size, insets core.Edge
 func (s *Surface) DropFiles(selector string, uris ...string) {
 	s.app.t.Helper()
 	s.open().DropFiles(selector, uris...)
+}
+
+// DragFilesOut delegates to App.DragFilesOut in this surface.
+func (s *Surface) DragFilesOut(selector string, op core.DragOperation) []string {
+	s.app.t.Helper()
+	return s.open().DragFilesOut(selector, op)
 }
 
 // AccessibilityAction delegates to App.AccessibilityAction in this surface.
@@ -557,7 +575,7 @@ func (s *Surface) Screenshot(name string) {
 
 // Post queues fn with App.Post's scheduling. The surface is checked on the test goroutine before fn is handed to the app's graph. Like App.Post, it is safe to call from any goroutine; fn takes no test steps.
 func (s *Surface) Post(fn func()) {
-	s.app.postTest(func() {
+	s.app.postFromCaller(func() {
 		if t := s.app.target; t != nil && !t.live {
 			deadline := time.Now().Add(settleWait)
 			// Finish a previous step's barrier before starting one ordered after the graph callbacks already dispatched by this queue.

@@ -1,6 +1,6 @@
 ---
 title: 嵌入
-description: 把 NSGo 应用放进你自己的 iOS、Android、桌面或网页应用。
+description: 把 NSGo 应用放进你自己的 iOS、tvOS、Android、桌面或网页应用。
 group: 工具链
 order: 23
 ---
@@ -11,15 +11,16 @@ order: 23
 
 ```sh
 nsgo build -embed -target ios examples/embedded
+nsgo build -embed -target tvos examples/embedded
 nsgo build -embed -target android_arm64 examples/embedded
 nsgo build -target web examples/embedded
 ```
 
-iOS 构建写出 `<Name>.xcframework` 和 `<Name>Resources`；Android 构建写出 `<Name>.aar`；Web 构建写出包含 `nsgo.json` 和加载器的目录。
+iOS 和 tvOS 构建写出 `<Name>.xcframework` 和 `<Name>Resources`；Android 构建写出 `<Name>.aar`；Web 构建写出包含 `nsgo.json` 和加载器的目录。
 
-## iOS
+## iOS 与 tvOS
 
-应用导入 `base/terminal` 时，构建还会在应用框架旁生成 `GhosttyVT.xcframework`。无论应用框架是静态还是 `-dynamic` 动态形式，都要将此配套框架加入宿主目标并选择 **Embed & Sign**。它包含真机、Intel 和 Apple 芯片模拟器及 Mac Catalyst 的库；保留 `GhosttyVT.framework` 名称。
+应用导入 `base/terminal` 时，构建还会在应用框架旁生成 `GhosttyVT.xcframework`。无论应用框架是静态还是 `-dynamic` 动态形式，都要将此配套框架加入宿主目标并选择 **Embed & Sign**。iOS 配套框架包含真机、Intel 和 Apple 芯片模拟器及 Mac Catalyst 的库，tvOS 配套框架包含 Apple TV 真机及 Intel 和 Apple 芯片模拟器的库；保留 `GhosttyVT.framework` 名称。
 
 把框架作为静态库加入应用目标（不要嵌入），把资源目录作为文件夹引用加入，然后 `import <Name>`。在应用启动时、第一个视图之前调用一次 `NSGoStart()`。静态库的代码属于宿主应用，因此由宿主应用的隐私清单声明 NSGo 用到的需要理由的 API：用户默认设置（`CA92.1`）、文件时间戳（`C617.1`）和系统启动时间（`35F9.1`）；`-dynamic` 框架则在自己的 `PrivacyInfo.xcprivacy` 中声明它们。
 
@@ -53,7 +54,7 @@ view.register(component: "host.badge") { context in Badge(context) }
 
 ## Android
 
-arm64 应用导入 `base/terminal` 时，AAR 会将 `jni/arm64-v8a/libghostty-vt.so` 放在 `libnsgo.so` 旁；宿主须保留本地库提取设置。Android 预编译库和终端加载器依赖 [#1452](https://github.com/nsgo-dev/nsgo/issues/1452)；目前没有 x86_64 终端库。
+arm64 应用导入 `base/terminal` 时，AAR 会将 `jni/arm64-v8a/libghostty-vt.so` 放在 `libnsgo.so` 旁（需要 Android 10 / API 29 及以上）；宿主须保留本地库提取设置。目前没有 Android x86_64 终端库。
 
 把 AAR 加入应用模块，并让原生库被解压，以便运行时找到它们：
 
@@ -162,9 +163,11 @@ player.hostEvent("message", { text: "来自页面的问候" });
 
 没有 `host` 选项时，加载器导入 `nsgo.yaml` 中 `web.host` 指定的模块。如果模块导出了 `createHost(player)`，加载器会等待它返回。元素或框架中的应用把浏览器的历史记录和标题交给页面管理。
 
+嵌入式应用采用打包时的 [`web.storage`](building.md#web-存储) 配置，并将数据保存在运行页面的来源下，而不是提供 WebAssembly 的来源。若沙盒 iframe 无法访问浏览器存储，`cx.Storage().Err()` 会报告错误。
+
 `appearance`（`"light"`、`"dark"` 或 `"system"`）、`locale` 和 `fontScale` 代替浏览器的设置，与原生宿主的设置相同；之后可以用 player 的 `setAppearance`、`setLocale` 和 `setFontScale` 修改。`module` 是编译好的 `WebAssembly.Module` 或它的 promise，让多次挂载同一应用的页面只下载和编译一次。
 
-加载器在应用启动前显示 `progress.nsgo-load-progress` 元素。可以用 CSS 设置样式，在挂载选项中传入 `onProgress`，也可以为应用自己的页面从 `web.host` 导出 `onProgress`。回调替换默认进度条，接收解码后的字节数 `{ loaded, total }`，总大小未知时 `total` 为 `null`。启动结束时，加载器以 `null` 调用回调，以便清除界面。传入已编译的 `module` 会跳过下载进度。
+加载器在应用启动前显示 `progress.nsgo-load-progress` 元素。可以用 CSS 设置样式，在挂载选项中传入 `onProgress`，也可以为应用自己的页面从 `web.host` 导出 `onProgress`，同时移除启动画面并保留其背景。回调替换默认进度条，接收解码后的字节数 `{ loaded, total }`，总大小未知时 `total` 为 `null`。启动结束时，加载器以 `null` 调用回调，以便清除界面。传入已编译的 `module` 会跳过下载进度。
 
 ```yaml
 web:

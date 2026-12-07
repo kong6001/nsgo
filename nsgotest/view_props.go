@@ -45,6 +45,8 @@ type ViewProps struct {
 	Invalid    bool
 	Expandable bool
 	Expanded   bool
+	// Position is where the view is among the rows or items around it.
+	Position core.AccessibilityPosition
 	// Value is a range's or a textual element's value.
 	Value core.AccessibilityValue
 	// Accessible makes the view one element, or none.
@@ -91,6 +93,17 @@ type ViewProps struct {
 	DelayLongPress time.Duration
 	// Ripple is Android's press ripple, nil for none. The model owns a copy.
 	Ripple *core.Ripple
+	// DragFiles are the paths a drag on the view carries out of the app (core.DesktopViewProps.DragFiles), nil for none. The model owns a copy; read it with DragFileList. DragFilesMove lets the destination move them.
+	DragFiles     *[]string
+	DragFilesMove bool
+}
+
+// DragFileList returns the paths a drag on the view carries out of the app, or nil.
+func (p ViewProps) DragFileList() []string {
+	if p.DragFiles == nil {
+		return nil
+	}
+	return *p.DragFiles
 }
 
 func viewProps(p driver.ViewProps) ViewProps {
@@ -108,6 +121,11 @@ func viewProps(p driver.ViewProps) ViewProps {
 	if p.Ripple != nil {
 		copy := *p.Ripple
 		ripple = &copy
+	}
+	var dragFiles *[]string
+	if p.DragFiles != nil {
+		files := slices.Clone(*p.DragFiles)
+		dragFiles = &files
 	}
 	return ViewProps{
 		Role:             p.Role,
@@ -130,6 +148,7 @@ func viewProps(p driver.ViewProps) ViewProps {
 		Invalid:          p.Invalid,
 		Expandable:       p.Expandable,
 		Expanded:         p.Expanded,
+		Position:         p.Position,
 		Value:            p.Value,
 		Accessible:       p.Accessible,
 		ElementsHidden:   p.ElementsHidden,
@@ -151,6 +170,8 @@ func viewProps(p driver.ViewProps) ViewProps {
 		HitSlop:          p.HitSlop,
 		DelayLongPress:   p.DelayLongPress,
 		Ripple:           ripple,
+		DragFiles:        dragFiles,
+		DragFilesMove:    p.DragFilesMove,
 	}
 }
 
@@ -176,6 +197,7 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		Invalid:          p.Invalid,
 		Expandable:       p.Expandable,
 		Expanded:         p.Expanded,
+		Position:         p.Position,
 		Value:            p.Value,
 		Accessible:       p.Accessible,
 		ElementsHidden:   p.ElementsHidden,
@@ -197,6 +219,8 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		HitSlop:          p.HitSlop,
 		DelayLongPress:   p.DelayLongPress,
 		Ripple:           p.Ripple,
+		DragFiles:        p.DragFiles,
+		DragFilesMove:    p.DragFilesMove,
 	}
 }
 

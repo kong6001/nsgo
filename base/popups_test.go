@@ -830,3 +830,37 @@ func TestDialogOnOpenAndOnCloseFollowPlatformReports(t *testing.T) {
 		t.Fatalf("reduced motion OnOpen at 200ms: log = %v, want [open]", log)
 	}
 }
+
+// A combobox tells screen readers how many items match once typing pauses.
+func TestComboboxAnnouncesHowManyMatch(t *testing.T) {
+	app := nsgotest.Start(t, func(*core.Scope) core.Node {
+		return base.Combobox{Items: fruit, Label: "Fruit"}
+	}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop, OS: core.OSMacOS, ScreenReader: true}))
+	app.Type("label:Fruit", "pl")
+	app.Advance(time.Second)
+	if n := len(app.Announced); n == 0 || app.Announced[n-1] != "2 results" {
+		t.Fatalf("announced %q", app.Announced)
+	}
+}
+
+// A disabled popover's trigger takes no input and opens nothing on a
+// press, and still shows its tooltip.
+func TestDisabledPopoverStaysClosed(t *testing.T) {
+	app := startDesktop(t, func(cx *core.Scope) core.Node {
+		return core.View{Style: core.Style{FlexGrow: 1, AlignItems: core.AlignStart, Padding: core.All(40)}, Children: []core.Node{
+			base.Popover{TestID: "pop", Trigger: core.Text{Content: "Pop"}, Disabled: func() bool { return true },
+				Tooltip: core.Text{Content: "Not yet"}, Children: []core.Node{core.Text{Content: "inside"}}},
+		}}
+	})
+	if app.Enabled("id:pop") {
+		t.Fatal("the disabled trigger takes input")
+	}
+	app.MouseDown("id:pop", core.MouseButtonLeft)
+	app.MouseUp("id:pop", core.MouseButtonLeft)
+	if app.Exists("text:inside") {
+		t.Fatal("a press on the disabled trigger opened it")
+	}
+	app.Hover("id:pop")
+	app.Advance(700 * time.Millisecond)
+	app.Find("text:Not yet")
+}

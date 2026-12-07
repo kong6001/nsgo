@@ -33,6 +33,16 @@ cx.ReadClipboard(func(text string) { pasted.Set(text) })
 cx.SetClipboard("Hello")
 ```
 
+在 macOS、Windows 和 Linux 上，`WriteClipboardFiles` 像文件管理器的复制那样把文件放到剪贴板上，粘贴到 Finder、资源管理器或 Linux 文件管理器时会复制这些文件，`ReadClipboardFiles` 回答它们的 `file:` URL。它接受绝对路径，以及一个接收写入错误的可选回调；其他平台报告 `CodeUnavailable`。
+
+```go
+cx.WriteClipboardFiles([]string{exported}, func(err error) {
+	if err != nil {
+		status.Set(err.Error())
+	}
+})
+```
+
 在 macOS 和 Windows 上，`ReadClipboardItems` 获取剪贴板中可读取的字节表示快照，总计最多 48 MiB。每一项包含有序的 `ClipboardRepresentation`，其中 `Type` 是原生格式名，`Data` 是原始字节，也包括数据为空的仅存在格式。`ClipboardFormats` 只列出原生格式名，不复制其内容。用 `WriteClipboardItems` 恢复快照，可同时传入回调以接收写入错误。传入空切片会清空剪贴板。比较 `ClipboardChangeCount` 的返回值是否相等，可以检测新的复制操作，即使复制的文本相同。
 
 macOS 保留项目边界和粘贴板类型名。Windows 使用单个项目，并保留基于字节的 Win32 格式（例如 `CF_HDROP`）与注册格式（例如 `Rich Text Format`），写入时合并格式各不相同的项目，并为零长度数据写入一个零字节。GDI 句柄、所有者显示格式和私有数字格式被省略。其他平台的读写回调收到 `CodeUnavailable`，计数回调收到 `-1`。
@@ -120,36 +130,57 @@ cx.PickImages(core.PickOptions{Limit: 1, MaxDimension: 2048}, func(files []core.
 
 `cx.PickFiles` 选择任意类型的文件，`cx.PickDirectories` 把文件夹选成 `fs.FS`，`cx.SaveFile` 通过系统保存对话框保存文件或字节。两种选择器都可以设置 `Title`（标题）、`Button`（按钮文字）和 `Start`（起始文件夹），`PickFilesOptions.TypesName` 还能命名类型菜单，便于用应用自己的语言显示；这些只是提示，macOS、Windows 和 Linux 会遵循，iOS 只支持 `Start`，Android 和 Web 都会忽略。`cx.PickScreenColor` 在 `cx.Env().CanPickScreenColor()` 为真时从屏幕任意位置取色：macOS、Windows、提供桌面 Screenshot portal 的 Linux，以及支持 `EyeDropper` 的浏览器。
 
+设置 `core.PickDirectoriesOptions.Persist` 可在支持持久化目录授权的平台上跨应用重启保留只读访问：返回的每个 `core.Directory` 会携带可序列化的不透明令牌 `Token`（Android 上为持久化 SAF 目录树权限，iOS 和 macOS 上为安全作用域书签，Windows 和 Linux 上为文件夹路径）。将该令牌保存（如存入 `cx.Storage()`），下次启动时用 `cx.OpenDirectory(token, done)` 重新打开目录——如果平台刷新了过期的书签，应保存返回的新 `dir.Token`——用户移除目录时调用 `cx.ReleaseDirectory(token, done)` 释放持久化授权与安全作用域。不支持持久化授权的平台（如 Web）会将 `Token` 留空，并对 `OpenDirectory` 和 `ReleaseDirectory` 返回 `core.CodeUnavailable`。
+
+调用 `dir.MediaURI(name)` 可获取 `core.Directory` 中某个文件的只读 URI，供 `core.Video` 就地流式播放而无需复制到应用存储：Android 上返回 `content://` 文档 URI，macOS、iOS、Windows 和 Linux 上返回 `file://` URL；无法提供直接播放 URI 的目录（如 Web）返回 `core.ErrNoMediaURI`。对无路径目录（Android），应与 `Open`、`ReadDir` 一样在引擎 goroutine 之外调用 `MediaURI`。
 
 在 macOS、Windows、Linux 和 iOS 上，将 `core.SaveOptions.Start` 设为现有文件夹的绝对路径，保存对话框就会从该文件夹打开。路径为空、不可用或在其他平台上时，由系统选择起始文件夹。
 
 设置 `core.SaveOptions.Accept` 可以在写入前校验用户选定的目标。回调在引擎的 goroutine 上运行。返回错误时，所选目标保持原样。macOS、Windows 和 Linux 上进程内的 GTK 对话框会显示拒绝原因，并允许用户选择其他路径。如果用户在拒绝后取消，保存回调会收到 `saved == false`、被拒绝的路径和原始错误。在 Android 和 Linux 桌面门户中，拒绝时保存回调直接收到上述结果。Android 让用户选择文件夹，传给校验回调的是树 URI，其中 `name` 查询参数为应用请求的文件名。校验通过后才创建文件，成功时返回新文档的 URI。校验超过五秒未答复，平台会放弃写入。iOS 和 HarmonyOS 对要求校验的保存返回错误。Web 没有目标路径，沿用其常规保存流程。
 
-在无头测试中，`App.PickFiles`、`App.PickDirectories` 和 `App.SaveFile` 分别接收 `nsgotest.FilePick`、`nsgotest.DirectoryPick` 和 `nsgotest.FileSave` 记录。`app.FilePicks`、`app.DirectoryPicks` 和 `app.Saves` 保存这些记录。
+在无头测试中，`App.PickFiles`、`App.PickDirectories` 和 `App.SaveFile` 分别接收 `nsgotest.FilePick`、`nsgotest.DirectoryPick` 和 `nsgotest.FileSave` 记录。`app.FilePicks`、`app.DirectoryPicks` 和 `app.Saves` 保存这些记录。持久化选择会自动保存在 `app.PersistedDirectories` 中，由 `app.OpenDirectory` 处理打开，由 `app.ReleaseDirectory` 清理并在 `app.ReleasedDirectories` 中记录已释放的令牌。
 
 ## 拉取式 PCM 音频
 
-用 `audio.NewOutput(cx, audio.OutputConfig{SampleRate: 48000, Channels: 2, Render: render})` 播放应用解码或合成的交错 Float32 PCM。`Start` 开始拉取采样，`Pause` 停止拉取，所属作用域销毁时会关闭输出。macOS、iOS、Android、Windows、Linux 和 Web 支持此输出，其他目标返回 `audio.ErrUnsupported`。
+用 `audio.NewOutput(cx, audio.OutputConfig{SampleRate: 48000, Channels: 2, Render: render})` 播放应用解码或合成的交错 Float32 PCM。`Start` 开始拉取采样，`Pause` 停止拉取，所属作用域销毁时会关闭输出。macOS、iOS、Android、Windows、Linux、Web 和小游戏支持此输出，其他目标返回 `audio.ErrUnsupported`。
 
 `Render` 返回填入的音频帧数。它在音频线程上运行，须避免阻塞、分配内存或访问响应式图。填入的帧数不足时，剩余部分播放静音并增加一次 `Underruns`。`Position` 返回单调递增的帧数及该帧对应的主机时间。`Flush` 丢弃待播放的帧，`Latency` 返回缓冲延迟。音频输出线路变化或会话被中断时，输出暂停并在引擎中调用 `OnInterrupt`。应用可调用 `Start` 恢复。
 
+## 选择麦克风
+
+`microphone.Devices()` 列出应用可以录音的输入设备，例如内置麦克风、耳机或 USB 音频接口，每个设备有 `ID`、`Name`，以及它是否为系统的 `Default`。把 `ID` 填进 `microphone.RecordOptions.Device`，或传给 `microphone.CaptureFrom(id, rate, samples)`，即可从该设备录音，系统默认输入保持不变；空 ID 从默认输入录音。没有设备对应的 ID（例如已拔下的耳机）返回 `microphone.ErrNoDevice`。
+
+```go
+stop := microphone.WatchDevices(func() {
+	inputs := microphone.Devices()
+	cx.Post(func() { setInputs(inputs) })
+})
+cx.Cleanup(stop)
+```
+
+每当有输入设备接入或断开、或默认输入改变时，`WatchDevices` 会在该包自己的 goroutine 上调用传入的函数。列出设备不需要权限；录音仍会请求麦克风权限。macOS 会列出输入设备；其他目标暂时不列出任何设备，只从默认输入录音。在无界面测试中，`nsgotest.Microphone.Devices` 设定应用看到、`RecordWAV` 录音所用的设备，`SetDevices` 修改它，每个 `Recorded` 记录它来自哪个设备；`CaptureFrom` 没有模拟，仍按系统真实的输入设备核对 ID。
+
 ## 存储
 
-`cx.Storage()` 是应用的键值存储，保存在设备上，应用的每个响应式图共享它。读取是同步的，在计算中读取会让它订阅变化；超过配额时 `SetItem` 返回 `core.StorageFullError`（默认 `core.StorageQuota` 为 5 MiB）。它是一个用户的任何程序都能读取的明文文件，令牌和密码请放进[机密](#机密)。
+`cx.Storage()` 是应用的字符串键值存储。首次使用时加载条目，之后从内存读取；在计算中读取也会订阅变化。`Storage.Err()` 会报告加载失败（例如沙盒 iframe 禁用了存储），此时该存储拒绝所有修改。超出应用配额（默认为 `core.StorageQuota`，即 5 MiB）时，`SetItem` 返回 `*core.StorageFullError`；如果浏览器拒绝写入，也会返回错误。设置失败时保留原值。
 
 需要创建另一个 root 的宿主（例如在独立 goroutine 上运行插件）可以用 `cx.Store()` 获取底层 store，并将它传给 `core.RootOptions.Storage`，两个 root 会共享应用的条目和保存在设备上的数据。它是整个 store，而不是 `cx.ProvideStorage` 分给非应用自身代码的分区。
 
-宿主可用 `core.NewStore(backend)` 接入自己的持久化，实现 `core.StorageBackend`：`Load() (map[string]string, error)` 只加载一次，`Write(core.StorageChange)` 按顺序接收变更。根据 `change.Op`（`core.StorageSet`、`core.StorageRemove`、`core.StorageClear`）处理 `change.Key` 和 `change.Value`；传入 `nil` 则只保存在内存中。
+宿主可用 `core.NewStore(backend)` 接入自己的持久化，实现 `core.StorageBackend`：`Load() (map[string]string, error)` 只加载一次，`Write(core.StorageChange)` 按顺序接收变更。也可以实现 `core.StorageBackendWithErrors`，以 `WriteErr(core.StorageChange) error` 替代 `Write`，仅在变更持久化后报告成功。根据 `change.Op`（`core.StorageSet`、`core.StorageRemove`、`core.StorageClear`）处理 `change.Key` 和 `change.Value`；传入 `nil` 则只保存在内存中。
 
 ```go
 store := cx.Storage()
 if tab, ok := store.GetItem("tab"); ok {
 	selected.Set(tab)
 }
-store.SetItem("tab", "library")
+if err := store.SetItem("tab", "library"); err != nil {
+	log.Printf("settings could not be saved: %v", err)
+}
 ```
 
-`store.Keys()` 列出键，`RemoveItem` 删除一个，`Clear` 清空存储。`cx.DataDir()` 和 `cx.CacheDir()` 给出应用存放键值存储放不下的文件的目录；`cx.LogsDir()` 给出平台存放日志的目录；`Scope.ProvideStorage` 给子树一个独立分区。
+`store.Keys()` 列出键，`RemoveItem` 删除一个，`Clear` 清空存储。调用 `RemoveItem` 或 `Clear` 后立即检查 `store.Err()`，即可得知持久化是否失败。逐键清理时，若删除某个键失败则停止。`cx.DataDir()` 和 `cx.CacheDir()` 给出应用存放键值存储放不下的文件的目录；`cx.LogsDir()` 给出平台存放日志的目录；`Scope.ProvideStorage` 给子树一个独立分区。
+
+Web 端默认使用 `localStorage`。需要存储较大的数据时，可配置 [`web.storage: indexeddb`](building.md#web-存储)。IndexedDB 写入仅在事务提交后返回成功，应在页面跳转前保存，不要依赖页面关闭时的回调。两种后端都不加密数据；在支持的目标平台上，请将令牌与密码存入[机密](#机密)。
 
 配置 `app_clip` 和显式的 `apple.app_group` 后，iOS 轻 App 与完整应用共享这些数据目录和存储，缓存仍各自独立。启用应用组不会迁移已有沙盒数据。[轻 App 存储](building.md#轻-appapp-clip)介绍配置与签名。
 
@@ -335,6 +366,37 @@ iOS 使用系统的后台 URLSession，在应用挂起时继续传输。应用�
 
 启动应用后重新注册 `OnDownloadUpdate`，即可查看活动任务和保存的结果。处理完终态后调用 `p.Task.Forget()`。Android 停止下载服务时（例如前台传输超时），任务报告 `DownloadInterrupted`。在 Windows、Linux、tvOS、watchOS 和 Web 上，`Download` 返回 `ErrDownloadUnavailable`。
 
+## Android dataSync 保活服务
+
+自行运行 Go 传输引擎（如断点续传下载、分块上传或同步队列）的应用，可用 `mobile.StartDataSync` 在 Android 退到后台及 Activity 销毁期间保持 Go 进程存活。在 `nsgo.yaml` 中启用 `android.data_sync: true` 会声明 `DataSyncService`（`foregroundServiceType="dataSync"`）以及 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_DATA_SYNC` 和 `POST_NOTIFICATIONS` 权限。
+
+```go
+ds, err := mobile.StartDataSync(mobile.DataSyncOptions{
+	Notification: mobile.DataSyncNotification{
+		Title:         "正在同步文件",
+		Body:          "准备传输...",
+		Indeterminate: true,
+	},
+	OnTimeout: func() {
+		flushTransferCheckpoints()
+	},
+})
+if err != nil {
+	// 非前台状态启动时返回 mobile.ErrDataSyncNotAllowed；
+	// 未启用 android.data_sync 时返回 mobile.ErrDataSyncUnavailable。
+	return err
+}
+defer ds.Stop()
+ds.Update(mobile.DataSyncNotification{
+	Title:   "正在同步文件",
+	Body:    "archive.zip",
+	Current: sentBytes,
+	Total:   totalBytes,
+})
+```
+
+会话采用引用计数：多个并发传输各自调用 `mobile.StartDataSync`，共用同一个前台服务和进度通知，直到最后一个句柄调用 `Stop()` 才停止服务。`Total > 0` 显示确定进度，`Indeterminate: true`（或 `Total < 0`）显示不确定进度条，`Total == 0` 且 `Indeterminate: false` 仅显示文字。在 Android 15（API 35+）上，达到 `dataSync` 前台时长配额时会调用 `OnTimeout`，让应用在服务停止前刷盘保存断点。如需在息屏期间持有 `PARTIAL_WAKE_LOCK`，在 `android.permissions` 中加入 `WAKE_LOCK` 并设置 `WakeLock: true`。可用 `mobile.DataSyncSupported()` 检查是否已声明该服务；在非 Android 平台上 `mobile.StartDataSync` 返回安全的空操作句柄且错误为 `nil`。
+
 ## 语音与生命周期
 
 `cx.StartSpeech` 在 `cx.Env().CanRecognizeSpeech()` 为真时用系统识别器识别语音（支持 macOS、iOS、Android、Windows 以及提供 `SpeechRecognition` 或 `webkitSpeechRecognition` 的浏览器），并随着转写结果变化返回文本。在 Apple 平台上需在 `apple.info` 中声明 `NSMicrophoneUsageDescription` 和 `NSSpeechRecognitionUsageDescription`；在 Android 上需在 `android.permissions` 中添加 `RECORD_AUDIO`。在无头测试中，识别期间 `app.Speech` 保存一个 `nsgotest.SpeechSession`。使用 `app.HearSpeech` 和 `app.EndSpeech` 交付结果。
@@ -352,7 +414,7 @@ if err == nil {
 }
 ```
 
-`cx.Env().Lifecycle()` 说明应用处于前台、非活动还是后台：在桌面上是 `cx` 所在窗口的状态，所以一个窗口最小化时其内容可以暂停，而其他窗口照常显示；在应用自身的作用域里则是所有窗口合起来的状态。`desktop.Minimized(cx)` 说明该窗口是否最小化，`desktop.FrontmostApp(cx)` 说明桌面上最前面的是哪个应用（包括应用自身）以及它的窗口是否全屏，桌面宠物或计时工具可以据此跟随用户正在用的应用；`desktop.CanReadFrontmostApp(cx)` 说明能否读到它，在 macOS、Windows、X11 和支持的 Wayland 合成器上可以。`cx.OnQuit` 在应用退出时做清理，无论以何种方式退出，最多有 200 毫秒完成工作。`desktop.OnQuitRequest` 可以取消或推迟桌面菜单的退出操作或 `desktop.RequestQuit(cx)` 发出的请求。在 Windows 和 Linux 上，如果关闭窗口会结束应用，`OnClosing` 通过后也会询问 `OnQuitRequest`。系统报告注销、重新启动或关机时，`q.Forced()` 为真，应用会执行 `OnQuit` 后退出。询问用户前先检查 `Forced()`。`cx.SetAppearance` 强制浅色或深色，`cx.SetLocale` 选择语言，`cx.OnKey` 绑定键盘快捷键，它的所有者显示的内容被隐藏或被对话框盖住时不生效，除非用 `core.KeyOptions{OverModals: true}` 保留；它先于应用菜单拿到按键，除非用 `YieldsToMenu` 把按键让给当前焦点下接收相同快捷键的已启用菜单项（文本框或网页视图获得焦点时，`MenuNotEditing` 菜单项把按键留给该绑定，也不让后面相同快捷键的菜单项接收；此时 Linux 的菜单不接收未按 Control、Alt 或徽标键的按键，因此绑定会保留这类按键）；它只在 `cx` 所在的窗口里生效，除非用 `AllSurfaces` 把它绑定到应用的每个窗口和面板，包括之后打开的，作为全应用的快捷键，绑定它的窗口里所有者显示的内容被隐藏时，它在所有窗口都不生效；获得焦点的控件自己要用的键也留给控件，按钮的 Return 和 Space，滑块、标签栏和单选组的方向键，除非用 `core.KeyAlways` 或 `core.KeyNotEditing` 绑定；`cx.OnOpenFiles` 接收 macOS、Windows、Linux 和 iOS 打开的文档。iOS 把普通文件导入应用自有的临时目录；要保留，请移到 `cx.DataDir()`。 在 macOS 上，提供应用菜单的窗口关闭后，会恢复最近仍打开的窗口菜单；没有其他菜单时恢复默认菜单。
+`cx.Env().Lifecycle()` 说明应用处于前台、非活动还是后台：在桌面上是 `cx` 所在窗口的状态，所以一个窗口最小化时其内容可以暂停，而其他窗口照常显示；在应用自身的作用域里则是所有窗口合起来的状态。`desktop.Minimized(cx)` 说明该窗口是否最小化，`desktop.FrontmostApp(cx)` 说明桌面上最前面的是哪个应用（包括应用自身）以及它的窗口是否全屏，桌面宠物或计时工具可以据此跟随用户正在用的应用；`desktop.CanReadFrontmostApp(cx)` 说明能否读到它，在 macOS、Windows、X11 和支持的 Wayland 合成器上可以。`cx.OnQuit` 在应用退出时做清理，无论以何种方式退出，最多有 200 毫秒完成工作。`desktop.OnQuitRequest` 可以取消或推迟桌面菜单的退出操作或 `desktop.RequestQuit(cx)` 发出的请求。在 macOS、Windows 和 Linux 上，如果关闭窗口会结束应用，`OnClosing` 通过后也会询问 `OnQuitRequest`。系统报告注销、重新启动或关机时，`q.Forced()` 为真，应用会执行 `OnQuit` 后退出。询问用户前先检查 `Forced()`。`cx.SetAppearance` 强制浅色或深色，`cx.SetLocale` 选择语言，`cx.OnKey` 绑定键盘快捷键，它的所有者显示的内容被隐藏或被对话框盖住时不生效，除非用 `core.KeyOptions{OverModals: true}` 保留；它先于应用菜单拿到按键，除非用 `YieldsToMenu` 把按键让给当前焦点下接收相同快捷键的已启用菜单项（文本框或网页视图获得焦点时，`MenuNotEditing` 菜单项把按键留给该绑定，也不让后面相同快捷键的菜单项接收；此时 Linux 的菜单不接收未按 Control、Alt 或徽标键的按键，因此绑定会保留这类按键）；它只在 `cx` 所在的窗口里生效，除非用 `AllSurfaces` 把它绑定到应用的每个窗口和面板，包括之后打开的，作为全应用的快捷键，绑定它的窗口里所有者显示的内容被隐藏时，它在所有窗口都不生效；获得焦点的控件自己要用的键也留给控件，按钮的 Return 和 Space，滑块、标签栏和单选组的方向键，除非用 `core.KeyAlways` 或 `core.KeyNotEditing` 绑定；`cx.OnOpenFiles` 接收 macOS、Windows、Linux 和 iOS 打开的文档。iOS 把普通文件导入应用自有的临时目录；要保留，请移到 `cx.DataDir()`。 在 macOS 上，提供应用菜单的窗口关闭后，会恢复最近仍打开的窗口菜单；没有其他菜单时恢复默认菜单。
 
 Wayland 的前台应用跟踪需要合成器提供第 2 版或以上的 wlr foreign-toplevel 协议；其他合成器的 `CanReadFrontmostApp` 为假。ID 为 Wayland 应用 ID，名称优先取桌面项，PID 为 0。打包的 Windows 应用使用 AUMID，不再显示框架宿主的路径。macOS 按 AppKit 的全屏呈现状态判断，不从窗口尺寸推断。
 
@@ -372,11 +434,15 @@ cx.OnQuit(func(ctx context.Context) { saveDraft(ctx) })
 
 `desktop.CursorPoint(cx, func(p core.Point, available bool) { ... })` 在 macOS、Windows 和 X11 上可以读取应用窗口外的指针位置，每次调用读取一次。位置与 `desktop.Monitors(cx)` 和 `Window.ShowAt` 使用同一屏幕坐标系。在 Wayland 等不支持的目标上，或作用域缺少 `core.AccessCursorPoint` 权限时，`available` 为 false。
 
+`desktop.IdleTime(cx, func(idle time.Duration, available bool) { ... })` 读取用户在任意应用中最后一次按键、移动或点击指针距今多久，应用据此判断用户是否在电脑前，而不只是自己是否在使用中（`Lifecycle`）：例如聊天客户端在用户在场时显示横幅，用户离开后改为推送到手机。`desktop.WatchIdle(cx, 5*time.Minute, func(idle bool) { ... })` 以较粗的定时器采样，在用户空闲达到该时长时回调一次，回来时再回调一次，并返回它的 `stop`。两者支持 macOS、Windows，以及 GNOME、带 XScreenSaver 扩展的 X11 和 KDE Plasma 下的 Linux。在其他 Wayland 合成器、手机、Web 和小程序上，或作用域缺少 `core.AccessIdleTime` 权限时，`desktop.CanReadIdleTime(cx)` 和 `available` 都为 false。测试中 `app.SetIdleTime(d)` 让用户的最后一次输入发生在 `d` 之前，空闲时间随 `app.Advance` 推进时钟而增长。
+
 `desktop.SetWindowConstraints` 限制内容尺寸，并控制调整大小、最小化和最大化；打开窗口时可设置 `WindowOptions.Constraints`，主窗口可用 `nsgo.WindowConstraints`。Linux 在 X11 下支持非固定的最大尺寸，并在 X11 和 Wayland 下从 GTK 原生标题栏移除被禁止的最小化、最大化按钮。Wayland 目前只有固定尺寸能限制上界。
 
 `desktop.SetWindowLevel` 让窗口浮在其他窗口之上；`desktop.SetWindowWorkspaces(cx, desktop.WindowWorkspacesAll)` 或 `WindowOptions.Workspaces` 让它出现在每个工作区，桌宠、HUD、计时器都是这样：macOS 上出现在每个空间（Space）和其他应用的全屏空间之上，不参与 Cmd-` 切换；Linux 上出现在 X11 窗口管理器的每个虚拟桌面。Windows 和 Wayland 上它留在打开时所在的那个。`desktop.CanSetWindowWorkspaces` 说明它是否生效：macOS 上以及支持 `_NET_WM_DESKTOP` 的 X11 窗口管理器下为 true。主窗口在自己的内容里调用 `desktop.SetWindowWorkspaces` 即可出现在每个工作区。测试中 `nsgotest.App.Window` 列出这些请求，`nsgotest.Environment` 可以设置 `CanSetWindowWorkspaces`。
 
 `desktop.RegisterHotKey` 绑定全局快捷键，无论哪个应用在前台都生效，支持 macOS、Linux，以及用 `nsgo.Run(App)` 运行的 Windows 应用。它返回的句柄的 `State` 说明系统是否接受了它：系统答复前是 `HotKeyPending`，之后是 `HotKeyRegistered`；组合键已被其他注册占用时是 `HotKeyTaken`；按键或平台不支持全局快捷键时是 `HotKeyUnsupported`。快捷键录制器据此可以请用户换一个组合。在 macOS 上，只有应用自己已注册、或其他应用以独占方式注册的组合键才算被占用。在 Wayland 上由合成器请用户绑定快捷键，用户绑定后才是已注册；用户或合成器没有绑定的是已占用。测试中用 `nsgotest.HotKeyTaken` 和 `nsgotest.HotKeyUnsupported` 让组合键这样答复。
+
+窗口的默认标题栏 `desktop.TitleBarDefault` 与应用融为一体：它采用内容顶部的不透明颜色，即根视图的背景，或第一个铺满窗口顶边且有不透明背景的视图的背景，标题和按钮也换成在这个颜色上清晰可读的样式。macOS 上标题栏变为透明，窗口背景取这个颜色，内容仍排在标题栏下方；Windows 11 用这个颜色绘制标题栏，Windows 10 选用与之最接近的浅色或深色标题栏；Linux 用它绘制 GTK 的标题栏。标题、拖动、双击缩放、Windows 11 的贴靠布局和菜单都保持系统的行为，内容或外观变化时颜色随之更新。内容顶部没有不透明颜色或窗口使用材质时，保留系统标题栏。`desktop.SetTitleBar(cx, desktop.TitleBarSystem, 0)` 无论内容如何都保留系统的不透明标题栏。测试中 `nsgotest.App.WindowBackground` 是标题栏采用的颜色。
 
 使用 `desktop.TitleBarHidden` 时，Windows 和 Linux 会在单独按下并松开 Alt 或按下 F10 时弹出应用菜单。Alt 加顶层标签的第一个字母或数字会打开该子菜单或选择该命令，也支持非拉丁文字。应用绑定仍优先接收自己的按键；Shift+F10 仍用于上下文菜单，其他 Alt 组合键留给系统。Escape 关闭弹出菜单并恢复键盘焦点。
 
@@ -410,7 +476,21 @@ desktop.OpenPanel(cx, desktop.PanelOptions{Width: 600, Height: 400, PointerEvent
 
 在 macOS 上，绘制区域接收指针的窗口可以用 `Video.HitTestAlpha`（TSX 中为 `hitTestAlpha`）为视频帧设置同样的阈值。此功能适用于关闭 `Controls` 且视频轨道没有变换的视频，例如用于桌面宠物的带 alpha 的 HEVC。阈值为 0、没有可用帧或使用其他桌面平台时，按整个视频视图判断。
 
-在 macOS 和 Windows 上，`desktop.NewTray` 可通过 `TrayOptions.View` 绘制实时图标。Windows 将视图的透明绘制结果缩放到通知区域的图标大小，并在视图变化或图片加载完成后更新；用 `TrayOptions.OnClick`、`Panel` 和 `Menu` 处理图标的操作。Linux 目前显示 PNG 图标，绘制托盘视图仍是目标。
+在 macOS、Windows 和 Linux 上，`desktop.NewTray` 可通过 `TrayOptions.View` 绘制实时图标。Windows 将视图的透明绘制结果缩放到通知区域的图标大小，Linux 按 KDE Plasma、GNOME 的 AppIndicator 扩展等 StatusNotifierItem 宿主使用的图标尺寸绘制；两者都在视图变化或图片加载完成后更新。用 `TrayOptions.OnClick`、`Panel` 和 `Menu` 处理图标的操作。
+
+菜单栏放不下的图标，比如被 MacBook 刘海挡住或被挤出拥挤菜单栏的图标，macOS 会直接隐藏而不通知应用。`tray.Visible()` 说明用户能否看到这个图标，并且会被追踪，读取它的视图或 `Effect` 会随之更新：把图标当作唯一指示的应用，比如在图标上显示录制时长的录屏工具，可以在它为 false 时显示自己的控件。macOS 上它跟随状态项的窗口，所以菜单栏本身看不见时，比如另一个应用全屏、或设为自动隐藏的菜单栏收起时，它同样为 false；在这时显示控件的应用可以稍等片刻再显示。Linux 上没有 StatusNotifierWatcher 接收图标时为 `false`，比如未装 AppIndicator 扩展的 GNOME；Windows 上外壳还没有通知区域、即 Explorer 启动之前为 `false`。除此之外 Windows 和 Linux 报告 `true`，因为它们不会告知被溢出区或托盘宿主隐藏的图标。图标移除后为 `false`。
+
+```go
+tray := desktop.NewTray(app, desktop.TrayOptions{Title: "0:42"})
+controls := desktop.OpenPanel(app, desktop.PanelOptions{Width: 160, Height: 44, NoActivate: true}, recordingControls)
+app.Effect(func() {
+	if tray.Visible() {
+		controls.Hide()
+	} else {
+		controls.Show()
+	}
+})
+```
 
 `desktop.OpenPanel` 打开一个面板，供这样的快捷键或托盘图标显示：浮在其他窗口之上的无边框窗口。与 `desktop.OpenWindow`、`desktop.NewTray`、`mobile.OpenOverlay`、`audio.NewPlayer`、`audio.LoadSound` 和 `core.NewHolder` 一样，它直接归你显式传入的 `cx` 所有，而不被当前运行中的回调所有者覆盖，因此在按钮的 `OnPress` 里传入应用作用域即可让打开的窗口、面板或播放器在按钮作用域销毁后继续存活；`Effect`、`Cleanup`、`AfterFunc`、`OnKey` 等响应式原语则归当前运行中的所有者，需要切换时用 `cx.Run`。弹出卡片画在带 `Transparent` 的面板上，面板自己不画背景、边框和阴影，只显示卡片的圆角和 `BoxShadow`，阴影要在面板内留出空间；`FitContent` 让面板在首次显示前、以及内容变化时取内容的大小，最大到 `Width` 和 `Height`。`desktop.Transparent` 说明面板此刻是否不绘制任何自身内容，对透明窗口也一样；`desktop.CanMakeWindowsTransparent` 只说明窗口能否透明。为 false 时，例如没有合成器的 Linux，要给内容加上背景。
 
@@ -419,6 +499,17 @@ desktop.OpenPanel(cx, desktop.PanelOptions{Width: 600, Height: 400, PointerEvent
 ```go
 lookup := desktop.OpenPanel(cx, desktop.PanelOptions{Width: 380, Height: 520, Transparent: true, FitContent: true, HideOnBlur: true}, Card)
 desktop.RegisterHotKey(cx, "alt+space", lookup.Toggle)
+```
+
+在 macOS 上，透明面板或透明窗口里的视图，若其背景模糊指定了材质（`View.IOS.BackdropMaterial` 不是 `core.BackdropUltraThin`），会在视图的圆角内磨砂显示其背后的桌面和其他窗口，就像录屏控制条或启动器卡片那样；圆角之外什么也不显示。这种材质即使盖在同一窗口里应用自己绘制的内容上，也会显示桌面，所以叠在应用自己内容上的视图应只按半径模糊，它仍会模糊那些内容。材质的四个圆角都取左上角的半径。只按半径的模糊，以及 Windows 和 Linux，只模糊应用自己在视图背后绘制的内容。
+
+```go
+desktop.OpenPanel(cx, desktop.PanelOptions{Width: 320, Height: 64, Transparent: true}, func(cx *core.Scope) core.Node {
+	return core.View{
+		Style: core.Style{CornerRadius: 16, BackdropFilters: []core.Filter{core.Blur(30)}},
+		IOS:   core.IOSViewProps{BackdropMaterial: core.BackdropThin},
+	}
+})
 ```
 
 `PanelOptions.Dock` 让面板在 `Show`、`Focus`、`Toggle` 和内容尺寸变化时，始终居中贴在显示器可用区域的一侧。`Edge` 取 `core.PlaceTop`、`PlaceBottom`、`PlaceLeft` 或 `PlaceRight`，`Display` 是 `Env.Displays` 的 ID（空字符串表示主显示器），`Margin` 是离该边缘的点数。停靠面板不能调用 `ShowAt` 或 `MoveTo`；`SetWindowFrame` 只改变其尺寸。托盘图标显示它时仍保持停靠位置。
@@ -470,6 +561,18 @@ loop = func(time.Time) {
 cx.RequestAnimationFrame(loop)
 ```
 
+## 电池
+
+`cx.Env().Battery()` 读取设备的电量（0 到 1，平台不报告电量时为 `-1`）和充电状态：`core.BatteryUnplugged`、`BatteryCharging` 或 `BatteryFull`，不支持的目标报告 `BatteryUnknown`。读取它的视图会跟踪每次变化，`cx.OnBatteryChange(func(b core.Battery) { … })` 可以在没有视图时监听变化。macOS、iOS、watchOS、Windows、Linux 和 Android 报告电池状态，Web 在浏览器提供 `navigator.getBattery` 时报告；tvOS、HarmonyOS 和小程序报告未知。测试中通过 `core.Environment` 的 `Battery` 字段设置。
+
+```go
+battery := cx.Env().Battery()
+if battery.State == core.BatteryUnplugged && battery.Level >= 0 && battery.Level <= 0.2 {
+	// 提示连接充电器。
+}
+cx.OnBatteryChange(func(b core.Battery) { log.Printf("battery %v %v", b.Level, b.State) })
+```
+
 ## 保持屏幕常亮
 
 `cx.KeepAwake("Playing video", core.KeepAwakeOptions{Display: true})` 会让屏幕保持常亮，直到调用返回的释放函数或当前作用域被销毁。在 Android 上，应用可见时保持常亮。在 Web 上，它需要支持 Screen Wake Lock 的安全上下文，页面恢复可见时会重新请求锁。Safari 首次授予锁前可能需要点击或按键。这两个平台上的仅系统保活请求均无效。
@@ -513,7 +616,7 @@ cx.AuthSession(func(redirect string) string {
 
 授权 URL 函数应原样使用收到的重定向地址。Web 和桌面回环重定向会先编码 Unicode 路径并解析点路径段，再把地址交给该函数；回环 `Path` 是未编码文本，所以字面上的 `%` 也会被转义。
 
-应用的 web view 要以用户在别处（例如自己的浏览器里）已有的登录状态打开页面时，用 `cx.SetWebCookies` 写入这次登录的 Cookie，包括页面脚本写不了的 HttpOnly Cookie，再加载页面：存储收下它们后 done 才会运行。写入的是应用所有 web view 共用的持久存储，带 `Expires` 的 Cookie 在应用退出后仍然保留；无痕（Incognito）web view 看不到它们，但 Android 每个应用只有一个存储，那里也看得到。HarmonyOS、Web、tvOS 和 watchOS 回答 `Unavailable`。
+应用的 web view 要以用户在别处（例如自己的浏览器里）已有的登录状态打开页面时，用 `cx.SetWebCookies` 写入这次登录的 Cookie，包括页面脚本写不了的 HttpOnly Cookie，再加载页面：存储收下它们后 done 才会运行。写入的是应用所有 web view 共用的持久存储，带 `Expires` 的 Cookie 在应用退出后仍然保留；无痕（Incognito）web view 看不到它们，但 Android 每个应用只有一个存储，那里也看得到。在 Linux 上，libsoup 会拒绝属于公共后缀列表（包括其私有部分）的域名，并在写入任何 Cookie 前使本次调用失败。Web、tvOS 和 watchOS 回答 `Unavailable`。
 
 ```go
 cx.SetWebCookies([]core.WebCookie{
@@ -527,7 +630,7 @@ cx.SetWebCookies([]core.WebCookie{
 
 要删除单个 Cookie，请使用相同的名称、域名和路径，将 `Expires` 设为过去的时间；零值过期时间表示会话 Cookie。等待回调后再加载页面，页面才能看到删除后的状态。
 
-反过来，`cx.WebCookies` 列出存储里的 Cookie，包括 `document.cookie` 读不到的 HttpOnly Cookie 及其域名、路径、过期时间和各项标志，不管这个站点的页面是否正在显示：`core.WebCookieFilter` 选出向某个 `URL` 发请求时会带上的 Cookie，或某个 `Domain` 及其下所有主机的 Cookie，零值过滤器选出全部。应用要用用户的登录状态从 Go 调用这个站点，或显示用户登录了哪些站点时，就这样读取。`cx.ClearWebsiteData` 让用户退出所有站点：它删除存储里的 Cookie、本地存储和会话存储、IndexedDB、Service Worker 和缓存，全部删除后 done 才会运行。Android 的 `CookieManager` 只回答某个 URL 会带上的名称和值，所以那里只有 `URL` 过滤器能列出，`Domain` 填为它的主机，其他字段留空，`Domain` 过滤器和零值过滤器回答 `Unavailable`；在那里清除不包括 HTTP 缓存。HarmonyOS、Web、tvOS 和 watchOS 对两者都回答 `Unavailable`。
+反过来，`cx.WebCookies` 列出存储里的 Cookie，包括 `document.cookie` 读不到的 HttpOnly Cookie 及其域名、路径、过期时间和各项标志，不管这个站点的页面是否正在显示：`core.WebCookieFilter` 选出向某个 `URL` 发请求时会带上的 Cookie，或某个 `Domain` 及其下所有主机的 Cookie，零值过滤器选出全部。应用要用用户的登录状态从 Go 调用这个站点，或显示用户登录了哪些站点时，就这样读取。`cx.ClearWebsiteData` 让用户退出所有站点：它删除存储里的 Cookie、本地存储和会话存储、IndexedDB、Service Worker 和缓存，全部删除后 done 才会运行。Android 的 `CookieManager`（以及 API 23 之前的 HarmonyOS）只回答某个 URL 会带上的名称和值，所以那里只有 `URL` 过滤器能列出，`Domain` 填为它的主机，其他字段留空，`Domain` 过滤器和零值过滤器回答 `Unavailable`；Android 上清除不包括 HTTP 缓存。Web、tvOS 和 watchOS 对两者都回答 `Unavailable`。
 
 ```go
 cx.WebCookies(core.WebCookieFilter{Domain: "example.com"}, func(cookies []core.WebCookie, err error) {
@@ -579,7 +682,7 @@ apple:
 
 显示商店给出的价格 `DisplayPrice`，不要显示应用自己定的价格：商店按各地区自行定价。一次购买只回答一次，给出交易或错误：用户关闭面板时是 `core.PurchaseCancelled`，等待批准（如「询问购买」）时是 `core.PurchasePending`，其余是附带商店原话的 `core.PurchaseFailed`，其他平台上是 `PurchasesUnavailable`。把交易的 `Signed`（商店签名的 JWS）交给应用的服务器验证，交付所购内容，再完成这笔交易；未完成的交易每次启动时商店都会再次交给应用。
 
-`cx.ManageSubscriptions` 打开 Apple 的订阅管理界面（iOS 为系统面板，macOS 和 tvOS 为 App Store 订阅页面）。`cx.RequestRefund` 为交易发起退款请求，并回答 `core.RefundSuccess` 或 `core.RefundCancelled`。
+`cx.ManageSubscriptions` 打开 Apple 的订阅管理界面（iOS 为系统面板，macOS 和 tvOS 为 App Store 订阅页面）。`cx.RequestRefund` 在 iOS 和 macOS 上为交易发起退款请求，并回答 `core.RefundSuccess` 或 `core.RefundCancelled`（tvOS 回答 `core.PurchaseFailed`）。
 
 ```go
 cx.OnPurchaseUpdate(func(t core.Transaction) { // 续订、获批的购买、其他设备上的购买、退款，以及启动时未完成的交易
@@ -605,7 +708,7 @@ cx.Purchase("com.example.pro.monthly", core.PurchaseOptions{AccountToken: userUU
 
 `FinishTransaction` 对已完成的交易返回 `PurchaseNotFound`，即使它仍由 `CurrentEntitlements` 返回；已完成的非消耗型商品仍归用户所有。
 
-在应用启动时注册 `OnPurchaseUpdate`：在任何处理函数之前到达的更新会留给第一个注册的。`cx.CurrentEntitlements` 回答用户当前拥有的内容，供启动时解锁；「恢复购买」按钮调用 `cx.SyncPurchases`，它可能要求用户登录。`AccountToken` 是应用自己的 UUID，交易和 App Store 发给服务器的通知都会带上它。macOS 只有 Mac App Store 构建能销售，App Clip 不销售任何东西；Android、watchOS、Windows、Linux、Web 和小程序目前回答 `PurchasesUnavailable`。用 `nsgotest` 测试购买，它的 `Products`、`PurchaseAnswer`、`UpdatePurchase` 和 `UnfinishedTransactions` 代替商店。`app.PurchaseRequests` 以 `nsgotest.PurchaseRequest` 记录商店操作。在 TSX 中，`Purchases` 模块需要 `purchases` 能力：`purchase` 解析为 `{ status: "purchased", transaction }`、`"pending"` 或 `"cancelled"`，`on("update", listener)` 接收更新。
+在应用启动时注册 `OnPurchaseUpdate`：在任何处理函数之前到达的更新会留给第一个注册的。`cx.CurrentEntitlements` 回答用户当前拥有的内容，供启动时解锁；「恢复购买」按钮调用 `cx.SyncPurchases`，它可能要求用户登录。`AccountToken` 是应用自己的 UUID，交易和 App Store 发给服务器的通知都会带上它。macOS 只有 Mac App Store 构建能销售，App Clip 不销售任何东西；Android、watchOS、Windows、Linux、Web 和小程序目前回答 `PurchasesUnavailable`。用 `nsgotest` 测试购买，它的 `Products`、`PurchaseAnswer`、`ManageSubscriptionsError`、`RefundStatus`、`RefundError`、`UpdatePurchase` 和 `UnfinishedTransactions` 代替商店。`app.PurchaseRequests` 以 `nsgotest.PurchaseRequest` 记录商店操作。在 TSX 中，`Purchases` 模块需要 `purchases` 能力：`purchase` 解析为 `{ status: "purchased", transaction }`、`"pending"` 或 `"cancelled"`，`manageSubscriptions()` 打开订阅管理，`requestRefund(transactionId)` 解析为 `"success"` 或 `"cancelled"`，`on("update", listener)` 接收更新。
 
 ## 指针锁定
 
@@ -627,7 +730,7 @@ cx.Purchase("com.example.pro.monthly", core.PurchaseOptions{AccountToken: userUU
 
 ## 朗读文本
 
-`cx.Speak` 在 `cx.Env().CanSpeak()` 为真时用系统中某种语言的语音朗读文本：macOS、iOS、tvOS、Android、Windows、Web，以及装有 speech-dispatcher 的 Linux。同一时间只朗读一段：新的 `Speak` 会打断正在朗读的那段，`cx.StopSpeaking` 和发起朗读的作用域结束也会停止它。`done` 只会收到一次结束方式：读完、被停止，或因 `core.SpeakError` 失败，例如没有安装该语言的语音时返回 `core.SpeakLanguageUnavailable`。
+`cx.Speak` 在 `cx.Env().CanSpeak()` 为真时用系统中某种语言的语音朗读文本：macOS、iOS、tvOS、watchOS、Android、Windows、Web，以及装有 speech-dispatcher 的 Linux。同一时间只朗读一段：新的 `Speak` 会打断正在朗读的那段，`cx.StopSpeaking` 和发起朗读的作用域结束也会停止它。`done` 只会收到一次结束方式：读完、被停止，或因 `core.SpeakError` 失败，例如没有安装该语言的语音时返回 `core.SpeakLanguageUnavailable`。
 
 ```go
 cx.Speak("おはようございます", core.Voice{Lang: "ja-JP", Rate: 0.8}, func(stopped bool, err error) {
@@ -637,6 +740,8 @@ cx.Speak("おはようございます", core.Voice{Lang: "ja-JP", Rate: 0.8}, fu
 
 `Rate` 和 `Pitch` 的范围是 0.5 到 2，1 为语音本身的语速和音高。`cx.Voices("ja", ...)` 列出某种语言已安装的语音，应用可以提示用户安装缺少的语音，或让用户挑选，把选中语音的 `ID` 填进 `core.Voice`。浏览器要等用户在页面上按过某个控件后才会朗读，在此之前返回 `core.SpeakNotAllowed`。TSX 包里的 Go 组件需要 `text_to_speech` 能力才能朗读。
 
+在小程序中，微信基础库（`wx`）、QQ（`qq`）、手机端支付宝（`my`）和抖音（`tt`）均未内置客户端文本转语音接口，因此 `cx.Env().CanSpeak()` 默认返回 false。在微信上，如果在微信公众平台后台添加了官方「微信同声传译」（`WechatSI`，`wx069ba97219f66d99`）插件，并在 `nsgo.yaml` 中设置 `miniprogram.wechat_speech_plugin`（例如 `"0.3.5"`），则可通过该插件与 `InnerAudioContext` 朗读 `zh-CN` 和 `en-US` 文本（支持 0.5 至 2 倍 `Rate`，忽略 `Pitch`）；仅当运行时成功加载插件时 `CanSpeak()` 才为 true。
+
 ## 循环播放音频
 
 设置 `audio.Voice.Loop` 可让单次音效持续重复，直到调用 `Stop` 或 `Close`。音乐可设置 `audio.PlayerOptions.LoopStart`，再调用 `SetLoop(true)`。第一遍包含前奏，之后从指定位置重复。偏移量为零时重复整条音轨。
@@ -645,7 +750,7 @@ cx.Speak("おはようございます", core.Voice{Lang: "ja-JP", Rate: 0.8}, fu
 
 ## 生物识别
 
-`cx.BiometricAvailability` 回答设备是否录入了面容 ID、触控 ID 或指纹；Android 不说明录入的是哪一种，所以在 Android 上录入了指纹时回答指纹，否则在设备有面部识别硬件时回答面部。`cx.AuthenticateBiometric` 带着一个不能为空的原因请系统确认用户身份，回答成功、失败、取消或不可用。它不会替应用选择密码作为后备方式。
+`cx.BiometricAvailability` 在不弹出提示的情况下回答设备是否录入了面容 ID、触控 ID、指纹或 Windows Hello（`core.BiometricWindowsHello`）。Android 不说明录入的是哪一种，所以在 Android 上录入了指纹时回答指纹，否则在设备有面部识别硬件时回答面部；Windows 不区分用户配置的具体方式，Windows Hello 可用时回答 `core.BiometricWindowsHello`。`cx.AuthenticateBiometric` 带着一个不能为空的原因请系统确认用户身份，回答成功、失败、取消或不可用。在 macOS、iOS、Android 和 HarmonyOS 上不会回退到设备密码；在 Windows 上会弹出归属于当前窗口的 Windows Hello 提示，并接受用户配置的任意 Windows Hello 验证方式（面部、指纹或 Windows Hello PIN）。
 
 ```go
 cx.BiometricAvailability(func(kind core.BiometricKind) {
@@ -712,6 +817,90 @@ mobile.RequestOverlayPermission(cx, func(p core.OverlayPermission) {
 ## 音频时序
 
 用 `audio.Now(cx)` 读取预约播放的时钟。`audio.CanSchedule(cx)` 为 true 时，可将 `audio.Voice.StartAt` 设置为将来的时刻。调用 `audio.OutputLatency(cx, func(latency time.Duration, known bool) { ... })` 可读取当前音频输出路径的延迟。macOS、iOS、Linux 和 Web 支持预约播放；在 Windows 和 Android 上 `CanSchedule` 为 false，设置了 `StartAt` 的声音会立即播放。回调中的 `known` 表示当前路径是否报告了延迟，Windows 和 Android 不报告延迟。
+
+## 游戏服务
+
+`gameservices` 包在 `cx.Env().CanUseGameServices()` 为 true 的平台上提供与服务商无关的接口，用于玩家登录、成就、排行榜以及原生的 Game Center / Play Games 界面。所有回调都在引擎 goroutine 上执行，可直接更新信号而不阻塞渲染帧。
+
+```go
+if cx.Env().CanUseGameServices() {
+	gameservices.Authenticate(cx, func(p gameservices.Player, err error) {
+		if err == nil && p.Authenticated {
+			playerName.Set(p.DisplayName)
+			gameservices.ReportAchievement(cx, "first-run", 100, nil)
+			gameservices.SubmitScore(cx, "high-scores", 1250, nil)
+		}
+	})
+}
+```
+
+`gameservices.ReportAchievement` 将进度限制在 `0..100`（`100` 解锁成就）。`gameservices.LoadScores` 按 `Global` 或 `Friends` 以及 `AllTime`、`Week` 或 `Today` 读取带排名的 `gameservices.ScoreEntry` 列表，`gameservices.ShowAchievements` 和 `gameservices.ShowLeaderboard` 打开平台原生界面。macOS、iOS 和 tvOS 通过 purego 调用 GameKit；Android 在应用打包了 `com.google.android.gms:play-services-games-v2` 时通过反射调用 Google Play Games Services v2（此时 `CanUseGameServices()` 为 true，部分进度对应 Play Console 中配置的 100 步增量成就，`LoadScores` 受限于 Play Games 每页最多 25 条），缺少该 SDK 时报告 `CanUseGameServices() == false` 并返回 `gameservices.ErrUnavailable`；Windows、Linux、Web、watchOS 和小程序报告 `CanUseGameServices() == false` 并返回 `gameservices.ErrUnsupported`。
+
+在 Android 上，请在应用或 Gradle 宿主中加入 `com.google.android.gms:play-services-games-v2` 依赖，并在 `AndroidManifest.xml` 中声明 Play Games 项目 ID：
+
+```xml
+<meta-data
+    android:name="com.google.android.gms.games.APP_ID"
+    android:value="@string/game_services_project_id" />
+```
+
+若启用了代码压缩，请保留 `com.google.android.gms.games.**` 和 `com.google.android.gms.tasks.**`，以便反射找到 Play Games Services v2 客户端。
+
+测试时，用 `nsgotest.Environment(core.Environment{CanUseGameServices: true})` 开启游戏服务，并用 `App.SetGameServicesPlayer`、`App.SetGameServicesFriends`、`App.SeedLeaderboardScores`、`App.SetGameServicesError`、`App.GameServicesAchievements`、`App.GameServicesScores`、`App.GameServicesShownAchievements` 和 `App.GameServicesShownLeaderboards` 驱动每个应用隔离的测试替身。
+
+## 小程序与小游戏的宿主接口
+
+`miniprogram` 包调用微信和抖音小程序、小游戏用于增长和变现的宿主接口：启动参数、分享、托管数据和好友排行、广告、虚拟支付、订阅消息以及游戏圈按钮。只要 `cx.Env().HasMiniProgramAPI` 对相应接口不为 true，每个调用都返回 `miniprogram.ErrUnsupported`（包装了 `errors.ErrUnsupported`）：其他所有目标、QQ 和支付宝，以及平台未为该类应用提供此接口时都是如此。回调都在引擎 goroutine 上执行。
+
+```go
+if l, err := miniprogram.LaunchOptions(cx); err == nil {
+	level.Set(l.Query["level"]) // 以 Query "level=3" 分享的卡片打开时为 "3"
+}
+miniprogram.OnShow(cx, func(l miniprogram.Launch) { level.Set(l.Query["level"]) })
+miniprogram.OnShareRequest(cx, func() miniprogram.ShareCard {
+	return miniprogram.ShareCard{Title: "挑战第 " + level.Get() + " 关", Query: "level=" + level.Get()}
+})
+
+ad := miniprogram.NewRewardedAd(cx, "adunit-0123456789")
+ad.OnClose(func(completed bool) {
+	if completed {
+		coins.Set(coins.Get() + 10)
+	}
+})
+ad.Show(func(err error) { /* 在其他平台上 errors.Is(err, miniprogram.ErrUnsupported) */ })
+```
+
+| 接口 | 微信小游戏 | 微信小程序 | 抖音小游戏 | 抖音小程序 |
+| --- | --- | --- | --- | --- |
+| `LaunchOptions`、`OnShow`、`OnShareRequest`、`ShowShareMenu` | 支持 | 支持 | 支持 | 支持 |
+| `Share` | 支持 | — | 支持 | — |
+| `ShareTicketInfo` | 支持 | 支持 | — | — |
+| `SetCloudStorage` | 支持 | — | 支持 | — |
+| `ShowRanking` | 需 `friend_ranking` | — | 需 `friend_ranking` | — |
+| `NewRewardedAd`、`NewInterstitialAd` | 支持 | 支持 | 支持 | — |
+| `NewBannerAd` | 支持 | — | 支持 | — |
+| `RequestPayment`、`RequestSubscribeMessage` | 支持 | 支持 | 支持 | — |
+| `NewGameClubButton` | 支持 | — | — | — |
+
+分享菜单分享 `OnShareRequest` 的函数返回的卡片，函数读取的信号变化时重新取卡片；未设置时以平台的标题和图片分享应用。小程序的卡片以其 `Query` 打开应用。在应用请求之前，菜单中的分享项保持平台的默认状态：平台默认不显示时（微信，以及基础库 2.91.0 以下的抖音小程序），应用调用 `ShowShareMenu` 或 `OnShareRequest` 后才显示，`OnShareRequest` 的作用域结束时再次隐藏，除非 `ShowShareMenu` 请求过；抖音小程序从 2.91.0 起在每个页面都显示分享项。`Share` 从游戏自己的按钮打开分享面板；微信不返回结果，所以面板一经请求，`done` 就收到 nil。`ShowShareMenu(cx, true, …)` 让分享到群的卡片在启动参数中带上微信群的 shareTicket，`ShareTicketInfo` 用它取得交给应用服务器解密的数据，`ShowRanking` 也可用它显示该群的排行。
+
+好友排行需要在 `nsgo.yaml` 中设置 `minigame.friend_ranking`，它为游戏加上 NSGo 的开放数据域（[构建](building.md#小游戏)）。`SetCloudStorage` 写入用户的分数，值为 JSON，其中 `wxgame`（微信）或 `ttgame`（抖音）对象含 `score` 和 `update_time`，也可以是一个数字；`ShowRanking` 让开放数据域按该键绘制好友的分数，从高到低，来源为 `miniprogram.RankingImage` 的图片按排行的尺寸显示它：
+
+```go
+miniprogram.SetCloudStorage(cx, map[string]string{"best": fmt.Sprintf(`{"wxgame":{"score":%d,"update_time":%d}}`, best, time.Now().Unix())}, nil)
+miniprogram.ShowRanking(cx, miniprogram.Ranking{Key: "best", Width: 300, Height: 400})
+core.Image{Source: miniprogram.RankingImage, Style: core.Style{Width: core.Pt(300), Height: core.Pt(400)}}
+```
+
+`miniprogram.Current()` 在所有目标上都能告诉应用以什么身份运行：`Kind` 为 `miniprogram.MiniGame`、`miniprogram.MiniProgram` 或 `miniprogram.None`，`Platform` 为宿主应用（`miniprogram.WeChat`、`Douyin`、`QQ` 或 `Alipay`）。它在整次运行中不变，可以据此去掉平台审核不允许的内容，例如微信中指向应用外部的链接：
+
+```go
+if miniprogram.Current().Kind == miniprogram.None {
+	children = append(children, ui.Button{Text: "隐私政策", OnPress: func() { cx.OpenURL(policyURL, nil) }})
+}
+```
+
+小程序没有开放数据域，只能通过自己的服务器做好友排行。`RequestPayment` 传入平台自己的字段（由应用服务器签名），与应用内购买一样返回 `core.PurchaseCancelled`、`core.PurchaseFailed` 或 `core.PurchasesUnavailable`；发货前请在服务器上确认每笔订单。广告、游戏圈按钮和排行由宿主绘制在应用上方，应用的截图中不会出现。
 
 ## 下一步
 

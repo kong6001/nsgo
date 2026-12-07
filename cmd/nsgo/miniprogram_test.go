@@ -4,16 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/andybalholm/brotli"
-	"github.com/nsgo-dev/goja"
+	"github.com/nsgo-dev/nsgo/cmd/nsgo/internal/jsvm"
 )
 
 func TestOpenMiniProgramRefreshesWeChatProject(t *testing.T) {
@@ -61,13 +63,13 @@ func TestMiniProgramSessionReopensOnlyWeChat(t *testing.T) {
 	}
 }
 
-func runMiniProgramModule(t *testing.T, name string) *goja.Runtime {
+func runMiniProgramModule(t *testing.T, name string) *jsvm.Runtime {
 	t.Helper()
 	src, err := miniprogramRuntime.ReadFile("miniprogram/common/nsgo/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm := goja.New()
+	vm := jsvm.New()
 	module := vm.NewObject()
 	vm.Set("module", module)
 	if _, err := vm.RunString(string(src)); err != nil {
@@ -88,16 +90,16 @@ func TestMiniProgramUpdateManagerLifecycle(t *testing.T) {
 	if _, err := vm.RunString(string(src)); err != nil {
 		t.Fatal(err)
 	}
-	fn, ok := goja.AssertFunction(testModule.Get("exports"))
+	fn, ok := jsvm.AssertFunction(testModule.Get("exports"))
 	if !ok {
 		t.Fatal("update lifecycle fixture did not export a function")
 	}
-	if _, err := fn(goja.Undefined(), updateManager); err != nil {
+	if _, err := fn(jsvm.Undefined(), updateManager); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// runTree runs the runtime's tree.js on goja and returns a function that
+// runTree runs the runtime's tree.js on moejs and returns a function that
 // applies a batch of operations (JSON) and returns the page's setData
 // object as JSON.
 func runTree(t *testing.T) func(ops string) string {
@@ -202,7 +204,7 @@ func TestMiniProgramProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"app.js", "pages/index/index.wxml", "components/nsgo-node/index.wxml", "components/nsgo-node/index.wxs", "nsgo/runtime.js",
-		"nsgo/api.js",
+		"nsgo/api.js", "nsgo/random.js",
 		"nsgo/tree.js", "nsgo/wasm_exec.js", "nsgo/config.js", "nsgo-app/index.js", "sitemap.json"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Errorf("missing %s", name)
@@ -284,9 +286,9 @@ func TestMiniProgramPlatforms(t *testing.T) {
 	}
 }
 
-// runAPI runs the runtime's api.js on goja over the platform's global
+// runAPI runs the runtime's api.js on moejs over the platform's global
 // object, written in JavaScript, and returns the VM with api, the result.
-func runAPI(t *testing.T, platform, global string) *goja.Runtime {
+func runAPI(t *testing.T, platform, global string) *jsvm.Runtime {
 	t.Helper()
 	vm := runMiniProgramModule(t, "api.js")
 	if _, err := vm.RunString("const base = " + global + "\nconst api = module.exports.apiOf('" + platform + "', base)"); err != nil {
@@ -307,6 +309,9 @@ func TestMiniProgramAlipayAPI(t *testing.T) {
 		showActionSheet(o) { o.success({ index: o.items.length - 1 }) },
 		getClipboard(o) { o.success({ text: 'copied' }) },
 		chooseImage(o) { o.success({ apFilePaths: ['a.png', 'b.png'] }) },
+		loadFontFace(o) { this.lastFont = o; o.success({ status: 'loaded' }) },
+		createVideoContext(id) { return { id } },
+		getFileSystemManager() { return { readFileSync(o) { return { data: o.filePath + ':' + (o.encoding || 'bin') } }, writeFileSync() {} } },
 		request(o) {
 			this.lastReq = o
 			o.success({ status: 201, headers: { 'X-Ok': '1' }, data: 'hello' })
@@ -325,6 +330,9 @@ func TestMiniProgramAlipayAPI(t *testing.T) {
 		{"api.chooseMedia({ count: 2, success: (x) => (r = x.tempFiles.map((f) => f.tempFilePath).join()) }); r", "a.png,b.png"},
 		{"typeof api.chooseMessageFile", "undefined"},
 		{"typeof api.getStorageInfoSync", "function"},
+		{"let s; api.loadFontFace({ family: 'Demo', source: 'url(\"data:font/ttf;base64,AA==\")', global: true, desc: { style: 'normal', weight: '400' }, success: (x) => (s = x.status) }); [s, base.lastFont.family, base.lastFont.desc.weight, 'global' in base.lastFont].join(',')", "loaded,Demo,400,false"},
+		{"api.createVideoContext('nsgo-vd-7', {}).id", "nsgo-vd-7"},
+		{"api.getFileSystemManager().readFileSync('resources/a.ttf', 'base64')", "resources/a.ttf:base64"},
 		{"let res; const t = api.request({ url: 'http://127.0.0.1:8080/_nsgo/events', method: 'GET', header: { 'X-NSGo-Token': 'tok' }, responseType: 'arraybuffer', enableChunked: true, success: (x) => (res = x) }); t.abort(); [base.lastReq.headers['X-NSGo-Token'], base.lastReq.dataType, base.lastReq.enableChunked, res.statusCode, res.header['X-Ok'], res.data, t.aborted].join(',')", "tok,arraybuffer,true,201,1,hello,true"},
 	} {
 		v, err := vm.RunString(c.script)
@@ -382,15 +390,68 @@ pixels.release(42);
 pixels.buffer(42, 4).set([0, 0, 255, 255]);
 pixels.show(42, 1, 1);
 equal(painted[2], "0,0,255,255");
+// Tinting recolors opaque pixels and multiplies alpha.
+pixels.show(42, 1, 1, [200, 100, 50, 128]);
+equal(painted[3], "200,100,50,128");
 equal(allocations, 1);
 pixels.detach(42, canvas);
 pixels.show(42, 1, 1);
-equal(painted.length, 3);
+equal(painted.length, 4);
 equal(pixels.offscreen({ createOffscreenCanvas: () => canvas }, bytes, 1, 1), canvas);
-equal(painted[3], "0,255,0,255");
+equal(painted[4], "0,255,0,255");
 `
 	if _, err := vm.RunString(script); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestMiniProgramCanvasNodesReachGo checks that a canvas view's node, handed over by WeChat's component, is what Go draws on: the runtime hears each arrival, a component's old node leaving after its new one arrived stays put, and the template mounts the node only for a canvas that draws on one.
+func TestMiniProgramCanvasNodesReachGo(t *testing.T) {
+	vm := runMiniProgramModule(t, "canvases.js")
+	const script = `
+function equal(got, want) {
+  if (got !== want) throw new Error("got " + got + ", want " + want);
+}
+const canvases = module.exports;
+const heard = [];
+canvases.listen((id) => heard.push(id));
+const first = { getContext() {} };
+const second = { getContext() {} };
+equal(canvases.node(7), null);
+equal(canvases.attach(7, {}), false);
+equal(heard.length, 0);
+equal(canvases.attach(7, first), true);
+equal(canvases.node(7), first);
+equal(canvases.attach(7, second), true);
+canvases.detach(7, first);
+equal(canvases.node(7), second);
+equal(heard.join(), "7,7");
+canvases.detach(7, second);
+equal(canvases.node(7), null);
+canvases.attach(8, first);
+canvases.clear();
+equal(canvases.node(8), null);
+canvases.attach(9, first);
+equal(heard.join(), "7,7,8");
+`
+	if _, err := vm.RunString(script); err != nil {
+		t.Fatal(err)
+	}
+	markup, err := miniprogramRuntime.ReadFile("miniprogram/wechat/components/nsgo-node/index.wxml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(markup), `<view wx:if="{{node.cn}}" class="fill pixel-clip">`) || !strings.Contains(string(markup), `<canvas id="drawing" class="fill" type="2d" />`) {
+		t.Error("WeChat's template does not mount a canvas view's node")
+	}
+	component, err := miniprogramRuntime.ReadFile("miniprogram/wechat/components/nsgo-node/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"'node.cn'", "select('#drawing')", "canvases.attach(id, canvas)", "canvases.detach(binding.id, binding.canvas)"} {
+		if !strings.Contains(string(component), want) {
+			t.Errorf("WeChat's component does not hand its canvas node over: missing %s", want)
+		}
 	}
 }
 
@@ -412,6 +473,105 @@ func TestMiniProgramImageTakesItsSampling(t *testing.T) {
 		if !strings.Contains(string(src), `style="{{node.im.s}}"`) {
 			t.Errorf("%s does not bind the image's style", name)
 		}
+	}
+}
+
+func TestMiniProgramRenderingOpsVideoAndTemplates(t *testing.T) {
+	// 1. tree.js carries tinted image mask CSS, selection highlights/handles, video config and video commands.
+	apply := runTree(t)
+	first := apply(`[
+		["c",1,"view"],["root",1],
+		["c",2,"image"],["i",1,2,null],
+		["im",2,"a.png","aspectFit","","background-color:rgba(255,0,0,1);mask-image:url(\"a.png\");"],
+		["c",3,"text"],["i",1,3,null],
+		["hl",3,{"c":"rgba(0,122,255,0.22)","r":[[0,0,50,12]]}],
+		["sh",1,{"c":"rgba(0,122,255,1)","s":[0,0,12],"e":[50,0,12]}],
+		["c",4,"video"],["i",1,4,null],
+		["vd",4,{"src":"/resources/clip.mp4","ap":true,"loop":false,"muted":true,"ctrl":true,"fit":"cover"}],
+		["vc",4,[1,[["rate",1.5],["seek",3],["play"]]]]
+	]`)
+	for _, want := range []string{
+		`"t":"background-color:rgba(255,0,0,1);mask-image:url(\"a.png\");"`,
+		`"hl":{"c":"rgba(0,122,255,0.22)","r":[[0,0,50,12]]}`,
+		`"sh":{"c":"rgba(0,122,255,1)","s":[0,0,12],"e":[50,0,12]}`,
+		`"vd":{"src":"/resources/clip.mp4","ap":true,"loop":false,"muted":true,"ctrl":true,"fit":"cover"}`,
+		`"vc":[1,[["rate",1.5],["seek",3],["play"]]]`,
+	} {
+		if !strings.Contains(first, want) {
+			t.Fatalf("tree payload missing %s in %s", want, first)
+		}
+	}
+
+	// 2. video.js executes queued VideoContext commands in order.
+	vm := jsvm.New()
+	module := vm.NewObject()
+	vm.Set("module", module)
+	vm.Set("require", func(call jsvm.FunctionCall) jsvm.Value {
+		switch call.Argument(0).String() {
+		case "./config.js":
+			return vm.ToValue(map[string]any{"platform": "wechat"})
+		case "./api.js":
+			return vm.ToValue(map[string]any{
+				"globalOf": func() any { return nil },
+				"apiOf":    func() any { return nil },
+			})
+		}
+		return jsvm.Undefined()
+	})
+	src, err := miniprogramRuntime.ReadFile("miniprogram/common/nsgo/video.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(string(src)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(`
+		const log = [];
+		const comp = { tag: 'c' };
+		const api = {
+			createVideoContext(id, c) {
+				log.push('ctx:' + id + ':' + (c === comp));
+				return {
+					playbackRate(r) { log.push('rate:' + r); },
+					seek(s) { log.push('seek:' + s); },
+					play() { log.push('play'); },
+					pause() { log.push('pause'); },
+				};
+			},
+		};
+		if (!module.exports.run(9, comp, [['rate', 1.25], ['seek', 4.5], ['play'], ['pause']], api)) {
+			throw new Error('video.run returned false');
+		}
+		const got = log.join(',');
+		if (got !== 'ctx:nsgo-vd-9:true,rate:1.25,seek:4.5,play,pause') {
+			throw new Error('got ' + got);
+		}
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. All 4 mini-program platforms emit video.js and valid tint, selection, and <video> markup.
+	for _, mp := range miniProgramPlatforms {
+		t.Run(mp.name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := &project{Dir: t.TempDir(), Name: "Demo", ID: "dev.demo"}
+			if err := writeMiniProgram(p, mp, dir, []byte("module")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "nsgo", "video.js")); err != nil {
+				t.Fatalf("missing nsgo/video.js: %v", err)
+			}
+			markupBytes, err := os.ReadFile(filepath.Join(dir, "components", "nsgo-node", "index."+mp.markup))
+			if err != nil {
+				t.Fatal(err)
+			}
+			markup := string(markupBytes)
+			for _, want := range []string{"tint-mask", "node.im.t", "<video", "nsgo-vd-{{node.id}}", "sel-rect", "sel-handle", "onSelHandle", "onVideoPlay", "onVideoPause", "onVideoEnd", "onVideoTime", "onVideoError"} {
+				if !strings.Contains(markup, want) {
+					t.Errorf("%s markup missing %q", mp.name, want)
+				}
+			}
+		})
 	}
 }
 
@@ -562,4 +722,129 @@ func TestMiniProgramDevBuildWiring(t *testing.T) {
 			t.Errorf("release build unexpectedly added -overlay: %q", cmd.Args)
 		}
 	})
+}
+
+// TestMiniProgramGameWarning checks that a game built for a mini program that shows canvases as pictures is warned, naming those platforms, and that WeChat's, which draws on canvas nodes, and apps that are no games are not.
+func TestMiniProgramGameWarning(t *testing.T) {
+	game := &project{Game: true}
+	for _, mp := range miniProgramPlatforms {
+		got := miniProgramGameWarning(game, mp)
+		if mp.name == "wechat" {
+			if got != "" {
+				t.Errorf("WeChat warns %q", got)
+			}
+			continue
+		}
+		if !strings.Contains(got, "QQ, Alipay and Douyin mini programs show a canvas as a picture") || !strings.Contains(got, "miniprogram_"+mp.name) {
+			t.Errorf("%s warns %q", mp.name, got)
+		}
+		if w := miniProgramGameWarning(&project{}, mp); w != "" {
+			t.Errorf("%s warns an app that is no game: %q", mp.name, w)
+		}
+	}
+}
+
+// TestMiniProgramGameCanvasWarning checks that build and dev print miniProgramGameWarning once for each mini program a game targets that shows canvases as pictures, and never for WeChat, an app that is no game or a mini game.
+func TestMiniProgramGameCanvasWarning(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	for _, tc := range []struct {
+		name, target string
+		game, dev    bool
+		want         int
+	}{
+		{name: "game on all mini programs", target: "miniprogram", game: true, want: len(miniProgramPlatforms) - 1},
+		{name: "ordinary mini program", target: "miniprogram_wechat"},
+		{name: "mini game", target: "minigame_wechat", game: true},
+		{name: "dev game on WeChat", target: "miniprogram_wechat", game: true, dev: true},
+		{name: "dev game on QQ", target: "miniprogram_qq", game: true, dev: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			config := "name: Canvas Probe\nbuild:\n  targets: [" + tc.target + "]\n"
+			if tc.game {
+				config += "game: true\n"
+			}
+			writeFiles(t, dir, map[string]string{
+				"nsgo.yaml": config,
+				"go.mod":    "module example.com/canvasprobe\n\ngo 1.27.4\n",
+				"main.go":   "package main\nfunc main() {}\n",
+			})
+			p, err := load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := captureStderr(t, func() {
+				if tc.dev {
+					mp, _ := miniProgramPlatformOf(tc.target)
+					err = miniprogramSession(mp, devOptions{}).build(t.Context(), p)
+				} else {
+					err = buildAll(t.Context(), p)
+				}
+			})
+			if err != nil {
+				t.Fatalf("build: %v\n%s", err, out)
+			}
+			warnings := 0
+			for line := range strings.Lines(out) {
+				if !strings.Contains(line, "slideshow") {
+					continue
+				}
+				warnings++
+				for _, want := range []string{"warn", "PNG", "minigame_wechat", "minigame_douyin"} {
+					if !strings.Contains(line, want) {
+						t.Errorf("canvas warning %q does not mention %q", strings.TrimSpace(line), want)
+					}
+				}
+			}
+			if warnings != tc.want {
+				t.Errorf("got %d canvas warnings, want %d:\n%s", warnings, tc.want, out)
+			}
+		})
+	}
+}
+
+func TestMiniProgramBuildRefusesTSX(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wechat, _ := miniProgramPlatformOf("miniprogram_wechat")
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{"tsx/compiler", filepath.Join(repoRoot, "examples", "tsx")},
+		{"tsx", filepath.Join(repoRoot, "examples", "plugins")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &project{Dir: tc.dir, Name: "TSX Probe", ID: "dev.nsgo.mptsx", Version: "0.1.0", Release: true}
+			err := buildMiniProgram(t.Context(), p, wechat, t.TempDir())
+			if err == nil || !errors.Is(err, errors.ErrUnsupported) || !strings.Contains(err.Error(), "links package tsx") {
+				t.Fatalf("buildMiniProgram err = %v, want refusal mentioning package tsx and matching errors.ErrUnsupported", err)
+			}
+		})
+	}
+}
+
+func TestMiniProgramBuildTagUnsupportedChecks(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"shaders_nsgo_noshader", []string{"test", "-tags=nsgo_noshader", "-run", "^TestShadersReportErrUnsupported$", "./core"}},
+		{"tsx_nsgominiprogram", []string{"test", "-tags=nsgominiprogram", "-run", "^TestMiniProgramTSXUnsupported$", "./tsx"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "go", tc.args...)
+			cmd.Dir = repoRoot
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("go %s failed: %v\n%s", strings.Join(tc.args, " "), err, out)
+			}
+		})
+	}
 }

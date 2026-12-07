@@ -7,7 +7,7 @@ order: 10
 
 ## Yêu cầu
 
-- [Go](https://go.dev/dl/) 1.27.3 trở lên.
+- [Go](https://go.dev/dl/) 1.27.4 trở lên.
 - Để build cho iOS, tvOS và watchOS, cần một máy Mac có Xcode. Mọi nền tảng đích khác đều build được từ macOS chỉ với Go; riêng trình giả lập Android x86_64 cần thêm Android NDK.
 - Để chạy trên iPhone, cần một Apple ID trong mục Accounts của Xcode và iPhone đã được tin cậy, với Developer Mode được bật.
 - Để chạy trên Android, cần `adb` từ platform-tools của Android SDK.
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | Ứng dụng, một bộ đếm: một thành phần `Root` và `main`, hàm gọi `nsgo.Run(Root)` |
 | `app_test.go` | Một bài kiểm thử nhấn vào nút |
 | `nsgo.yaml` | Tên, id, phiên bản và các nền tảng đích của ứng dụng |
+| `.gitignore` | Bỏ qua `.nsgo/` và `dist/` mà `nsgo` ghi ra; `.gitignore` đã có sẵn trong thư mục được giữ nguyên |
 
 `go tool nsgo init -template tsx` tạo một ứng dụng TSX thay thế, còn `-template mixed` tạo một ứng dụng Go mà điểm vào TSX của nó dùng các thành phần Go của chính ứng dụng.
+
+Hai đối số là template và thư mục: `nsgo init tsx hello` tương đương `nsgo init -template tsx hello`. Tên template không phải template dựng sẵn cũng không phải đường dẫn module, như `platformer2d`, là template cùng tên của [NSGo Game](https://github.com/nsgo-dev/game), tức module `github.com/nsgo-dev/game/template/<name>`, có thể thêm `@version`: `nsgo init platformer2d mygame`.
 
 Thêm thư viện bằng `nsgo add <module>` thay cho `go get`: nó cho thấy `go.mod` và `go.sum` sẽ nhận gì trước khi ghi, và không bao giờ đưa NSGo của dự án ra khỏi các bản phát hành ([Thêm thư viện](building.md#thêm-thư-viện)).
 

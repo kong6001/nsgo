@@ -20,6 +20,19 @@ func TestDeviceOSIsSimulated(t *testing.T) {
 	}
 }
 
+// A host that cannot report the network leaves it out, and one that can replaces it.
+func TestBuildEnvironmentNetwork(t *testing.T) {
+	env := buildEnvironment(driver.Environment{}, deviceInfo{})
+	if env.Network != nil {
+		t.Fatalf("network without a report = %+v", env.Network)
+	}
+	reported := driver.Network{Online: true, Expensive: true}
+	env = buildEnvironment(env, deviceInfo{Network: &reported})
+	if env.Network == nil || *env.Network != reported {
+		t.Fatalf("reported network = %+v", env.Network)
+	}
+}
+
 func TestBuildEnvironmentCapabilities(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -87,5 +100,15 @@ func TestBuildEnvironmentCapabilities(t *testing.T) {
 	got := buildEnvironment(driver.Environment{}, deviceInfo{OS: "ios", OSVersion: "17.4.1", Language: "zh_CN"})
 	if got.OSVersion != (driver.OSVersion{Major: 17, Minor: 4}) || got.Locale != "zh-CN" {
 		t.Errorf("parsed version/locale = %v / %q, want 17.4 / zh-CN", got.OSVersion, got.Locale)
+	}
+}
+
+// The bridge's secureRandom reaches the environment as WeakRandom's opposite, and core.Env.HasSecureRandom from there.
+func TestBuildEnvironmentSecureRandom(t *testing.T) {
+	for _, secure := range []bool{true, false} {
+		env := buildEnvironment(driver.Environment{WeakRandom: secure}, deviceInfo{OS: "ios", SecureRandom: secure})
+		if env.WeakRandom == secure {
+			t.Errorf("SecureRandom %v: WeakRandom %v", secure, env.WeakRandom)
+		}
 	}
 }

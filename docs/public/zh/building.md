@@ -11,7 +11,7 @@ order: 22
 nsgo build
 ```
 
-`build` 为 `nsgo.yaml` 列出的每个目标写出精简的发布包，放在 `dist/<name>-<version>-<target>`：`.app`、`.ipa`、`.apk`、Windows 和 Linux 的目录，或一个网站，网站页面会在 `import()` 执行时才获取它指定的 TSX 模块。`-target` 替换目标列表，`all` 表示所有只需 Go 和 Xcode 的目标；安装 Android NDK 后可再加上 `android_x64`；`miniprogram` 构建全部[小程序](#小程序)，也可单独指定 `miniprogram_wechat`、`miniprogram_qq`、`miniprogram_alipay` 或 `miniprogram_douyin`；`harmonyos` 构建[鸿蒙](#鸿蒙)预览版。`-run` 启动为本机构建的包，或把它安装到 `-device` 选中的 iPhone、模拟器或 Android 设备上。
+`build` 为 `nsgo.yaml` 列出的每个目标写出精简的发布包，放在 `dist/<name>-<version>-<target>`：`.app`、`.ipa`、`.apk`、Windows 和 Linux 的目录，或一个网站，网站页面会在 `import()` 执行时才获取它指定的 TSX 模块。`-target` 替换目标列表，`all` 表示所有只需 Go 和 Xcode 的目标；安装 Android NDK 后可再加上 `android_x64`；`miniprogram` 构建全部[小程序](#小程序)，也可单独指定 `miniprogram_wechat`、`miniprogram_qq`、`miniprogram_alipay` 或 `miniprogram_douyin`；`minigame` 构建全部[小游戏](#小游戏)，也可单独指定 `minigame_wechat` 或 `minigame_douyin`；`harmonyos` 构建[鸿蒙](#鸿蒙)预览版。`-run` 启动为本机构建的包，或把它安装到 `-device` 选中的 iPhone、模拟器或 Android 设备上。
 
 所有要交付出去的东西都在 `dist/releases`，只需看这一个目录：
 
@@ -19,17 +19,29 @@ nsgo build
 | --- | --- |
 | `*.dmg`、`*-setup.exe`、`*.deb`、`*.pkg.tar.gz`、`*.AppImage` | macOS、Windows 和 Linux 的[安装程序](#安装程序) |
 | `*.AppImage.zsync` | AppImageUpdate 和兼容启动器使用的差量更新控制文件 |
-| `*-ios.ipa`、`*-tvos.ipa`、`*.apk` | iOS、tvOS 和 Android 的包，用于商店或设备 |
+| `*-ios.ipa`、`*-tvos.ipa`、`*-watchos.ipa`、`*.apk` | iOS、tvOS、watchOS 和 Android 的包，用于商店或设备 |
 | `*.pkg`、`*.msix`、`*.aab`、`*.flatpak`、`*.tar.gz` 和 `flatpak/` | `store` 构建的[商店包](#商店包) |
 | `install.sh`、`install.ps1` | 从 [GitHub Releases](#发布到-github) 安装应用的脚本 |
 | `appcast-<目标>.xml` | [自动更新](#自动更新)的应用读取的更新源 |
 | `homebrew/<name>.rb`、`winget/` | direct 发布的 [Homebrew cask 与 winget 清单](#渠道) |
 | `*-web.zip` | 网站，解压后原样部署即可 |
 | `miniprogram/<平台>/` | 各小程序的项目，用对应开发者工具上传 |
+| `minigame/<平台>/` | 各小游戏的项目，用对应开发者工具上传 |
 
-每个文件都命名为 `<name>-<version>-<系统>-<架构>`，例如 `hello-1.2.0-windows-x64-setup.exe`，方便用户在 Release 页面找到自己系统的文件；每个文件旁都有 `.sha256`。构建其他版本时会先清空该目录；同一版本的构建（包括在其他机器上的）会往里追加。模拟器和 watchOS 的包留在各自的 `dist/<name>-<version>-<target>` 目录中。
+每个文件都命名为 `<name>-<version>-<系统>-<架构>`，例如 `hello-1.2.0-windows-x64-setup.exe`，方便用户在 Release 页面找到自己系统的文件；每个文件旁都有 `.sha256`。构建其他版本时会先清空该目录；同一版本的构建（包括在其他机器上的）会往里追加。模拟器的包留在各自的 `dist/<name>-<version>-<target>` 目录中。
 
 比原始模块更小时，网站会包含 `.wasm.br` 和 `.wasm.gz`。在支持预压缩的服务器上启用它，从原有的 `.wasm` URL 提供压缩模块，并设置 `Content-Type: application/wasm`、相应的 `Content-Encoding` 和 `Vary: Accept-Encoding`。原始模块可以部署到任何静态服务器。
+
+### Web 存储
+
+浏览器默认使用 `localStorage`，应用配额仍为 5 MiB。在 `nsgo.yaml` 中将 `web.storage` 设为 `indexeddb` 可将应用配额提高到 64 MiB，但仍受浏览器自身配额和存储策略限制。此配置对独立页面及通过 Web 加载器嵌入的应用均生效。
+
+```yaml
+web:
+  storage: indexeddb
+```
+
+数据与页面的来源和应用 ID 绑定。切换后端不会迁移数据，旧后端仍保留原条目。如何处理读写错误，参见[存储](services.md#存储)。
 
 ## Terminal
 
@@ -44,6 +56,8 @@ nsgo build
 ## nsgo.yaml
 
 `nsgo` 会拒绝此文件中的未知键，包括各配置段中拼写错误的键。`apple.info` 和 `macos.entitlements` 等自由格式映射仍可使用平台专属的键。
+
+使用 Go 编写的工具可以通过 `github.com/nsgo-dev/nsgo/project` 以与 `nsgo build` 一致的模式、校验和默认值读取 `nsgo.yaml`：`project.Load(dir)` 将文件严格解码为 `*project.Config`，相对 `dir` 解析 `Build.Output`（默认为 `dist`）等路径，且不发起任何网络或 Git 调用；`(*project.Config).Channel()` 返回实际生效的分发渠道（`updates.channel`，未设置且配置了 `updates.key` 时为 `direct`，否则为 `none`）。
 
 ```yaml
 name: Hello
@@ -67,12 +81,13 @@ icon:
     background: "#1F1F1F"                 # 颜色或方形 PNG
     monochrome: assets/IconMonochrome.png  # 可选：Android 13 主题图标着色的形状
 dev:
-  target: native        # native、web、ios、ios_simulator、tvos、tvos_simulator、watchos、watchos_simulator、android、harmonyos 或 miniprogram_<平台>
+  target: native        # native、web、ios、ios_simulator、tvos、tvos_simulator、watchos、watchos_simulator、android、harmonyos、miniprogram_<平台> 或 minigame_<平台>
   hot_reload: true      # false 时只构建一次，不监听文件
   # icon: { png: assets/Icon-dev.png }  # 在 dev 构建中替换 icon 的文件；默认取 assets/*-dev.*
 build:
   output: dist
   tags: []              # 应用每次构建、测试和检查都使用的 Go 构建标签，例如 timetzdata
+  release_tags: [release]  # 发布构建额外使用的 Go 构建标签
   ldflags: []           # 应用自己的链接器参数，例如 -X main.releaseDate=2026-11-17
   open: false           # true 时构建后打开输出目录
   installers: true      # false 时不生成磁盘映像、Windows 安装程序和 Linux 软件包
@@ -89,6 +104,7 @@ build:
 # android: { permissions: [REQUEST_INSTALL_PACKAGES] }  # 运行时所需之外的清单权限
 # android: { recording: true }  # microphone.RecordWAV 录音所用的麦克风服务，连同 RECORD_AUDIO、前台服务权限和 POST_NOTIFICATIONS；从 Android 13 起 RecordWAV 会一并申请后者以显示录音通知，用户拒绝时照常录音
 # android: { background_downloads: true }  # cx.Download 使用的 dataSync 前台服务
+# android: { data_sync: true }  # mobile.StartDataSync 使用的通用 dataSync 前台服务
 # android: { background_motion: true }  # 显式启用限时运动 shortService，流还需通知标题
 # android: { loopback_cleartext: true }  # 允许 APK 和 App Bundle 通过明文 HTTP 访问回环地址
 # windows: { command_line: true }  # 添加 <name>.com 控制台伴侣，把参数和标准流转给 <name>.exe；store 构建不含
@@ -99,10 +115,12 @@ build:
 # release: { github: me/hello }  # 安装脚本和自动更新从其 Releases 安装的 GitHub 仓库，省略时取 Git 远程 origin 的；tag_prefix 默认为 v
 # updates: { key: <公钥> }  # 应用按平台和渠道更新的方式，见“自动更新”
 # store: { dir: store }     # 商店列表目录（按语言存放的 YAML 和 Markdown）
+# registries: { "@acme": https://nsgo.acme.example/registry.yaml, "@team": tools/registry.yaml }  # 供 nsgo add @名称/条目 使用的自定义注册表
 # miniprogram: { appid: { wechat: wx0123456789abcdef, alipay: "2021000000000000" }, custom_navigation: false }  # 小程序的设置
+# minigame: { appid: { wechat: wx0123456789abcdef }, orientation: landscape, ios_high_performance: false, webgl: false, subpackages: [{ name: levels, resources: [levels], preload: false }] }  # 小游戏的设置
 ```
 
-只写操作系统名的目标表示它的全部架构（`windows` 即 `windows_arm64` 和 `windows_x64`；`android` 仅表示 `android_arm64`，因 x86_64 构建需要 NDK），可用于 `targets`、`nsgo build -target` 和 `nsgo check -target`。需要写入或检查 `targets` 的工具可以通过 `github.com/nsgo-dev/nsgo/targets` 共用工具自己的目标表：`targets.Names()` 列出所有可接受的名字，`targets.Expand` 按 `nsgo build` 的方式展开 `all`、`tui`、`miniprogram` 和裸操作系统名。`macos_universal` 不在 `macos` 和 `all` 之内：它构建 macOS 的两种架构并合成一个应用（库和小组件也一并合成）。Steam 渠道使用合成后的应用包。安装器构建会生成一个磁盘映像，直接分发渠道还会生成一份 Sparkle feed。`nsgo test -target` 也接受测试实际运行的那个架构的名字：桌面系统是本机的架构，Android 是 `arm64`。所以在 x64 的 Windows 机器上 `windows_x64` 即 `windows` 目标；目标不在其上运行的架构会被拒绝，并提示应使用的名字。
+只写操作系统名的目标表示它的全部架构（`windows` 即 `windows_arm64` 和 `windows_x64`；`android` 仅表示 `android_arm64`，因 x86_64 构建需要 NDK），可用于 `targets`、`nsgo build -target` 和 `nsgo check -target`。需要写入或检查 `targets` 的工具可以通过 `github.com/nsgo-dev/nsgo/targets` 共用工具自己的目标表：`targets.Names()` 列出所有可接受的名字，`targets.Expand` 按 `nsgo build` 的方式展开 `all`、`tui`、`miniprogram`、`minigame` 和裸操作系统名。`macos_universal` 不在 `macos` 和 `all` 之内：它构建 macOS 的两种架构并合成一个应用（库和小组件也一并合成）。Steam 渠道使用合成后的应用包。安装器构建会生成一个磁盘映像，直接分发渠道还会生成一份 Sparkle feed。`nsgo test -target` 也接受测试实际运行的那个架构的名字：桌面系统是本机的架构，Android 是 `arm64`。所以在 x64 的 Windows 机器上 `windows_x64` 即 `windows` 目标；目标不在其上运行的架构会被拒绝，并提示应使用的名字。
 
 命令行参数会替换同名的值，例如 `-target`、`-version` 或 `-output`；`-h` 列出全部参数。
 
@@ -110,9 +128,15 @@ build:
 
 工具为应用运行的每个 go 命令都使用 `build.tags`：`dev` 及其每次重新加载、`build`（包括 `-embed`）、`test`（包括 `-target`）和 `check`，覆盖所有目标。NSGo 自己的标签（例如 `dev` 中的 `nsgodev`、目标测试中的 `nsgotest`）会加在它们之后，`GOFLAGS` 中 `-tags` 的标签也会合并进来，而不是被替换；`GOFLAGS` 的其余选项照常生效。
 
+`build.release_tags` 在 `nsgo build -release`（也可同时使用 `-embed`）以及 `store` 或 `steam` 渠道构建时追加到 `build.tags`；渠道可通过 `-channel` 或 `updates.channel` 指定。不使用这些渠道的普通构建、`nsgo dev`（即使指定 `-release`）和 `nsgo test` 都不会追加这些标签。`nsgo check` 会针对本机或每个指定目标分别运行两次 `go vet`，一次使用额外标签，一次不使用。两个列表都要求每项只写一个 Go 构建标签。
+
+发布 Go 应用产物时不会重新构建。直接分发请先运行 `nsgo build -release`；商店分发请先使用相应渠道构建。`nsgo publish` 生成签名 TSX 包时不编译 Go。
+
 `apple.info.LSMinimumSystemVersion` 提高 macOS 包的最低系统版本，`apple.info.MinimumOSVersion` 则提高所选 iOS、tvOS 或 watchOS 包的最低版本。用带引号的版本字符串，如 `"14.2"`、`"18.0"`，包含一到三个数字部分。运行时最低要求是 macOS 13.0（Go 1.27）、iOS 15.0、tvOS 17.0、watchOS 26.0；低于要求或格式错误会报错。移动平台共用的键必须满足每个所选目标，轻 App 仍用自己的 `app_clip.minimum`。这些值用于包元数据、图标编译、签名项目和应用链接；嵌入式 iOS 框架也采用它们，Mac Catalyst 至少为 16.0，以满足 Go 的 macOS 13 要求。
 
 `icon.windows` 与 `icon.linux` 分别指定用于应用包、安装程序和商店图标的正方形 PNG。默认读取 `assets/IconWindows.png`、`assets/IconLinux.png`，再回退到 `icon.png`；`dev.icon` 接受相同设置和带 `-dev` 的默认文件。`icon.android.png` 独立指定 Android 位图，也可以不配置自适应层。其他目标仍使用共享的 `icon.png` 回退。
+
+macOS 上的 Icon Composer `.icon` 需要 Xcode 26 或更新版本。使用较旧的 Xcode 时，NSGo 优先使用同名的 `.icns`，再回退到所选的 `icon.png`（`dev` 有 `Icon-dev.png` 时使用它），并提示分层图标不可用。
 
 Apple TV 的图标不是方形，而是一张分层卡片：`tvos` 取 Xcode 的 `.brandassets`（其中的 `App Icon` 堆栈和顶部横幅），或一张如 1280×768 的宽图，工具用它的边缘色铺底、让图铺满卡片，并居中生成顶部横幅；两者都没有时，`png` 按卡片高度的四分之三居中。Apple Watch 会把图标裁成圆形，所以 `watchos` 取按 watchOS 圆形绘制的 `.icon` 或一张方图；没有它时依次用 `apple` 和 `png`。两者与 `apple`、`png` 一样默认取 `assets/AppIconTV.*` 和 `assets/AppIconWatch.*`。
 
@@ -159,15 +183,22 @@ licenses:
 用 `nsgo add` 添加库，也就是一个 Go 模块。它是先展示计划的 `go get`：
 
 ```sh
+nsgo add -list                           # 列出 NSGo 内置索引中的库和组件
+nsgo add -list icons flags               # 不区分大小写地按词在名称、简介和标签中筛选
+nsgo add media                           # 从 NSGo 内置索引解析短名称
 nsgo add github.com/acme/chart           # 最新的正式版本，go.mod 已有它时保持不变
 nsgo add github.com/acme/chart@v1.3.0    # 这个版本，即使低于 go.mod 中的版本
 nsgo add -dry-run github.com/acme/chart  # 只打印计划，什么也不写
 ```
 
+短名称（首段不含 `.`）只从 NSGo 的内置索引（嵌入 `nsgo` 的 `cmd/nsgo/registry.yaml`，不请求网络也不缓存）解析。短名称按与模块路径相同的方式规划：条目指定了 `version` 时用该版本，否则用 `@upgrade`，并拒绝解析到未打标签提交的模块（提示改用带版本的模块路径）。未知名称会提示运行 `nsgo add -list`。`nsgo add -list [words...]` 打印每个匹配条目的名称、类型（`library` 或 `component`）、模块路径和简介，在模块内外均可运行。类型为 `component` 的条目会在列表中显示，但在组件复制支持落地前 `nsgo add` 会拒绝添加它们。
+
 ```text
 github.com/acme/chart
   module     github.com/acme/chart v1.3.0, published 2026-11-20
   owner      github.com/acme, the first module from it in go.mod
+  licenses   github.com/acme/chart: MIT
+             example.com/units: MIT
   next       import "github.com/acme/chart"
 
 example.com/hello
@@ -179,7 +210,7 @@ example.com/hello
 Apply these changes? [y/N]
 ```
 
-对每个模块，计划列出它的版本和发布日期，以及它的所有者：主机，在 github.com 这类代码托管站点上还有账号；`go.mod` 里还没有来自这个所有者的模块时会注明。适用时，接着列出撤回和弃用通知、没有发布标签的版本、对该模块的 `replace`，以及其根包的 import 行。然后是 `go.mod` 中改变的行（包括 `go` 和 `toolchain` 行）、此后会运行另一个版本的 `go tool` 命令、从模块自己的主机获取的模块，以及 `go.sum` 收下却未经校验和数据库检查的模块。`go get` 会把还没有包导入的模块标为 `// indirect`，有包导入它之后，`go mod tidy` 会去掉这个标记。
+对每个模块，计划列出它的版本和发布日期，以及它的所有者：主机，在 github.com 这类代码托管站点上还有账号；`go.mod` 里还没有来自这个所有者的模块时会注明。适用时，接着列出撤回和弃用通知、没有发布标签的版本、对该模块的 `replace`、引入的每个模块和原生库经分类器识别出的许可证（若注册表声明的许可证与识别结果不一致也会注明）、每个目标的原生库及其许可证和下载主机、在某目标上无法构建的包（例如构建约束排除了全部文件），以及其根包的 import 行。目标检查覆盖应用展开后的 `build.targets`，没有 `nsgo.yaml` 时检查本机目标。若模块带有 [`nsgo-module.yaml`](authoring/shipping.md#模块清单)，计划会改用它声明的 `import` 包、列出应用 `build.targets` 中其 `targets` 缺少的目标、连同 `nsgo add <module>#<name>` 命令列出它的 `components`，并在计划最后按行标记打印作者的 `notes`。然后是 `go.mod` 中改变的行（包括 `go` 和 `toolchain` 行）、此后会运行另一个版本的 `go tool` 命令、从模块自己的主机获取的模块，以及 `go.sum` 收下却未经校验和数据库检查的模块。`go get` 会把还没有包导入的模块标为 `// indirect`，有包导入它之后，`go mod tidy` 会去掉这个标记。
 
 在终端中，`add` 写入前会先询问，`-y` 则不经询问直接应用计划；不在终端中又没有 `-y` 时，它什么也不写，并以状态 1 退出。以 Ctrl+C 等方式中断时，`go.mod` 和 `go.sum` 保持原样，并以状态 130 退出。`go.mod` 已经依赖的模块保持原样，只打印其版本，除非输入了版本。
 
@@ -187,18 +218,75 @@ Apply these changes? [y/N]
 
 - 使用模块已在用的工具链并设置 `GOTOOLCHAIN=local`，因此不会下载或运行其他工具链；
 - 只经由 `GOPROXY` 中第一个 `direct` 之前列出的模块代理获取，`direct` 改为 `off`，因此只有 `GOPRIVATE` 或 `GONOPROXY` 标记的模块从它们自己的主机获取，`GONOSUMDB` 和 `GOAUTH` 保持不变；
-- 设置 `GOWORK=off`，因此在工作区中，它只为这个模块本身规划 `go.mod`，与 `GOWORK=off go get` 写出的一致，并在计划中注明。
+- `go get` 设置 `GOWORK=off`，因此在工作区中，它只为这个模块本身规划 `go.mod`，与 `GOWORK=off go get` 写出的一致，并在计划中注明；按目标列出依赖包时通过 `-overlay` 和 `-mod=readonly` 读取规划中的 `go.mod` 与 `go.sum`，因此同样可在工作区中运行并忽略 `vendor` 目录。
 
 无论是否给出 `-y`，`add` 都会拒绝：
 
 - 把 NSGo 的依赖移到伪版本或预发布版本，依赖 NSGo 某个提交的库就会这样做；要有意这样做，先运行 `go get github.com/nsgo-dev/nsgo@<版本>`；
 - 需要比模块的工具链更新的 Go 的模块；先用 `go get go@<版本>` 提高模块的 Go 版本；
-- 经由 `@latest` 这样的查询降低模块的版本；输入具体版本才会降低，计划称之为降级。
+- 经由 `@latest` 这样的查询降低模块的版本；输入具体版本才会降低，计划称之为降级；
+- 模块或原生库的许可证不满足应用的 `licenses` 策略（默认拒绝未识别或缺失的许可证文本，`licenses.copyleft: error` 下拒绝著佐权许可证），并给出应在 `nsgo.yaml` 中添加的 `licenses.allow` 条目或 `warn` 设置；`add` 不会修改策略。
 
 只有在规划之后 `go.mod` 和 `go.sum` 都没有改变时，它才写入这两个文件，各自先写入临时文件再改名覆盖；出错或被中断时，两个文件都恢复原样。有 `vendor` 目录的模块，计划会把 `go mod vendor` 列为下一步。
 
 `add` 是 NSGo 0.3.4 之后新增的。在固定为 0.3.4 或更早正式版本的模块中，已安装的 `nsgo` 不会为它运行[模块的 nsgo](#模块的-nsgo)，而是打印引入 `add` 的 `go get github.com/nsgo-dev/nsgo@<版本>`；在那里，`go tool nsgo add` 运行的是固定的 nsgo，它不认识 `add`。
 
+### 自定义注册表
+
+团队可以在 `nsgo.yaml` 的 `registries:` 下为自己的库和分支命名，同时不会覆盖 NSGo 自己的短名：
+
+```yaml
+registries:
+  "@acme": https://nsgo.acme.example/registry.yaml
+  "@team": tools/registry.yaml
+```
+
+每个键都是 `@` 加上 1 到 64 个小写字母、数字或连字符（不能以 `-` 开头或结尾，`@nsgo` 为保留名）。每个值都是不带用户凭据、查询参数和片段的 `https` URL（仅回环主机允许 `http`），或相对于 `nsgo.yaml` 的路径。未知字段和非法条目都会带行号报错，`nsgo` 也绝不会自行把未配置的注册表写入 `nsgo.yaml`。
+
+```sh
+nsgo add @acme/chart                 # 通过 @acme 解析 chart；不带前缀的短名不会查找自定义注册表
+nsgo add @acme/chart@v1.3.0          # 指定版本
+nsgo add -list                       # 列出 NSGo 内置索引及所有已配置注册表的条目（自定义条目带 @前缀）
+nsgo add -list @acme charts          # 按注册表前缀和关键词（名称、描述、标签）筛选
+```
+
+注册表文件是单个不超过 4 MiB 的严格 YAML 文档，包含 `version: 1` 和 `items` 列表（`name`、`module`、可选 `component`、可选标签 `version`、单行 `description`、SPDX `license`、可选 `https` `homepage` 以及可选小写 `tags`），禁止锚点、别名、合并键、控制字符和 Unicode 格式字符。远程注册表最多跟随 10 次重定向（拒绝重定向到明文 HTTP 或非回环 HTTP），连接超时 30 秒、总超时 5 分钟，并带 ETag 原子缓存到 `<用户缓存目录>/nsgo/registries/<sha256>.yaml`。离线时 `nsgo add` 会复用缓存副本，并在计划第一行与注册表和 URL 一起显示缓存时长；没有缓存副本时，错误信息会指明 URL。私有注册表可使用仓库内的文件或内网服务器，私有 Go 模块继续沿用 `GOPRIVATE` 和 `GOAUTH`。
+
+`nsgo add` 也可以复制模块在 `nsgo-module.yaml` 中声明的组件（`nsgo add [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version]#component`），重写其导入路径、生成多语言目录、检查许可证并在 `nsgo-copy.yaml` 中记录来源。详见[复制组件](copying-components.md)。
+
+## 移除库
+
+当模块中不再有任何包导入某个库时，用 `nsgo remove` 移除它。它接受 NSGo 内置索引中的短名、`nsgo.yaml` 的 `registries` 中的 `@注册表/名称` 或 Go 模块路径，写入前会在 `go.mod` 和 `go.sum` 的副本上预览 `go mod tidy`：
+
+```sh
+nsgo remove media                           # 从 NSGo 内置索引解析短名
+nsgo remove @acme/chart                     # 通过已配置的自定义注册表解析名称
+nsgo remove github.com/acme/chart           # 展示 go mod tidy 将移除的内容，询问后再写入
+nsgo remove -dry-run github.com/acme/chart  # 只打印计划，什么也不写
+nsgo remove -y github.com/acme/chart        # 不经询问直接应用计划
+```
+
+```text
+github.com/acme/chart
+  module     remove github.com/acme/chart v1.3.0
+
+example.com/hello
+  go.mod     - require github.com/acme/chart v1.3.0
+             - require example.com/units v1.0.0
+             - require example.com/stray v0.1.0, also tidied
+  go.sum     - 6 lines
+Apply these changes? [y/N]
+```
+
+在运行 `go mod tidy` 之前，`remove` 用 `go mod why -m`（覆盖所有构建标签，包括 `_ios.go` 和测试文件）检查导入；只要模块中还有包直接导入该库，就拒绝并指出该包。解析为已复制组件的名字也会在规划前被拒绝。使用自定义注册表时，计划第一行会与 `add` 一样显示 `registry @<名称> (<来源>)`。
+
+`remove` 在与 `add` 相同的环境（`GOTOOLCHAIN=local`、`GOWORK=off` 和仅经由代理的 `GOPROXY`）中运行 `go mod tidy`，绝不降低其他模块的版本；添加该库时被提高的版本会保留，最终结果与 `go mod tidy` 写出的一致。计划中会标明：
+
+- 与所移除库及其连带移除的依赖无关的行标为 `also tidied`；
+- 因其他依赖仍需要或 `go.mod` 声明了其 `tool` 而保留的库会说明原因；
+- `go.mod` 中针对该库的 `replace` 会注明原样保留。
+
+确认提示、`-dry-run`、`-y`、无终端运行、中断恢复、原子写入以及 `go mod vendor` 提示均与 `add` 相同。`remove` 同样是 NSGo 0.3.4 之后新增的。
 ## 来自 Go 包的库
 
 桌面应用构建和目标测试对应用代码使用 `CGO_ENABLED=0`，NSGo 自身也遵循这一规则。应用包若含有 cgo 文件，构建会列出这些文件并停止，不会静默丢弃它们。原生库请使用 purego 和 `nsgo-natives.yaml`。
@@ -304,7 +392,17 @@ iOS、tvOS 和 watchOS 的设备构建会在应用及其扩展中写入 App Stor
 
 ### 发布到 Google Play
 
-启用 Google Play Developer API，并授予服务账号向目标轨道发布此应用的权限。将 `NSGO_PLAY_SERVICE_ACCOUNT` 设为服务账号的 JSON 密钥内容或密钥文件路径。[Google Play API 设置](https://developers.google.com/android-publisher/getting_started)
+启用 Google Play Developer API，并在 Play Console › 用户和权限 中授予服务账号（或用户账号）发布此应用的权限。[Google Play API 设置](https://developers.google.com/android-publisher/getting_started)
+
+`nsgo publish` 按以下顺序向 Google Play 进行身份验证：
+
+1. **`NSGO_PLAY_SERVICE_ACCOUNT`**（设置时优先）：服务账号的 JSON 密钥内容或密钥文件路径。
+2. **Application Default Credentials (ADC)**（未设置 `NSGO_PLAY_SERVICE_ACCOUNT` 时自动回退，使用 `https://www.googleapis.com/auth/androidpublisher` 作用域）：
+   - **本地开发（无需密钥文件）**：运行 `gcloud auth application-default login --impersonate-service-account=<服务账号>` 模拟发布服务账号（需在 Google Cloud 中向你的账号授予该服务账号的 `roles/iam.serviceAccountTokenCreator` 角色；gcloud 默认 OAuth 客户端不能直接请求 `androidpublisher` 作用域，因此推荐使用服务账号模拟）。
+   - **GitHub Actions 与 CI（无需密钥文件）**：通过 `google-github-actions/auth` 配置工作负载身份联合（Workload Identity Federation），它会自动生成 `external_account` 配置并设置 `GOOGLE_APPLICATION_CREDENTIALS`。
+   - **其他 Google Cloud 环境**：`GOOGLE_APPLICATION_CREDENTIALS`、gcloud ADC 文件，或 GCE/Cloud Run 元数据服务器。
+
+命令会输出所用凭据的类型和账号邮箱（绝不包含任何密钥）；当 Google Play 返回 HTTP 401 或 403 时，错误信息会指明被拒绝的身份，并提示在 Play Console › 用户和权限 中为其授予应用权限。
 
 ```sh
 nsgo build -target android -channel store
@@ -312,6 +410,26 @@ nsgo publish -target android -track internal
 ```
 
 命令在 `build.output/releases` 中查找当前项目版本的 App Bundle。有多个构建时，在参数后传入 `.aab` 路径以选定文件。轨道填写 `internal`、`production` 或封闭测试的轨道 ID。命令从包中读取包名和版本代码，确认版本代码高于该轨道上的所有版本后，再上传包并提交发布。
+
+不传 `-rollout` 时，新版本会面向该轨道的所有用户发布；生产轨道会明确提示这是 100% 全量发布。要先向 10% 的用户发布，并让其余用户继续使用上一已完成发布的版本：
+
+```sh
+nsgo publish -target android -track production -rollout 0.1 \
+  -release-name "1.4" -in-app-update-priority 3
+```
+
+发布名称和 Play 应用内更新优先级（0 至 5 的整数）均可省略。如果项目有[商店列表](#商店列表)，命令会在同一次编辑中将各语言的 Play 更新说明附到新上传的版本。直接传入 `.aab` 文件时，用 `-listings DIR` 指定更新说明的来源。命令不会上传其他商店列表元数据。
+
+在项目目录中管理分阶段发布，无需再次上传 App Bundle：
+
+```sh
+nsgo publish -target android -track production -rollout-action increase -rollout 0.25
+nsgo publish -target android -track production -rollout-action halt
+nsgo publish -target android -track production -rollout-action resume
+nsgo publish -target android -track production -rollout-action complete
+```
+
+发布比例必须大于 0 且小于 1。`increase` 只能提高当前比例，不能降低。`halt` 停止向新用户分发，`resume` 按此前的比例恢复分发，`complete` 将正在进行的发布扩展到 100%。已暂停的发布须先恢复，再提高比例或完成。这些操作要求轨道上恰好有一个分阶段发布。此前的更新被拒绝后，如果 Play 要求暂缓送审，请传入 `-changes-not-sent-for-review`，再到 Play Console › 发布概览中将已提交的更改送审。
 
 ## 商店列表
 
@@ -338,12 +456,14 @@ store/
 ```sh
 nsgo publish -store all -dry-run                  # 仅校验字数限制、语言与媒体文件，不上传
 nsgo publish -store appstore,play                 # 校验并上传至 App Store Connect 与 Google Play
-nsgo publish -store play -track production        # 同时更新指定 Google Play 轨道的发布说明
+nsgo publish -store play -track production -version-code 10400
 ```
+
+仅上传商店列表时，`-track`（或 `google_play.track`）还会更新该轨道的 Play 更新说明。如果轨道上有多个发布，必须用 `-version-code` 唯一指定目标。不指定版本代码时，轨道上只有一个发布就更新该发布；空轨道只会生成一份带更新说明的草稿，不会直接发布。用 `-changes-not-sent-for-review` 提交 Play 列表编辑而不送审。
 
 校验会在读取凭据或发起任何 HTTP 请求之前完成，检查必填项、语言代码、URL 协议、媒体文件及数量（App Store 每种显示类型最多 10 张截图、3 段预览；Google Play 每种图片类型最多 8 张截图）以及字符上限（App Store：标题 30、副标题 30、关键词 100、宣传文本 170、描述 4000、更新说明 4000；Google Play：标题 30、简短描述 80、完整描述 4000、更新说明 500）。
 
-上传凭据仅从环境变量读取：App Store Connect 读取 `NSGO_APP_STORE_KEY`、`NSGO_APP_STORE_KEY_ID` 和 `NSGO_APP_STORE_ISSUER`（未设置时回退到公证密钥 `NSGO_NOTARY_KEY`、`NSGO_NOTARY_KEY_ID` 和 `NSGO_NOTARY_ISSUER`）；Google Play 读取 `NSGO_PLAY_SERVICE_ACCOUNT`（服务账号 JSON 文件路径或 JSON 文本）。
+上传凭据来自环境变量或 Google Application Default Credentials：App Store Connect 读取 `NSGO_APP_STORE_KEY`、`NSGO_APP_STORE_KEY_ID` 和 `NSGO_APP_STORE_ISSUER`（未设置时回退到公证密钥 `NSGO_NOTARY_KEY`、`NSGO_NOTARY_KEY_ID` 和 `NSGO_NOTARY_ISSUER`）；Google Play 优先读取 `NSGO_PLAY_SERVICE_ACCOUNT`（服务账号 JSON 文件路径或 JSON 文本），未设置时回退到 Application Default Credentials（`gcloud auth application-default login --impersonate-service-account=…`、`GOOGLE_APPLICATION_CREDENTIALS`、工作负载身份联合或 GCE 元数据）。
 
 ### 商店合规
 
@@ -376,7 +496,7 @@ Linux x64 depot 内含 Steam Linux Runtime 3.0 和 4.0 所需的 GTK 4 及其依
 
 ## 发布到 GitHub
 
-构建包含 macOS、Windows 或 Linux 目标时，`dist/releases` 还会包含 `install.sh` 和 `install.ps1`，它们从 `release.github` 指定的 GitHub 仓库的 Releases 安装应用；未指定时取应用 Git 远程 `origin` 所在的仓库，两者都没有时 `build` 不写脚本并给出提示。把其中顶层的文件（不含 `miniprogram/`）上传到标签为 `v<version>` 的 Release（`release.tag_prefix` 可替换 `v`，脚本会编码前缀中的 URL 保留字符）：
+构建包含 macOS、Windows 或 Linux 目标时，`dist/releases` 还会包含 `install.sh` 和 `install.ps1`，它们从 `release.github` 指定的 GitHub 仓库的 Releases 安装应用；未指定时取应用 Git 远程 `origin` 所在的仓库，两者都没有时 `build` 不写脚本并给出提示。把其中顶层的文件（不含 `miniprogram/` 和 `minigame/`）上传到标签为 `v<version>` 的 Release（`release.tag_prefix` 可替换 `v`，脚本会编码前缀中的 URL 保留字符）：
 
 ```sh
 gh release create v1.2.0 dist/releases/*.*
@@ -460,6 +580,8 @@ updates:
 `updater.CapabilityOf(cx)` 无需网络请求即可说明此副本由谁更新：`ManagedSelf`、`ManagedPage`、`ManagedDevelopment`、`ManagedChannel`、`ManagedStore`（`Store` 给出商店名称），或 `ManagedUnavailable`。开发版本、禁用的渠道和商店安装会显示各自的原因；只有更新源错误、已打包的更新组件加载失败等实际故障才设置 `core.UpdateCheck.Err`。
 
 在绑定中读取 `updater.Status(cx)`，即可跟踪 `Capability`、`AutomaticChecks`、`AutomaticDownloads`、`Available`、`Notes` 和 `LastCheck`，在 Linux 和 Android 上还能跟踪更新的 `Phase`、`Loaded` 和 `Total`（进度条可用 `Fraction()`）。`updater.SetAutomaticChecks(cx, on)` 保存用户的选择，并在运行时改变每日检查；Sparkle 和 WinSparkle 使用各自的设置，Linux、Android 和 iOS 使用私有存储分区。`updater.SetAutomaticDownloads(cx, on)` 仅支持 macOS，初始值来自 `updates.automatic_downloads`；其他平台报告 false 并忽略该设置。不支持更新或由外部分发渠道管理的版本将两个设置都报告为 false。WinSparkle 在发现更新的回调后读取 appcast，取得状态所需的版本说明，安装仍由 WinSparkle 决定。Linux 在启动时确认 Debian 或 Arch 软件包是否拥有可执行文件，以及应用是否运行于 AppImage；这些副本报告 `ManagedSelf`，其他未受支持的软件包或解压副本在首次检查之前就会报告 `ManagedPage`。
+
+TSX 应用从 `nsgo/updater` 导入对应接口：`checkForUpdate`、`checkInBackground`、`checkDaily`、`capability`、响应式的 `status`、`setAutomaticChecks` 与 `setAutomaticDownloads`，在相同的平台更新器上运行。沙箱中的插件默认不可导入 `nsgo/updater`，除非宿主在 `Sandbox.Modules` 中明确授予。
 
 ## 登录时启动
 
@@ -552,6 +674,7 @@ APK 和 App Bundle 都会为单项和多项分享注册这些类型。用 [`mobi
 ```yaml
 apple:
   share_types: [public.url, public.plain-text, public.image, com.adobe.pdf]
+  # share_open_app: true  # 保存分享后打开应用；需要 url_schemes
   # app_group: group.com.example.app  # 默认为 group.<id>
 sign:
   # share_profile: assets/Share.mobileprovision
@@ -559,7 +682,9 @@ sign:
 
 工具将 Go 实现的 `<id>.share` 扩展打包进应用。真机运行时由 Xcode 为应用和扩展签名并注册 App Group；构建 IPA 时，`sign.profile` 与 `sign.share_profile` 必须为两者授予同一个 App Group。App Clip、tvOS 和 watchOS 不包含分享扩展。
 
-扩展把每批最多 128 项、512 MiB 的文件复制到 App Group 后结束分享。`mobile.OnShared` 在应用处于活动状态或用户下次打开时接收这些批次；在交付之前，应用或扩展退出不会丢失批次。iOS 没有支持 Share 扩展自动启动或切到主应用的公开 API，因此此流程不会自动打开应用。
+扩展在把每批最多 128 项、512 MiB 的文件复制到 App Group 时显示应用的图标和名称，然后提示已保存、打开应用即可继续，或说明失败原因，再关闭分享面板。这些文字是 `github.com/nsgo-dev/nsgo/mobile/locales` 的 `shareSaved`、`shareFailed`、`shareTooLarge`、`shareDone` 和 `shareCancel`，按应用目录中最符合用户语言的那种显示；应用的目录可以在这个导入路径下[提供](localization.md#nsgo-自己的文案)它们，用 `{app}` 表示应用名。`mobile.OnShared` 在应用处于活动状态或用户下次打开时接收这些批次；在交付之前，应用或扩展退出不会丢失批次。iOS 没有支持 Share 扩展自动启动或切到主应用的公开 API，因此此流程不会自动打开应用。
+
+`apple.share_open_app: true` 仍会打开它：分享保存后，扩展用 [`url_schemes`](#链接) 的第一个打开 `<scheme>://nsgo-share`，代替确认提示；只有应用没有打开时才显示确认提示。应用在变为活动状态时通过 `mobile.OnShared` 收到分享，并通过 `mobile.OnOpenLinks` 和 `mobile.OpenedURL` 收到这个链接，可凭主机名 `nsgo-share` 把它与应用自己的链接区分开。扩展通过响应链调用 `UIApplication` 的 `openURL:options:completionHandler:`，这不在 Apple 为扩展公开的 API 之内：App Review 可能因此拒绝应用，将来的 iOS 也可能让它失效，届时会重新显示确认提示。默认关闭。
 
 ## 小程序
 
@@ -577,9 +702,69 @@ nsgo dev -target miniprogram_alipay
 | `miniprogram_alipay` | 支付宝 | [支付宝小程序开发者工具](https://opendocs.alipay.com/mini/ide/download)，限 macOS |
 | `miniprogram_douyin` | 抖音及字节系其他应用 | [抖音开发者工具](https://developer.open-douyin.com/docs/resource/zh-CN/mini-app/develop/developer-instrument/download/developer-instrument-update-and-download)，限 macOS |
 
-`miniprogram.appid` 按平台（`wechat`、`qq`、`alipay`、`douyin`）设置小程序的 AppID；没有时微信开发者工具以测试号预览，其他工具会要求填写。微信的 `-run` 和 `dev` 每次重新构建都会通过 CLI 关闭并自动打开项目，因此开发者工具会编译最新文件。此流程已用 2.01.2510290 版开发者工具检查。平台的导航栏显示应用的标题；开启 `custom_navigation` 后应用占满页面，安全区让它避开右上角的胶囊按钮。应用读到的是手机的操作系统，`Env.Simulated` 为 true，与网页的 `--nsgo-os` 相同：导航栈的页面显示自己的 `Header`，没有系统标题栏代替它。QQ、支付宝和抖音尚未在各自的工具中试过；支付宝暂不支持由应用处理返回、关键帧动画和键盘高度。
+`miniprogram.appid` 按平台（`wechat`、`qq`、`alipay`、`douyin`）设置小程序的 AppID；没有时微信开发者工具以测试号预览，其他工具会要求填写。微信的 `-run` 和 `dev` 每次重新构建都会通过 CLI 关闭并自动打开项目，因此开发者工具会编译最新文件。此流程已用 2.01.2510290 版开发者工具检查。平台的导航栏显示应用的标题；开启 `custom_navigation` 后应用占满页面，安全区让它避开右上角的胶囊按钮。在微信公众平台启用官方「微信同声传译」插件（`wx069ba97219f66d99`）后，可将 `miniprogram.wechat_speech_plugin` 设为插件版本（例如 `"0.3.5"`），在微信的 `app.json` 中声明该插件以启用 `Speak`。应用读到的是手机的操作系统，`Env.Simulated` 为 true，与网页的 `--nsgo-os` 相同：导航栈的页面显示自己的 `Header`，没有系统标题栏代替它。`crypto/rand` 在应用启动前从平台的安全随机源（`wx.getRandomValues`、`tt.getRandomValues`）取种子。平台没有安全随机源时应用照常启动，但 `crypto/rand` 改由弱熵（时间和 `Math.random`）取种子，`Env.HasSecureRandom()` 返回 false：支付宝没有这样的接口，抖音的沙盒和 2.87.0 以下的抖音基础库也是如此。生成密钥、令牌等机密的应用应检查它，为 false 时改在服务器上生成，或关闭相应功能。QQ、支付宝和抖音尚未在各自的工具中试过；支付宝暂不支持由应用处理返回、关键帧动画和键盘高度。
 
-小程序为试验性支持。小程序只运行 Go 应用，不运行 TSX，且各平台把应用压缩后的模块限制在 2 MB 以内：基于 `base` 的几个页面的应用放得下，`examples/gallery-miniprogram` 就是一例，用 `ui` 控件的应用暂时放不下，放不下时 `build` 会说明。着色器在小程序中不绘制，网页视图、视频、原生组件和应用自带的字体文件暂不显示。
+小程序为试验性支持。小程序只运行 Go 应用：`build` 会拒绝链接了 `tsx` 的应用（在 `nsgominiprogram` 构建中 `tsx` 入口也会返回 `tsx.ErrUnsupported`），且各平台把应用压缩后的模块限制在 2 MB 以内：基于 `base` 的几个页面的应用放得下，`examples/gallery-miniprogram` 就是一例，用 `ui` 控件的应用暂时放不下，放不下时 `build` 会说明。网页视图（`<web-view>` 必须占满整个页面）、自定义原生组件和着色器（`nsgo_noshader`）在小程序中不可用，会报告 `errors.ErrUnsupported`（`core.CodeUnavailable`）；应用编译着色器或链接 `gpu` 时 `build` 和 `check` 会给出警告，因为这时 `MustCompileWGSL` 和 `MustCompileShader` 会在启动时 panic；应用自带字体文件（`loadFontFace`）、`TintColor` 着色图片、偏离基线的行内视图、文本选区与 `<video>` 视频播放已接入四个平台的模板，但尚未在各平台开发者工具中实测。
+
+在微信上，带动画或每秒重绘多次的画布（`core.Canvas`）每次变化都直接画在页面里属于它自己的画布上；只画一次或偶尔重绘的画布（如图标）仍显示为图片。QQ、支付宝和抖音则把它显示为图片：每次变化都编码成 PNG 发给页面，全屏画布每帧要传几 MB，所以每帧重绘的画布在这些平台上像幻灯片一样一张张播放；`game: true` 的应用以它们为目标时，`build` 和 `dev` 会给出警告。实时游戏请构建为[小游戏](#小游戏)，或构建 `miniprogram_wechat`。
+
+### 预览与上传
+
+`nsgo publish miniprogram` 通过平台自己的命令行工具预览或上传微信、抖音的构建：`minigame_wechat`、`minigame_douyin`、`miniprogram_wechat` 或 `miniprogram_douyin`。它使用 `dist/releases/minigame/<平台>` 或 `dist/releases/miniprogram/<平台>` 中的项目，也可以用构建好的项目目录（含 `project.config.json` 的目录）代替应用目录：
+
+```sh
+nsgo build -target minigame_wechat
+nsgo publish miniprogram -target minigame_wechat -check
+nsgo publish miniprogram -target minigame_wechat -preview qr.png
+nsgo publish miniprogram -target minigame_wechat -version 1.2.0 -desc "新关卡"
+```
+
+不带 `-preview` 时，它上传 `-version`（`major.minor.patch`，默认为应用的 `version`）和 `-desc`（最多 200 个字符，默认为 `nsgo <version>`），供平台审核。`-preview` 把预览二维码写入 PNG 文件并打印它的 `file://` URL；`-check` 只检查本机能否上传。AppID 取 `NSGO_MINIPROGRAM_APP_ID`，否则取 `build` 为项目确定的 AppID：小程序取 `miniprogram.appid.<平台>`；小游戏取 `minigame.appid.<平台>`，否则取构建出的 `project.config.json` 中保留的 AppID，再否则取 `miniprogram.appid.<平台>` 并给出同样的警告；仍没有时取项目构建时的 AppID；测试号 AppID 不能上传，命令会拒绝。
+
+| 平台 | `PATH` 上的工具 | 登录方式 |
+| --- | --- | --- |
+| 微信，设置了 `NSGO_MINIPROGRAM_UPLOAD_KEY` | `miniprogram-ci`（`npm install -g miniprogram-ci`） | 微信公众平台（开发管理、开发设置）中的代码上传密钥，PEM 文本或密钥文件的路径 |
+| 微信，未设置 | 微信开发者工具的 CLI，需开启服务端口 | 开发者工具的登录 |
+| 抖音小游戏 | `tmg`（`npm install -g tt-minigame-ide-cli`） | 在本机执行过一次 `tmg login` |
+| 抖音小程序 | `tma`（`npm install -g tt-ide-cli`） | 把 `NSGO_MINIPROGRAM_UPLOAD_KEY` 作为 CLI token，否则用 `tma login` |
+
+使用微信密钥时，`-check` 会预览一个临时项目；如果密钥的 IP 白名单不包括本机，它会给出要添加的地址，每次上传被拒时也会。Node 优先通过 IPv4 解析微信的服务器，因为轮换的临时 IPv6 地址会让白名单中的地址失效。以文本给出的密钥写入一个私有临时文件，命令结束后删除；错误信息不会显示密钥、它的路径或 PEM 内容。不使用微信密钥时，`-check` 询问开发者工具是否已登录；抖音小游戏用 `tmg version` 检查，它需要 `tmg login`；抖音小程序用 `tma check-session` 检查登录，有 token 时只保存 token，因为 `tma` 在使用前无法检查 token。`tmg` 和 `tma` 在某一步失败后仍以成功状态退出，所以命令改为读取它们的输出：工具报告成功才算上传成功，写出了二维码才算预览成功，未登录时会说明要做哪种登录。每一步都有时限：检查 2 分钟，预览 5 分钟，上传 15 分钟。
+
+### 小游戏
+
+```sh
+nsgo build -target minigame_wechat -run
+nsgo dev -target minigame_douyin
+```
+
+`minigame_wechat` 和 `minigame_douyin`（`minigame` 构建两者）把应用作为微信或抖音小游戏而不是小程序运行，写到 `dist/releases/minigame/<平台>`，用该平台小程序的同一个开发者工具以游戏项目打开。小游戏没有页面：每当有变化，Go 就在那一帧把应用的视图画到游戏的屏幕画布上；点按、长按、按下与抬起，以及带惯性、边缘回弹和分页的滚动，都由 Go 从屏幕的触摸中识别。画布直接画在屏幕上，图片用游戏的 `createImage` 加载。向下拉可刷新的滚动视图越过顶部即可刷新，内容上方会画出指示器。布局、出现和样式的过渡动画暂不播放，变化会立即呈现；遮罩、滤镜和背景滤镜暂不绘制。
+
+编译着色器（`core.CompileWGSL`、`core.CompileShader` 及其 `Must` 形式）或链接 `gpu` 的游戏会带着着色器编译器构建，屏幕通过 WebGL 2 绘制：着色器视图、`ShaderEffect`、画布着色器和 `gpu.View` 画在它们在视图中的位置上，遵循裁剪框和不透明度，`Env.SupportsGPU()` 为 true。`build` 根据游戏链接的包而不是实际调用作出判断，因此一个只含未被调用的 `core.CompileShader` 的包也会让游戏走 WebGL 2；`build` 会指出是哪个包和哪个调用。`minigame.webgl: false` 无论游戏链接了什么都保持 2D 屏幕并去掉编译器，此时着色器报告 `errors.ErrUnsupported`，`Must` 形式的编译函数会 panic；`true` 则让不编译着色器的游戏也走 WebGL 2。两者都不用的游戏仍不带编译器，压缩后小 0.4 到 0.5 MB，屏幕以 2D 绘制，省去 WebGL 2 在视图变化的每一帧上传的屏幕大小的纹理。微信在 Android 上从微信 8.0.24 起提供 WebGL 2，在 iOS 上只有高性能模式（iOS 15 及以上，由 `ios_high_performance` 开启）或高性能+模式（iOS 14 及以上）才有；微信说明 iOS 高性能模式下的 WebGL 2 仍有不少问题，请在 iPhone 上验证游戏用到的功能。微信游戏用 WebGL 2 绘制却没有开启 `ios_high_performance` 时，`build` 会给出警告；需要高性能模式的 JIT 而不需要着色器的游戏，可同时设置 `webgl: false`。游戏在屏幕取用 WebGL 2 之前先在单独的画布上试用；没有 WebGL 1 回退，因此在它不可用的宿主上屏幕以 2D 绘制：着色器视图为空，效果直接显示其子视图，`Env.SupportsGPU()` 为 false，`gpu.View` 报告 `gpu.ErrUnsupported`。只有 `gpu.View` 或动画着色器变化的帧沿用上一帧视图的 2D 绘制；视图变化的帧会为两个着色器或 GPU 视图之间的每一段视图上传一张屏幕大小的纹理。过渡、屏幕和导航着色器、背景画面、`gpu.View` 的多重采样和圆角都不绘制，WebGL 上下文丢失后也不会恢复。
+
+```yaml
+minigame:
+  appid: { wechat: wx0123456789abcdef, douyin: tt0123456789abcdef }  # 游戏自己的 AppID，不是小程序的
+  orientation: landscape        # portrait（默认）或 landscape
+  ios_high_performance: false   # 微信的 iOS 高性能模式，需先在公众平台为游戏开通
+  webgl: false                  # 始终以 2D 绘制屏幕、不带着色器编译器；不设置时根据游戏链接的包决定
+  subpackages:                  # 移出 4 MB 主包的资源
+    - name: shared
+      resources: [sprites/chars, audio, ui/title.jpg]   # resources/ 下的文件、目录或 path.Match 模式
+      preload: true             # 游戏启动前加载
+    - name: chapter1
+      resources: ["sprites/monsters/ch1_*", ground/1.jpg]  # 游戏第一次读取其中文件时加载
+  friend_ranking: true          # miniprogram 包的 ShowRanking 所用的开放数据域
+```
+
+小游戏与小程序分开注册，有自己的 AppID：没有 `minigame.appid` 时，`build` 保留开发者工具写进项目的 AppID，之后才取 `miniprogram.appid` 并给出警告。微信开发者工具不能用 `touristappid` 打开小游戏，所以微信小游戏没有 AppID 时 `build` 会给出警告；游戏有自己的 AppID 之前，可以用[测试号](https://developers.weixin.qq.com/sandbox)的 AppID。模块放在 `nsgo-app` 分包中，Go 启动前加载。应用的资源放在主包的 `resources/`，`minigame.subpackages` 移走的除外，它们放到 `subpackages/<名字>/resources/`：每一项给出分包的名字和它包含的 `resources/` 下的文件、目录或模式，`build` 在 `game.json` 中声明该分包，拒绝被两个分包同时包含的文件和不包含任何文件的条目，并为游戏记下每个资源所在的分包。`preload: true` 的分包与模块一起加载，期间显示 `launch_screen` 配色的进度条；其他分包在游戏第一次通过 `Scope.ReadAsset`、图片、音效、播放器或字体读取其中文件时加载，无论多少处同时读取都只加载一次，加载失败会作为这次读取的错误返回；`Scope.ReadAsset`、音效、播放器和字体在下次读取时重试，未能加载的图片（无论原因）在退避时间过后，下次绘制时重新加载：从 2 秒开始，每连续失败一次加倍，最长 2 分钟；如果它所在的分包已因其他读取加载完成，则立即重新加载；`Scope.ImageSize` 和 `Scope.PrefetchImage` 会立即重新加载它及其分包，因此“重试”按钮不必等待退避时间。`build` 在两个平台上都把主包限制在 4 MB 以内（[微信](https://developers.weixin.qq.com/minigame/dev/guide/base-ability/subPackage/useSubPackage.html)、[抖音](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game)），整个游戏在微信上不超过 30 MB、在抖音上不超过 20 MB，抖音的每个分包也不超过 20 MB，均在资源分配到各包之后计算；模块放不下时会去掉内联重新构建，仍放不下时 `build` 会指出是哪个包超了，主包超出时还会列出主包中最大的几个资源。为游戏资源分组的工具应在 `nsgo build` 之前把分组写进 `minigame.subpackages`，而不是在构建之后移动文件：主包的大小限制和运行时的资源映射都不允许后者；nsgo-dev/game 目前还没有为小游戏这样做。`ios_high_performance` 设置微信的 `iOSHighPerformance`，在 iOS 上以 JIT 运行 WebAssembly 并提供 WebGL 2，但游戏可用的内存更少，需先在公众平台为该游戏开通此模式。`friend_ranking` 为游戏加上 NSGo 的开放数据域 `nsgo-open/`，并在 `game.json` 的 `openDataContext` 中声明，供 `miniprogram` 包的好友排行使用（[宿主接口](services.md#小程序与小游戏的宿主接口)）；声明后两个平台都禁止对游戏自己的画布调用 `toDataURL` 和 `toTempFilePath`，因此默认关闭。
+
+音效、播放器和 `audio.NewOutput` 通过宿主的 WebAudioContext 和 InnerAudioContext 播放，一开始就能出声，无需先点按解锁，游戏切到后台时暂停；播放器的字节和 data URL 会先写进用户数据目录再播放。
+
+用户点按或应用聚焦文本框时会打开平台的键盘，正在编辑的文字显示在键盘上方平台自己的输入栏里（密码框的文字也会显示）；键盘的确认按钮按文本框的提交方式提交，键盘收起时文本框失去焦点，框内在文字之后画光标，不画选区。应用字体（`nsgo.Fonts`、`Scope.RegisterFont`）写入游戏的用户数据目录后用游戏的 `loadFont` 加载。振动反馈、剪贴板和打开链接与小程序相同，没有返回键。`Scope.Secrets` 在微信基础库 2.21.3 及以上使用微信的加密存储，在抖音上不可用，因为抖音的存储不提供加密。小游戏收不到主题切换事件，外观保持游戏启动时的样子。
+
+小游戏中可以使用 `net/http`、`fetch` 和 `WebSocket`：NSGo 在 Go 运行的全局对象上，基于平台的 `request` 和 `connectSocket` 提供 `fetch`、`Headers`、`AbortController` 和 `WebSocket`，因此 `http.DefaultClient` 和为浏览器 API 写的代码无需改动即可运行。每个响应都会完整缓冲后再交给 Go 读取。发布版游戏只能访问在公众平台配置为合法域名的请求和 socket 域名（`https` 和 `wss`），访问其他域名会以平台的消息失败，例如 `net/http: fetch() failed: TypeError: request:fail url not in domain list`；开发期间可以在开发者工具中跳过此校验。微信的 `request` 不支持 `PATCH`，这类请求在发出前即失败；`redirect: "manual"` 只在平台支持时才停在重定向处，否则会跟随重定向；`credentials`、`mode` 和 `cache` 会被忽略；微信同时最多打开 5 个 socket。`core.Download` 不可用。
+
+小游戏为试验性支持，小程序缺少的能力小游戏同样缺少。两个平台的开发者工具都还没有实际运行过。`crypto/rand` 的种子与小程序相同：平台有安全随机源时取自它，否则取自弱熵，`Env.HasSecureRandom()` 返回 false。抖音没有为小游戏提供安全随机源的接口文档，因此在真机上确认之前，抖音小游戏可能返回 false。
 
 ## 鸿蒙
 
@@ -613,15 +798,18 @@ harmonyos:
 ```yaml
 sign:
   identity: "Apple Development: you@example.com (ABCDE12345)"  # 为 macOS 应用签名，省略时为临时签名
-  profile: assets/AppStore.mobileprovision  # 为 IPA 签名
+  profile: assets/AppStore.mobileprovision  # 为 iOS、tvOS 或 watchOS 壳 IPA 签名
   keystore: assets/release.p12              # 与 key_alias 一起为 APK 签名
   certificate: assets/codesign.pfx          # 为 Windows 应用及其安装包签名
+  # watch_profile: assets/Watch.mobileprovision      # 为独立手表 IPA 中的 <id>.watchkitapp 签名（通配符描述文件时可省略）
   # widgets_profile: assets/Widgets.mobileprovision  # iOS 扩展的描述文件；Mac App Store 构建使用 macOS 描述文件
   # share_profile: assets/Share.mobileprovision      # 为 IPA 中的分享扩展签名
   # clip_profile: assets/Clip.mobileprovision        # 为 IPA 中的轻 App 签名
 ```
 
-密钥库的密码来自 `NSGO_KEYSTORE_PASSWORD` 和 `NSGO_KEY_PASSWORD`。`-team` 用于为 iPhone 包签名。命令行可用 `-profile`、`-widgets-profile`、`-share-profile`、`-clip-profile` 和 `-macos-profile` 替换应用、小组件扩展、分享扩展、轻 App 和 Mac App Store 的描述文件，`-installer` 替换 Mac Installer Distribution 身份。
+密钥库的密码来自 `NSGO_KEYSTORE_PASSWORD` 和 `NSGO_KEY_PASSWORD`。`-team` 用于为 iPhone 包签名。命令行可用 `-profile`、`-watch-profile`、`-widgets-profile`、`-share-profile`、`-clip-profile` 和 `-macos-profile` 替换应用、手表应用、小组件扩展、分享扩展、轻 App 和 Mac App Store 的描述文件，`-installer` 替换 Mac Installer Distribution 身份。
+
+对于 `-target watchos`，`nsgo build` 会保留用于 `-run` 真机安装的独立 `<name>.app`，同时写出 `<name>.ipa`（并复制到 `dist/releases/<slug>-<version>-watchos.ipa`），内含 Xcode 的 watch-only iOS 壳（`ITSWatchOnlyContainer`）、嵌套的手表应用（`<id>.watchkitapp`）和 `WatchKitSupport2/WK`。上传 App Store Connect 时，为 `<id>` 设置 `sign.profile` 并为 `<id>.watchkitapp` 设置同一团队的 `sign.watch_profile`（或使用同时覆盖两者的通配符 `sign.profile`），构建会校验两份描述文件并按由内向外的顺序签名。
 
 ### 为 Windows 包签名
 

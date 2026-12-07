@@ -178,8 +178,12 @@ func TestModuleNSGoVersion(t *testing.T) {
 func TestDelegationOfANewerCommand(t *testing.T) {
 	path, env := goEnv(t, nsgoProxy(t, "v0.9.0"))
 	out, code := runNsgo(t, pinnedModule(t, "v0.3.4", ""), path, env, "add", "example.com/lib")
-	if want := "nsgo add needs NSGo v0.3.5 or later; this module pins v0.3.4: go get github.com/nsgo-dev/nsgo@v0.3.5\n"; code != 1 || !strings.Contains(out, want) || strings.Contains(out, "fake nsgo") {
+	if want := "nsgo add needs NSGo v0.4.0 or later; this module pins v0.3.4: go get github.com/nsgo-dev/nsgo@v0.4.0\n"; code != 1 || !strings.Contains(out, want) || strings.Contains(out, "fake nsgo") {
 		t.Fatalf("exit %d, output %s; want %q and exit 1", code, out, want)
+	}
+	out, code = runNsgo(t, pinnedModule(t, "v0.4.0", ""), path, env, "fetch", "-target", "linux_x64")
+	if want := "nsgo fetch needs NSGo v0.5.0 or later; this module pins v0.4.0: go get github.com/nsgo-dev/nsgo@v0.5.0\n"; code != 1 || !strings.Contains(out, want) || strings.Contains(out, "fake nsgo") {
+		t.Fatalf("fetch on v0.4.0: exit %d, output %s; want %q and exit 1", code, out, want)
 	}
 
 	dir := pinnedModule(t, "v0.9.0", "")

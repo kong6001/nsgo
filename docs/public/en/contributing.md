@@ -7,7 +7,7 @@ order: 80
 
 ## Requirements
 
-macOS with Xcode and Go 1.27.3 or later builds every target for arm64, Android's APK included. Running on devices needs what [Setup](getting-started.md#requirements) lists, and the x86_64 Android emulator's target, `android_x64`, an Android NDK, since Go links android/amd64 only with cgo. Windows setup and uninstall programs build with Go alone.
+macOS with Xcode and Go 1.27.4 or later builds every target for arm64, Android's APK included. Running on devices needs what [Setup](getting-started.md#requirements) lists, and the x86_64 Android emulator's target, `android_x64`, an Android NDK, since Go links android/amd64 only with cgo. Windows setup and uninstall programs build with Go alone.
 
 ```sh
 git clone https://github.com/nsgo-dev/nsgo.git
@@ -48,13 +48,16 @@ Reports use expanded target names: `linux`, for example, becomes `linux_arm64` a
 
 Run at the repository root, or in `internal/dev`, the headless command tests `internal/dev` a second time with the `nsgodev` build tag, which the dev client's files need, so its tests run locally and in CI. Both runs take the same filters and flags and share one tally and JUnit report, where the second run's package is named `internal/dev [nsgodev]`.
 
-`check -target all` vets the macOS, Windows, Linux, Android arm64 and web targets on any host. It also vets iOS, tvOS and watchOS when their Xcode SDKs are available, and lists the ones it skips. An explicitly named target, such as `check -target ios`, fails if its tools are unavailable, including when combined with `all`. A failed target does not prevent checking the remaining targets, and the command fails if any required check fails. `build -target all` still needs macOS with Xcode. In NSGo's own repository, each named target also vets its platform test hosts with `nsgotest`; CI names the preview `harmonyos` target explicitly, since it is outside `all`.
+`check -target all` vets the macOS, Windows, Linux, Android arm64 and web targets on any host. It also vets iOS, tvOS and watchOS when their Xcode SDKs are available, and lists the ones it skips. An explicitly named target, such as `check -target ios`, fails if its tools are unavailable, including when combined with `all`. A failed target does not prevent checking the remaining targets, and the command fails if any required check fails. `build -target all` still needs macOS with Xcode. In NSGo's own repository, each named target also vets its platform test hosts with `nsgotest`, and the host check and every checked target run `go fix -diff` so unmodernized code fails check, naming the `go fix` command that applies the change. `go fix` gains fixes with each Go release, so check with the Go version `go.mod` names, as CI does; delete the blank line `go fix` can leave at the top of a `slices.Backward` loop; CI names the preview `harmonyos` target explicitly, since it is outside `all`.
 
-The Linux CI job runs the HarmonyOS Go backend's `js/wasm` tests with Node.js and Go's Wasm launcher. Run the gallery test locally with a HarmonyOS emulator connected through `hdc`. Compiling the [HarmonyOS host templates](building.md#harmonyos) requires OpenHarmony SDK API 26.
+The Linux CI job runs the HarmonyOS and mini program Go backends' `js/wasm` tests with Node.js and Go's Wasm launcher, the mini program package a second time with the `nsgominigame` tag for mini games, and package `miniprogram`'s with the `nsgominiprogram` tag, without and with `nsgominigame`. A headless `test` whose `GOOS` and `GOARCH` are `js` and `wasm` runs each test binary through `go_js_wasm_exec`, from `PATH` or Go's `lib/wasm`, with only what Go reads, `NSGO_` variables and the ones `-env` sets, since Go's `wasm_exec.js` refuses to start past 8 KiB of arguments and environment; an `-exec` of the run's own replaces it. Run the gallery test locally with a HarmonyOS emulator connected through `hdc`. Compiling the [HarmonyOS host templates](building.md#harmonyos) requires OpenHarmony SDK API 26.
 
 ```sh
-go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/harmonyos \
-  -- "-exec=env -i \"PATH=$PATH\" \"$(go env GOROOT)/lib/wasm/go_js_wasm_exec\"" -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/harmonyos -- -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/miniprogram -- -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./internal/platform/miniprogram -- -tags=nsgominigame -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./miniprogram -- -tags=nsgominiprogram -count=1
+go tool nsgo test -env GOOS=js -env GOARCH=wasm ./miniprogram -- -tags=nsgominiprogram,nsgominigame -count=1
 go tool nsgo test -target harmonyos -run TestHarmonyOSPages -timeout 10m ./examples/gallery
 ```
 
@@ -64,9 +67,13 @@ With Docker available on a Linux host, `go tool nsgo test -run '^TestLinuxPackag
 
 ## Releases
 
-NSGo releases on demand when a downstream project needs a tagged version or maintainers have changes ready to ship. When requesting a release for a library, link the dependent work and name the commit that contains the last NSGo change it needs. The first release tag that contains that commit is the version the library can require.
+NSGo ships through three version channels:
 
-To test a merged change before it is tagged, run `go get github.com/nsgo-dev/nsgo@main` from the dependent module. You can use a commit ID in place of `main` to select the revision you verified. Go records the resulting pseudo-version in `go.mod`.
+- **Official versions (`vX.Y.Z`)** follow the strict release process: changelog collection and highlights, an up-to-date Android runtime, and every check and test in `test.yml` (Apple simulator jobs included) must pass on `main`'s tip before the commit is tagged and published. Recommended for production apps and libraries.
+- **Nightly versions (`vX.Y.(Z+1)-nightly.YYYYMMDD`)** roll forward daily from `main` at 00:00 UTC via the [nightly workflow](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/nightly.yml) whenever new commits have landed since the last release or nightly tag. Each build attaches the prebuilt `nsgo` archives and `checksums.txt` as a GitHub prerelease so `latest` stays on the latest official release, giving an easy way to track recent features.
+- **`main` commit hashes (`@main` or `@<commit>`)** let you try merged changes right away with `go get github.com/nsgo-dev/nsgo@main` (or a specific commit ID, recorded as a pseudo-version in `go.mod`). If you run into a problem on a nightly build or `main`, please [open an issue](https://github.com/nsgo-dev/nsgo/issues) with the commit hash and target so it can be fixed early.
+
+Official versions are cut on demand when a downstream project needs a tagged version or maintainers have changes ready to ship. When requesting a release for a library, link the dependent work and name the commit that contains the last NSGo change it needs. The first release tag that contains that commit is the version the library can require.
 
 A maintainer runs `go run ./tools/changelog release X.Y.Z` on a `chore/release-X.Y.Z` branch from an up-to-date `main`, which gives the changes their version and date in `CHANGELOG.md` and leaves a fresh Unreleased section. When a commit has changed the Android runtime's Java or build inputs since `classes.dex` and `classes.jar` were last rebuilt, it also starts the [Android runtime workflow](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/android-runtime.yml) on `main` with `gh`, waits for it and writes the files it built into `internal/platform/android/runtime/`, so the same pull request commits them; this needs `gh` signed in with the right to run workflows, and `-no-runtime` skips it when the runtime was rebuilt by hand with `build.sh` in a `bot/android-runtime` pull request. The maintainer merges the pull request to `main`, then runs the [release workflow](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/release.yml) with that version: `gh workflow run release.yml -f version=X.Y.Z`. The workflow runs every check and test on `main`'s tip and only once they pass tags that commit `vX.Y.Z` and publishes it, so a failure leaves the version free; the published notes then leave `CHANGELOG.md`, which keeps only unreleased changes, for [Releases](https://github.com/nsgo-dev/nsgo/releases).
 

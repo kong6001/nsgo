@@ -2,6 +2,7 @@ package core
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -117,7 +118,7 @@ func (t *Tree) ensureDevDrawn() *devDrawn {
 			kind:   n.kind,
 			parent: parentID,
 			laid:   n.sent.frame,
-			style:  n.sent.viewStyle,
+			style:  *n.sent.viewStyle,
 			styled: true,
 		}
 		if n.sent.viewStyle.Animation.Keyframes != 0 {
@@ -126,6 +127,7 @@ func (t *Tree) ensureDevDrawn() *devDrawn {
 		d.views[n.id] = v
 	}
 	t.devDrawn = d
+	t.syncDevDrawnFn = t.syncDevDrawn
 	return d
 }
 
@@ -626,7 +628,7 @@ func (t *Tree) drawnFrame(n *node) Bounds {
 // drawnStyle returns n's ViewStyle as currently drawn, incorporating active
 // style transitions and bound animated values.
 func (t *Tree) drawnStyle(n *node) driver.ViewStyle {
-	vs := n.sent.viewStyle
+	vs := *n.sent.viewStyle
 	d := t.devDrawn
 	if d == nil {
 		return vs
@@ -767,7 +769,7 @@ func (t *Tree) hitDrawnWith(n *node, p Point, ok func(*node) bool) (NodeID, Poin
 		return 0, Point{}
 	}
 	clipX, clipY := n.clips()
-	self, inside := driver.ReachView(frame.Size, &n.props, n.sent.overflow, true, local)
+	self, inside := driver.ReachView(frame.Size, n.props, n.sent.overflow, true, local)
 	if inside {
 		if clipX && (local.X < 0 || local.X >= frame.Size.Width) {
 			inside = false
@@ -791,8 +793,8 @@ func (t *Tree) hitDrawnWith(n *node, p Point, ok func(*node) bool) (NodeID, Poin
 	}
 	if inside {
 		kids := n.nativeChildren()
-		for i := len(kids) - 1; i >= 0; i-- {
-			if id, in := t.hitDrawnWith(kids[i], local, ok); id != 0 {
+		for _, kid := range slices.Backward(kids) {
+			if id, in := t.hitDrawnWith(kid, local, ok); id != 0 {
 				return id, in
 			}
 		}

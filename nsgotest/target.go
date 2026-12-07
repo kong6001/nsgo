@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"log"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,14 +48,17 @@ func Main(m *testing.M) {
 //		})
 //	}
 //
-// Headless it is os.Exit(run()). Under `nsgo test -target` it gives the main thread to the platform, as macOS, iOS and Windows need their windows' loop there, and runs run beside it; the process ends only once run has returned, so its teardown completes first. A target runs each test in a process of its own, so there run, and its setup and teardown, run once per test.
+// On headless macOS, the main thread runs a windowless run loop so apple.OnMain works during setup, tests and teardown. Under nsgo test -target, the test host uses the main thread as needed; a target runs each test in its own process, so run, including its setup and teardown, runs once per test. The process ends with run's exit code only after run returns.
 func MainFunc(run func() int) {
-	if h := testhost.Current(); onTarget() && h != nil {
-		mainRan = true
-		h.Main(run)
-		return
+	if onTarget() {
+		if h := testhost.Current(); h != nil {
+			mainRan = true
+			h.Main(run)
+			return
+		}
+		os.Exit(run())
 	}
-	os.Exit(run())
+	mainHeadless(run)
 }
 
 func init() { testhost.PostToTest = func(app any, fn func()) { app.(*App).postTest(fn) } }
@@ -103,6 +107,73 @@ type target struct {
 	heldCodes map[string]string
 	// heldButtons are the mouse buttons MouseDown holds on the surface, with the last point pressed, so MouseUp of a button not held fails and cleanup releases them.
 	heldButtons map[driver.MouseButton]driver.Point
+	// answered are the permissions the test answers in the platform's place, as syncAnswers last read them from the model, and taken the requests take took for them, each with the dispatch of the surface asking, until the model applying it claims it; mu guards both. applying is the surface whose batch drain applies.
+	answered map[core.Permission]bool
+	taken    map[takenRequest]func(driver.Event)
+	applying uint32
+}
+
+// takenRequest names a request a surface's batch carries: its surface's number and the request's.
+type takenRequest struct{ surface, id uint32 }
+
+// root is the target that follows all of the app's surfaces.
+func (t *target) root() *target {
+	if t.owner != nil {
+		return t.owner
+	}
+	return t
+}
+
+// syncAnswers reads from the model which permissions the test answers in the platform's place (App.Permissions), for take, on the test's goroutine.
+func (t *target) syncAnswers() {
+	a := t.a
+	var answered map[core.Permission]bool
+	add := func(p core.Permission) {
+		if answered == nil {
+			answered = map[core.Permission]bool{}
+		}
+		answered[p] = true
+	}
+	for p := range a.PermissionAnswers {
+		add(p)
+	}
+	for p := range a.granted {
+		add(p)
+	}
+	if a.NotificationAnswer != core.NotificationsNotAsked {
+		add(core.PermissionNotifications)
+	}
+	t.mu.Lock()
+	t.answered = answered
+	t.mu.Unlock()
+}
+
+// take reports whether the test answers it, a permission request or a notification to show of the surface numbered surface, in the platform's place (testhost.Options.Answer), keeping dispatch for the model to answer it with as it applies the batch. It runs on the engine's goroutine.
+func (t *target) take(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool {
+	p := core.PermissionNotifications
+	if it.Kind == driver.ItemPermission {
+		p = core.Permission(it.Permission.Name)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.answered[p] {
+		return false
+	}
+	if t.taken == nil {
+		t.taken = map[takenRequest]func(driver.Event){}
+	}
+	t.taken[takenRequest{surface, it.Count}] = dispatch
+	return true
+}
+
+// claim returns the dispatch take kept for the request numbered id of the batch drain applies, nil for one the platform answers.
+func (t *target) claim(id uint32) func(driver.Event) {
+	key := takenRequest{t.applying, id}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	dispatch := t.taken[key]
+	delete(t.taken, key)
+	return dispatch
 }
 
 // targetUpdate is a batch or an event reported by the named surface.
@@ -113,6 +184,8 @@ type targetUpdate struct {
 	main    bool
 	closed  bool
 	event   driver.Event
+	// shown counts the alerts a live model's batch shows as the surface reported it (App.reported).
+	shown []uint64
 }
 
 // observe queues the next batch of a surface, including the app's own
@@ -123,7 +196,15 @@ func (t *target) observe(surface uint32, b *driver.MountBatch) {
 	if t.lost != "" || !t.windowed && surface != 0 {
 		return
 	}
+	driver.RetainBatchDrawings(b)
 	u := targetUpdate{surface: surface, batch: b, aside: t.windowed && surface == 0}
+	if t.live {
+		for _, it := range b.Items {
+			if it.Kind == driver.ItemAlert {
+				u.shown = append(u.shown, alertCount.Add(1))
+			}
+		}
+	}
 	if u.aside {
 		for _, it := range b.Items {
 			if it.Kind == driver.ItemOpenSurface && it.Surface != nil && it.Surface.Main {
@@ -188,8 +269,12 @@ func (t *target) applyLive(b *driver.MountBatch) {
 		}
 		why, _, _ = strings.Cut(strings.TrimPrefix(why, "nsgotest: "), "\n")
 		t.mu.Lock()
+		dropped := t.updates
 		t.lost, t.updates = why, nil
 		t.mu.Unlock()
+		for _, u := range dropped {
+			driver.ReleaseBatchDrawings(u.batch)
+		}
 		log.Printf("nsgo: the automation stopped following a surface: %s", why)
 		fail(automation.Failed, "the automation stopped following the window: "+why)
 	}()
@@ -236,11 +321,7 @@ func (a *App) startTarget(view func(cx *core.Scope) core.Node, fn func(app *core
 	// The test's own graph shares the app's store, as another window
 	// would, for Storage.
 	a.root = core.NewRoot(core.RootOptions{
-		Post: func(fn func()) {
-			a.mu.Lock()
-			a.posts = append(a.posts, fn)
-			a.mu.Unlock()
-		},
+		Post:  a.postTest,
 		Clock: a.Clock, Storage: a.store, Secrets: a.Secrets,
 	})
 	a.t.Cleanup(func() {
@@ -250,9 +331,12 @@ func (a *App) startTarget(view func(cx *core.Scope) core.Node, fn func(app *core
 		}
 		t.releaseHeld()
 		a.root.Dispose()
+		t.releaseUpdates()
+		a.releaseDrawings()
 	})
 	a.seed()
 	a.anim = driver.NewAnimator(func(driver.Event) {})
+	t.syncAnswers()
 	s, err := h.Open(func(cx *core.Scope) core.Node {
 		t.mu.Lock()
 		t.appScope = cx
@@ -324,7 +408,8 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	return testhost.Options{
 		CheckCommits: !automationBuild && !a.measure,
 		Updater:      a.updater,
-		Size:         size, Windows: t.windowed, Environment: a.env, Storage: a.store, Secrets: a.Secrets, Host: a.host, Clock: clock,
+		Environment:  testhost.EnvironmentPin{Full: a.env, VerticalBarEdge: a.verticalBarEdge, Locale: a.locale},
+		Size:         size, Windows: t.windowed, Storage: a.store, Secrets: a.Secrets, Host: a.host, Clock: clock,
 		FPS:        os.Getenv("NSGO_TEST_FPS") != "",
 		Observe:    t.observe,
 		Event:      t.surfaceEvent,
@@ -333,6 +418,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 		ScanCode:   scanCode,
 		DiskSpace:  a.diskSpace,
 		UserDirs:   a.targetUserDirs(),
+		Answer:     t.take,
 		TransitionEnds: func(pending func() bool) {
 			t.mu.Lock()
 			t.transitionsEnding = pending
@@ -352,18 +438,35 @@ func (t *target) drainEvents() bool {
 	return events
 }
 
+func (t *target) releaseUpdates() {
+	t.mu.Lock()
+	dropped := t.updates
+	t.updates = nil
+	t.mu.Unlock()
+	for _, u := range dropped {
+		driver.ReleaseBatchDrawings(u.batch)
+	}
+}
+
 func (t *target) drain() bool {
 	t.mu.Lock()
 	updates := t.updates
 	t.updates = nil
 	t.mu.Unlock()
+	defer func() {
+		for _, u := range updates {
+			driver.ReleaseBatchDrawings(u.batch)
+		}
+	}()
 	for _, u := range updates {
 		if b := u.batch; b != nil {
 			t.a.traceBatch(b, 0)
+			t.applying = u.surface
 			switch {
 			case u.aside:
 				t.applyOwn(b)
 			case t.live:
+				t.a.reported = u.shown
 				t.applyLive(b)
 			default:
 				t.applySurface(u)
@@ -385,7 +488,9 @@ func (t *target) drain() bool {
 
 func (a *App) applyPlatformEvent(ev driver.Event) {
 	if ev.Kind == driver.EventAlert {
-		a.alerts = slices.DeleteFunc(a.alerts, func(c driver.AlertConfig) bool { return c.ID == ev.Count })
+		if i := slices.IndexFunc(a.alerts, func(c driver.AlertConfig) bool { return c.ID == ev.Count }); i >= 0 {
+			a.removeAlert(i)
+		}
 		return
 	}
 	v := a.views[ev.ID]
@@ -466,7 +571,9 @@ func (t *target) applyOwn(b *driver.MountBatch) {
 func (t *target) mainClosed() {
 	a := t.a
 	t.surface = t.source
+	a.releaseDrawings()
 	a.views, a.rootID, a.Keymap, a.keyBindings = map[driver.NodeID]*View{}, 0, nil, nil
+	a.keyMatcher.SetKeymap(nil)
 	a.SystemGestures = core.SystemGestureOptions{}
 	delete(a.menus, nil)
 	a.showMenu()
@@ -509,6 +616,7 @@ func (t *target) settleUntil(deadline time.Time) {
 		t.quiet = t.owner.quiet
 		return
 	}
+	t.syncAnswers()
 	t.runPosts()
 	if !t.sync(deadline) {
 		t.drain()
@@ -598,8 +706,8 @@ func (t *target) runPosts() bool {
 	posts := t.a.posts
 	t.a.posts = nil
 	t.a.mu.Unlock()
-	for _, fn := range posts {
-		fn()
+	for _, post := range posts {
+		post.run()
 	}
 	return len(posts) > 0
 }
@@ -1003,17 +1111,114 @@ func (t *target) scroll(v *View, d driver.Points) {
 	t.check(t.surface.Scroll(at, delta))
 }
 
+// scrollIntoView scrolls scroll on the platform until match is within scroll's
+// visible viewport, a bounded gesture at a time. Touch platforms (Android, iOS)
+// consume touch slop before a drag begins scrolling, so each step compensates
+// for observed or probed slop along any axis that falls short.
+func (t *target) scrollIntoView(match, scroll *View) {
+	t.a.t.Helper()
+	const maxSlop driver.Points = 24
+	const probeStep driver.Points = 12
+	var slopX, slopY driver.Points
+	for range 30 {
+		delta := scrollIntoViewDelta(match, scroll)
+		if math.Abs(float64(delta.X)) < 0.5 && math.Abs(float64(delta.Y)) < 0.5 {
+			return
+		}
+		_, center := match.center()
+		box, _ := t.a.revealViewport(match, scroll, center)
+		if box.Size.Width <= 0 || box.Size.Height <= 0 {
+			box = scroll.zoomedFrame()
+		}
+		mid := driver.Point{X: box.Origin.X + box.Size.Width/2, Y: box.Origin.Y + box.Size.Height/2}
+		step := driver.Point{
+			X: targetScrollStep(delta.X, box.Size.Width, slopX),
+			Y: targetScrollStep(delta.Y, box.Size.Height, slopY),
+		}
+		before := scroll.Offset
+		t.check(t.surface.Scroll(mid, step))
+		t.settle()
+		movedX := scroll.Offset.X - before.X
+		movedY := scroll.Offset.Y - before.Y
+		if math.Abs(float64(movedX)) >= 0.25 || math.Abs(float64(movedY)) >= 0.25 {
+			slopX = updateScrollSlop(step.X, movedX, slopX, maxSlop)
+			slopY = updateScrollSlop(step.Y, movedY, slopY, maxSlop)
+			continue
+		}
+		retried := false
+		if step.X != 0 && slopX < maxSlop {
+			slopX = min(slopX+probeStep, maxSlop)
+			retried = true
+		}
+		if step.Y != 0 && slopY < maxSlop {
+			slopY = min(slopY+probeStep, maxSlop)
+			retried = true
+		}
+		if !retried {
+			return
+		}
+	}
+}
+
+func targetScrollStep(delta, viewport, slop driver.Points) driver.Points {
+	if math.Abs(float64(delta)) < 0.5 {
+		return 0
+	}
+	want := roundAwaySubPixel(delta)
+	mag := driver.Points(math.Abs(float64(want))) + slop
+	if maxStep := viewport * 0.8; maxStep > 0 && mag > maxStep {
+		mag = maxStep
+	}
+	if delta < 0 {
+		return -mag
+	}
+	return mag
+}
+
+func updateScrollSlop(step, moved, prev, maxSlop driver.Points) driver.Points {
+	if step == 0 || math.Abs(float64(moved)) < 0.25 {
+		return prev
+	}
+	if (step > 0) != (moved > 0) {
+		return prev
+	}
+	ate := driver.Points(math.Abs(float64(step)) - math.Abs(float64(moved)))
+	if ate <= 0 {
+		return 0
+	}
+	if ate <= maxSlop {
+		return ate
+	}
+	return prev
+}
+
+func roundAwaySubPixel(d driver.Points) driver.Points {
+	if d > 0 && d < 1 {
+		return 1
+	}
+	if d < 0 && d > -1 {
+		return -1
+	}
+	return d
+}
+
 // CapturePNG captures the app as the platform shows it and returns its PNG. On macOS, iOS and tvOS its pixels are sRGB. Headless runs skip the test because they have no native pixels.
 func (a *App) CapturePNG() []byte {
+	a.t.Helper()
+	png, _ := a.capturePNG()
+	return png
+}
+
+func (a *App) capturePNG() ([]byte, bool) {
 	a.t.Helper()
 	if a.target == nil {
 		a.t.Skip("nsgotest: no pixels headless; run under nsgo test -target")
 	}
-	png, err := a.target.screenshotPNG()
+	png, fallback, err := a.target.screenshotPNG()
 	if err != nil {
 		a.t.Fatalf("nsgotest: capture: %v", err)
 	}
-	return append([]byte(nil), png...)
+	return append([]byte(nil), png...), fallback
 }
 
 // Capture captures the app as the platform shows it and decodes its PNG. On macOS, iOS and tvOS its pixels are sRGB, regardless of the display's color space. Headless runs skip the test because they have no native pixels.
@@ -1040,11 +1245,14 @@ func (a *App) Screenshot(name string) {
 		a.t.Logf("nsgotest: no screenshot %q headless; nsgo test -target takes it", name)
 		return
 	}
-	png := a.CapturePNG()
+	png, fallback := a.capturePNG()
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(name))
 	// The tool saves it: the app may run on a phone, or in a browser. A device's log keeps lines of a few kilobytes, so it goes in chunks, each with the PNG's length and CRC-32, which the tool checks the joined chunks against: a log that drops or cuts lines, as HarmonyOS's hilog does when it throttles an app, fails the test instead of saving a corrupt image.
 	data := base64.StdEncoding.EncodeToString(png)
 	sum := fmt.Sprintf("%d:%08x", len(png), crc32.ChecksumIEEE(png))
+	if fallback {
+		sum += ":fallback"
+	}
 	const chunk = 3000
 	n := (len(data) + chunk - 1) / chunk
 	for i := range n {
@@ -1053,18 +1261,18 @@ func (a *App) Screenshot(name string) {
 }
 
 // screenshotPNG settles and captures the app as the platform shows it.
-func (t *target) screenshotPNG() ([]byte, error) {
+func (t *target) screenshotPNG() ([]byte, bool, error) {
 	t.settle()
-	return t.surface.Screenshot()
+	if detailed, ok := t.surface.(testhost.DetailedScreenshotSurface); ok {
+		res, err := detailed.ScreenshotDetailed()
+		return res.PNG, res.Fallback, err
+	}
+	png, err := t.surface.Screenshot()
+	return png, false, err
 }
 
 func pathHasParent(name string) bool {
-	for _, part := range strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }) {
-		if part == ".." {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.FieldsFunc(filepath.ToSlash(name), func(r rune) bool { return r == '/' }), "..")
 }
 
 // targetUserDirs are the folders a target test pins, nil for the target to make its own.

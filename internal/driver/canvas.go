@@ -2,8 +2,12 @@ package driver
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -18,6 +22,13 @@ import (
 // looked, so a drawing that never asks pays nothing for them.
 type Drawing struct {
 	Ops []DrawOp
+	// Images holds the image sources drawn by DrawImage, DrawVertices and
+	// DrawAtlas ops, referenced by DrawOp.ImageIndex (1-based; 0 means none).
+	// Consecutive ops drawing the same image share one entry.
+	Images []ImageSource
+	// Sprites holds the sprite records drawn by DrawAtlas ops, referenced
+	// by DrawOp.SpriteStart and DrawOp.SpriteLen.
+	Sprites []AtlasSprite
 	// Slots bind arguments of Ops to animated nodes: the platform plays
 	// the ops with the nodes' values in their place, and plays them again
 	// when one changes, with no work on the engine.
@@ -37,25 +48,175 @@ type Drawing struct {
 
 	text     TextEngine // measures text; nil approximates it
 	measured map[textKey]TextMetrics
-	marks    map[Font]float32 // widthMark's width, by font
+	marks    map[FontKey]float32 // widthMark's width, by font
 	track    *drawTrack
 	// pathAside is set while the current path is only the track's,
 	// after a FillPath, StrokePath or ClipPath (restorePath).
 	pathAside bool
+	// noBind is set when a drawing method skips recording an op, so a
+	// chained Bind leaves the preceding op untouched.
+	noBind bool
 
-	sampling      ImageSampling
-	samplingStack []ImageSampling
-	// shader shades the images drawn (SetShader), and shaderStack keeps
-	// it for Restore.
-	shader      *Shader
-	shaderStack []*Shader
-	shaded      bool
+	sampling ImageSampling
+	// shader shades the images drawn (SetShader).
+	shader        *Shader
+	shaded        bool
+	textRendering TextRendering
+	// saved keeps sampling, shader and textRendering for Restore.
+	saved []savedDrawing
+	// lease counts active platform retains on a pooled drawing (nil for
+	// unpooled drawings). Stored behind a pointer so shallow Drawing copies
+	// (core's scaled/Painted/copyDrawingFrames) share the lease without
+	// copying an atomic value.
+	lease *atomic.Int32
 }
 
 // NewDrawing returns an empty drawing that measures text with text, as
 // the core records a Canvas's: MeasureText, TextMetrics and the
 // alignment of texts ask it.
 func NewDrawing(text TextEngine) *Drawing { return &Drawing{text: text} }
+
+// NewPooledDrawing returns an empty drawing with a reuse lease so core can
+// reset and reuse its buffers across frames once platforms have released it.
+func NewPooledDrawing(text TextEngine) *Drawing {
+	return &Drawing{text: text, lease: new(atomic.Int32)}
+}
+
+// Retain marks d as in use by a platform until a matching Release call.
+func (d *Drawing) Retain() {
+	if d != nil && d.lease != nil {
+		d.lease.Add(1)
+	}
+}
+
+// Release ends one platform retain of d.
+func (d *Drawing) Release() {
+	if d != nil && d.lease != nil {
+		d.lease.Add(-1)
+	}
+}
+
+// InUse reports whether any platform still holds a retain on d.
+func (d *Drawing) InUse() bool {
+	return d != nil && d.lease != nil && d.lease.Load() > 0
+}
+
+// RetainBatchDrawings retains every canvas drawing carried by b.
+func RetainBatchDrawings(b *MountBatch) {
+	if b == nil {
+		return
+	}
+	for i := range b.Items {
+		if b.Items[i].Kind == ItemCanvas {
+			b.Items[i].Drawing.Retain()
+		}
+	}
+}
+
+// ReleaseBatchDrawings releases every canvas drawing carried by b.
+func ReleaseBatchDrawings(b *MountBatch) {
+	if b == nil {
+		return
+	}
+	for i := range b.Items {
+		if b.Items[i].Kind == ItemCanvas {
+			b.Items[i].Drawing.Release()
+		}
+	}
+}
+
+// Reset clears d's recorded operations and state while retaining the capacity
+// of its slices (Ops, Images, Sprites, Slots, Nodes, ViewPaints, and internal
+// stacks) so subsequent frames record without heap allocations. A drawing
+// handed to a platform must not be reset while the platform still reads it.
+func (d *Drawing) Reset() {
+	clear(d.Ops)
+	d.Ops = d.Ops[:0]
+	clear(d.Images)
+	d.Images = d.Images[:0]
+	d.Sprites = d.Sprites[:0]
+	d.Slots = d.Slots[:0]
+	clear(d.Nodes)
+	d.Nodes = d.Nodes[:0]
+	clear(d.ViewPaints)
+	d.ViewPaints = d.ViewPaints[:0]
+	d.Resolution = 0
+	d.Upscale = 0
+	clear(d.measured)
+	clear(d.marks)
+	if d.track != nil {
+		d.track.reset()
+	}
+	d.pathAside = false
+	d.noBind = false
+	d.sampling = ImageSamplingSmooth
+	d.shader = nil
+	d.shaded = false
+	d.textRendering = TextRenderingAuto
+	clear(d.saved)
+	d.saved = d.saved[:0]
+}
+
+// savedDrawing is the state a Drawing keeps itself across Save and
+// Restore, rather than recording it as an op.
+type savedDrawing struct {
+	sampling      ImageSampling
+	shader        *Shader
+	textRendering TextRendering
+}
+
+// Image returns the image source op draws, or nil when op has none or its
+// source is empty.
+func (d *Drawing) Image(op *DrawOp) *ImageSource {
+	if d == nil || op == nil || op.ImageIndex <= 0 || int(op.ImageIndex) > len(d.Images) {
+		return nil
+	}
+	img := &d.Images[op.ImageIndex-1]
+	if img.Empty() {
+		return nil
+	}
+	return img
+}
+
+// AtlasSprites returns the sprite list recorded for a DrawAtlas op, or nil
+// when op has none.
+func (d *Drawing) AtlasSprites(op *DrawOp) AtlasSprites {
+	if d == nil || op == nil || op.SpriteLen <= 0 {
+		return nil
+	}
+	start := int(op.SpriteStart)
+	end := start + int(op.SpriteLen)
+	if start < 0 || end > len(d.Sprites) {
+		return nil
+	}
+	return AtlasSprites(d.Sprites[start:end])
+}
+
+// addImage appends img to d.Images and returns its 1-based index, sharing
+// the previous entry when consecutive image ops draw the same source.
+// Returns 0 when img is empty.
+func (d *Drawing) addImage(img ImageSource) int32 {
+	if img.Empty() {
+		return 0
+	}
+	if n := len(d.Images); n > 0 && sameDrawingImage(d.Images[n-1], img) {
+		return int32(n)
+	}
+	d.Images = append(d.Images, img)
+	return int32(len(d.Images))
+}
+
+func sameDrawingImage(a, b ImageSource) bool {
+	if a.URI != b.URI || a.Size != b.Size || a.Scales != b.Scales ||
+		len(a.Data) != len(b.Data) || (len(a.Data) > 0 && &a.Data[0] != &b.Data[0]) ||
+		a.Pixels != b.Pixels || a.Offscreen != b.Offscreen || a.Version != b.Version {
+		return false
+	}
+	if len(a.Variants) == 0 && len(b.Variants) == 0 {
+		return true
+	}
+	return maps.Equal(a.Variants, b.Variants)
+}
 
 // ResolutionScale is what d's Resolution multiplies the pixels per point a platform
 // plays it at by: within (0, 1), or 1 for a nil d or any other value,
@@ -189,10 +350,13 @@ type DrawOp struct {
 	Gradient  *CanvasGradient
 	Composite CompositeOp
 	Dash      *LineDash
-	Image     *ImageSource
-	Sampling  ImageSampling
-	Mesh      *CanvasMesh
-	Atlas     *AtlasSprites
+	// ImageIndex is a 1-based index into Drawing.Images (0 means no image).
+	ImageIndex int32
+	Sampling   ImageSampling
+	Mesh       *CanvasMesh
+	// SpriteStart and SpriteLen select a DrawAtlas op's sprites in Drawing.Sprites.
+	SpriteStart int32
+	SpriteLen   int32
 	// Tinted multiplies a DrawImage's source channels by Color before it composites.
 	Tinted bool
 	// Shader shades a DrawShader's rectangle, or the image a DrawImage,
@@ -203,6 +367,9 @@ type DrawOp struct {
 	// TextAlign and TextBaseline are what a text op was placed with.
 	TextAlign    TextAlign
 	TextBaseline TextBaseline
+	// TextRendering is how a text op places its glyphs
+	// (Drawing.SetTextRendering).
+	TextRendering TextRendering
 }
 
 // LineDash is the lengths of a stroke's dashes and gaps in turn, an even
@@ -289,17 +456,234 @@ type AnimatedArg interface {
 	AnimatedNodeID() uint32
 }
 
-// CanvasNode is a named part of a drawing, such as a chart's bar or a
-// grid's cell: assistive technology and tests see it as a child of the
-// canvas, and a press on it presses at its center.
+// CanvasNode is a named part of a drawing, such as a chart's bar, a
+// slider or a grid's cell: assistive technology and tests see it as a
+// child of the canvas.
 type CanvasNode struct {
+	// ID is the node's stable identifier within the canvas for
+	// accessibility actions and Ref.SetAccessibilityFocusNode. When empty,
+	// TestID is used.
+	ID string
 	// Bounds is where it is in the canvas, in the canvas's own points,
 	// whatever the transform.
-	Bounds   Bounds
-	Role     Role
-	Label    string
-	TestID   string
-	Selected bool
+	Bounds Bounds
+	Role   Role
+	Label  string
+	// Hint describes what activating or operating the node does, read
+	// after its label.
+	Hint   string
+	TestID string
+	// Value, Min, Max and Step describe a numeric range when Max > Min
+	// (such as RoleAdjustable or RoleProgressBar). Step is the increment
+	// size; zero leaves it to the platform or app.
+	Value float32
+	Min   float32
+	Max   float32
+	Step  float32
+	// ValueText is spoken instead of Value, or alone without a range.
+	ValueText string
+	Selected  bool
+	Disabled  bool
+	Expanded  ExpandedState
+	Checked   CheckedState
+	Busy      bool
+	// Live marks text or values that assistive technology should announce
+	// as they change.
+	Live LiveRegion
+	// Actions lists the assistive-technology actions the node accepts.
+	// When zero and not Disabled, defaults are inferred from Role,
+	// Expanded and Checked.
+	Actions CanvasAction
+}
+
+// NodeID returns n's stable identifier: ID when set, else TestID.
+func (n CanvasNode) NodeID() string { return cmp.Or(n.ID, n.TestID) }
+
+// HasRange reports whether n carries a numeric range (Max > Min).
+func (n CanvasNode) HasRange() bool { return n.Max > n.Min }
+
+// RangeStep returns n's step size when positive, or a tenth of its range when
+// ranged, or 0 otherwise.
+func (n CanvasNode) RangeStep() float32 {
+	if n.Step > 0 {
+		return n.Step
+	}
+	if n.HasRange() {
+		return (n.Max - n.Min) / 10
+	}
+	return 0
+}
+
+// AccessibilityValue returns n's range and textual value as an
+// AccessibilityValue.
+func (n CanvasNode) AccessibilityValue() AccessibilityValue {
+	if n.HasRange() {
+		return AccessibilityValue{Min: n.Min, Max: n.Max, Now: n.Value, Text: n.ValueText}
+	}
+	return AccessibilityValue{Text: n.ValueText}
+}
+
+// IsCheckable reports whether n exposes a checked state by role or Checked.
+func (n CanvasNode) IsCheckable() bool {
+	if n.Checked != CheckedUnset {
+		return true
+	}
+	switch n.Role {
+	case RoleCheckbox, RoleSwitch, RoleRadio, RoleMenuItemCheckbox, RoleMenuItemRadio:
+		return true
+	}
+	return false
+}
+
+// EffectiveActions returns the assistive-technology actions n offers,
+// respecting Disabled and inferring role defaults when Actions is zero.
+func (n CanvasNode) EffectiveActions() CanvasAction {
+	if n.Disabled {
+		return 0
+	}
+	if n.Actions != 0 {
+		return n.Actions
+	}
+	var a CanvasAction
+	switch n.Role {
+	case RoleAdjustable, RoleSpinButton:
+		a |= CanvasActionIncrement | CanvasActionDecrement
+	case RoleButton, RoleLink, RoleCheckbox, RoleSwitch, RoleRadio, RoleTab,
+		RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio, RoleOption,
+		RoleTreeItem, RoleCombobox:
+		a |= CanvasActionActivate
+	case RoleDialog, RoleAlertDialog:
+		a |= CanvasActionDismiss
+	}
+	if n.Expanded != ExpandedUnset || n.Checked != CheckedUnset {
+		a |= CanvasActionActivate
+	}
+	return a
+}
+
+// HasAction reports whether n offers the standard action named name.
+func (n CanvasNode) HasAction(name string) bool {
+	bit := CanvasActionByName(name)
+	return bit != 0 && n.EffectiveActions().Has(bit)
+}
+
+// ActionList returns n's effective actions as AccessibilityAction values.
+func (n CanvasNode) ActionList() []AccessibilityAction {
+	a := n.EffectiveActions()
+	if a == 0 {
+		return nil
+	}
+	var out []AccessibilityAction
+	for _, bit := range [...]CanvasAction{
+		CanvasActionActivate, CanvasActionIncrement, CanvasActionDecrement,
+		CanvasActionScroll, CanvasActionDismiss,
+	} {
+		if a.Has(bit) {
+			out = append(out, AccessibilityAction{Name: bit.Name()})
+		}
+	}
+	return out
+}
+
+// CanvasNodeViewProps converts n's accessibility fields into a ViewProps value
+// for backends and test models that map ViewProps directly.
+func CanvasNodeViewProps(n CanvasNode) ViewProps {
+	p := ViewProps{
+		Role:          n.Role,
+		Label:         n.Label,
+		Hint:          n.Hint,
+		TestID:        n.TestID,
+		Selected:      n.Selected,
+		Disabled:      n.Disabled,
+		Busy:          n.Busy,
+		Expandable:    n.Expanded != ExpandedUnset,
+		Expanded:      n.Expanded == ExpandedTrue,
+		Checked:       n.Checked == CheckedTrue,
+		Indeterminate: n.Checked == CheckedMixed,
+		Value:         n.AccessibilityValue(),
+		LiveRegion:    n.Live,
+	}
+	if acts := n.ActionList(); len(acts) > 0 {
+		p.Actions = &acts
+	}
+	return p
+}
+
+// LiveText returns what a live-region CanvasNode announces when it changes.
+func (n CanvasNode) LiveText() string {
+	val := n.ValueText
+	if val == "" && n.HasRange() {
+		val = strconv.FormatFloat(float64(n.Value), 'g', -1, 32)
+	}
+	switch {
+	case n.Label != "" && val != "":
+		return n.Label + ", " + val
+	case n.Label != "":
+		return n.Label
+	default:
+		return strings.TrimSpace(val)
+	}
+}
+
+// CanvasLiveAnnouncement is one live-region update between two canvas frames.
+type CanvasLiveAnnouncement struct {
+	Index int
+	Text  string
+	Live  LiveRegion
+}
+
+// CanvasLiveChanges returns the live-region announcements for nodes in next
+// whose Live is set and whose LiveText changed since prev (matched by NodeID,
+// falling back to index when both lack an ID).
+func CanvasLiveChanges(prev, next []CanvasNode) []CanvasLiveAnnouncement {
+	if len(prev) == 0 || len(next) == 0 {
+		return nil
+	}
+	var byID map[string]string
+	for i := range prev {
+		if id := prev[i].NodeID(); id != "" {
+			if byID == nil {
+				byID = make(map[string]string, len(prev))
+			}
+			byID[id] = prev[i].LiveText()
+		}
+	}
+	var out []CanvasLiveAnnouncement
+	for i := range next {
+		n := &next[i]
+		if n.Live == LiveRegionNone {
+			continue
+		}
+		text := n.LiveText()
+		if text == "" {
+			continue
+		}
+		var old string
+		var existed bool
+		if id := n.NodeID(); id != "" {
+			old, existed = byID[id]
+		} else if i < len(prev) && prev[i].NodeID() == "" {
+			old, existed = prev[i].LiveText(), true
+		}
+		if existed && old != text {
+			out = append(out, CanvasLiveAnnouncement{Index: i, Text: text, Live: n.Live})
+		}
+	}
+	return out
+}
+
+// FindCanvasNode returns the index of the first node in nodes whose NodeID
+// equals id, or -1.
+func FindCanvasNode(nodes []CanvasNode, id string) int {
+	if id == "" {
+		return -1
+	}
+	for i := range nodes {
+		if nodes[i].NodeID() == id {
+			return i
+		}
+	}
+	return -1
 }
 
 // CompositeOp is how drawing mixes with what the canvas holds, as the
@@ -382,6 +766,19 @@ const (
 	BaselineMiddle
 	BaselineIdeographic
 	BaselineBottom
+)
+
+// TextRendering is how a canvas text places its glyphs, as the web's
+// textRendering.
+type TextRendering uint8
+
+const (
+	// TextRenderingAuto lets the platform snap glyphs to the pixel grid,
+	// as its text elsewhere does, for the crispest still text.
+	TextRenderingAuto TextRendering = iota
+	// TextRenderingGeometricPrecision places glyphs exactly where the
+	// drawing puts them, for text that moves by fractions of a pixel.
+	TextRenderingGeometricPrecision
 )
 
 // FillRule is how a fill or a clip decides what is inside a path.
@@ -520,12 +917,16 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 	case o.Kind.UsesPath():
 		d.restorePath()
 	}
-	if o.Image != nil {
+	if o.Kind == DrawFillText || o.Kind == DrawStrokeText {
+		o.TextRendering = d.textRendering
+	}
+	if o.ImageIndex > 0 {
 		o.Sampling = d.sampling
 		if d.shader != nil {
 			o.Shader = ShaderPaint{d.shader}
 		}
 	}
+	d.noBind = false
 	d.Ops = append(d.Ops, o)
 	if o.Shader.s != nil {
 		d.bindLanes(o.Shader.s)
@@ -534,15 +935,16 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 }
 
 func (d *Drawing) Save() *Drawing {
-	d.samplingStack = append(d.samplingStack, d.sampling)
-	d.shaderStack = append(d.shaderStack, d.shader)
+	d.saved = append(d.saved, savedDrawing{d.sampling, d.shader, d.textRendering})
 	return d.op(DrawOp{Kind: DrawSave})
 }
 
 func (d *Drawing) Restore() *Drawing {
-	if n := len(d.samplingStack); n != 0 {
-		d.sampling, d.samplingStack = d.samplingStack[n-1], d.samplingStack[:n-1]
-		d.shader, d.shaderStack = d.shaderStack[n-1], d.shaderStack[:n-1]
+	if n := len(d.saved); n != 0 {
+		s := d.saved[n-1]
+		d.saved[n-1] = savedDrawing{}
+		d.saved = d.saved[:n-1]
+		d.sampling, d.shader, d.textRendering = s.sampling, s.shader, s.textRendering
 	}
 	return d.op(DrawOp{Kind: DrawRestore})
 }
@@ -613,35 +1015,51 @@ func (d *Drawing) CubicTo(x1, y1, x2, y2, x, y float32) *Drawing {
 }
 
 // Arc adds an arc of radius r around (x, y) from angle a0 to a1, joined
-// to the path by a line.
+// to the path by a line. A negative radius adds nothing.
 func (d *Drawing) Arc(x, y, r, a0, a1 float32, ccw bool) *Drawing {
+	if r < 0 {
+		d.noBind = true
+		return d
+	}
 	return d.op(DrawOp{Kind: DrawArc, X: x, Y: y, R: r, A0: a0, A1: a1, CCW: ccw})
 }
 
 // ArcTo adds an arc of radius r touching the line from the current point
 // to (x1, y1) and the line from there to (x2, y2), joined to the path by
-// a line, as the web's arcTo.
+// a line, as the web's arcTo. A negative radius adds nothing.
 func (d *Drawing) ArcTo(x1, y1, x2, y2, r float32) *Drawing {
+	if r < 0 {
+		d.noBind = true
+		return d
+	}
 	t := d.tracked()
 	if !t.has {
 		return d.MoveTo(x1, y1)
 	}
 	inv, ok := t.st.m.invert()
 	if !ok {
+		d.noBind = true
 		return d
 	}
 	p0 := inv.apply(t.cur)
 	d.restorePath()
+	d.noBind = false
 	d.Ops = appendArcTo(d.Ops, p0, x1, y1, x2, y2, r)
 	return d
 }
 
 // EllipseArc adds an arc of the ellipse around (x, y) with radii rx and
 // ry turned by rotation, from angle a0 to a1, joined to the path by a
-// line, as the web's ellipse. Its curves are cubic Béziers.
+// line, as the web's ellipse. Its curves are cubic Béziers. If either
+// radius is negative, it adds nothing.
 func (d *Drawing) EllipseArc(x, y, rx, ry, rotation, a0, a1 float32, ccw bool) *Drawing {
+	if rx < 0 || ry < 0 {
+		d.noBind = true
+		return d
+	}
 	has := d.tracked().has
 	d.restorePath()
+	d.noBind = false
 	d.Ops = appendEllipseArc(d.Ops, has, x, y, rx, ry, rotation, a0, a1, ccw)
 	return d
 }
@@ -660,13 +1078,18 @@ func (d *Drawing) RoundRect(x, y, w, h, r float32) *Drawing {
 // as the web's roundRect.
 func (d *Drawing) RoundRectCorners(x, y, w, h, topLeft, topRight, bottomRight, bottomLeft float32) *Drawing {
 	d.restorePath()
+	d.noBind = false
 	d.Ops = appendRoundRect(d.Ops, x, y, w, h, [4]float32{topLeft, topRight, bottomRight, bottomLeft})
 	return d
 }
 
 // Ellipse adds the whole ellipse around (x, y) with radii rx and ry, as a
-// subpath of its own.
+// subpath of its own. If either radius is negative, it adds nothing.
 func (d *Drawing) Ellipse(x, y, rx, ry float32) *Drawing {
+	if rx < 0 || ry < 0 {
+		d.noBind = true
+		return d
+	}
 	return d.op(DrawOp{Kind: DrawEllipse, X: x, Y: y, R: rx, RY: ry})
 }
 
@@ -690,6 +1113,7 @@ func (d *Drawing) ClipPath(p *Path, rule FillRule) *Drawing {
 // rectangle alone.
 func (d *Drawing) withPath(p *Path, use DrawOp) *Drawing {
 	t := d.tracked()
+	d.noBind = false
 	d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
 	if p != nil {
 		d.Ops = append(d.Ops, p.ops...)
@@ -852,6 +1276,16 @@ func (d *Drawing) SetTextAlign(a TextAlign) *Drawing {
 	return d.op(DrawOp{Kind: DrawTextAlign, TextAlign: a})
 }
 
+// SetTextRendering sets how later texts' glyphs are placed, as the web's
+// textRendering: TextRenderingGeometricPrecision keeps them at their exact
+// positions, unsnapped to the pixel grid, so text that moves, scales or
+// rotates by fractions of a pixel moves smoothly and its fill stays on its
+// stroke. Save and Restore keep this setting.
+func (d *Drawing) SetTextRendering(r TextRendering) *Drawing {
+	d.textRendering = r
+	return d
+}
+
 // SetTextBaseline sets which line of later texts the point they are
 // drawn at sits on.
 func (d *Drawing) SetTextBaseline(b TextBaseline) *Drawing {
@@ -875,12 +1309,13 @@ func (d *Drawing) drawText(kind DrawKind, text string, x, y float32, font Font) 
 	op := DrawOp{Kind: kind, Text: text, X: x, Y: y, Font: font}
 	t := d.tracked()
 	op.TextAlign, op.TextBaseline = t.st.align, t.st.baseline
-	if op.TextAlign == TextAlignCenter || op.TextAlign == TextAlignEnd || op.TextBaseline != BaselineAlphabetic {
+	if op.TextAlign == TextAlignCenter || op.TextAlign == TextAlignEnd || op.TextAlign == TextAlignRight ||
+		op.TextBaseline != BaselineAlphabetic {
 		m := d.TextMetrics(text, font)
 		switch op.TextAlign {
 		case TextAlignCenter:
 			op.X1 = -m.Width / 2
-		case TextAlignEnd:
+		case TextAlignEnd, TextAlignRight:
 			op.X1 = -m.Width
 		}
 		switch op.TextBaseline {
@@ -905,13 +1340,23 @@ func drawFont(font Font) Font {
 		font.Weight = FontWeightNormal
 	}
 	font.Variant &^= FontVariantNormal
+	if len(font.Axes) > 0 {
+		font.Axes = maps.Clone(font.Axes)
+	} else {
+		font.Axes = nil
+	}
+	if len(font.Features) > 0 {
+		font.Features = maps.Clone(font.Features)
+	} else {
+		font.Features = nil
+	}
 	return font
 }
 
 // textKey is a text measured in a font.
 type textKey struct {
 	text string
-	font Font
+	font FontKey
 }
 
 // MeasureText returns the advance width of text in font, its trailing
@@ -926,7 +1371,7 @@ func (d *Drawing) MeasureText(text string, font Font) float32 {
 // 0.2 of it.
 func (d *Drawing) TextMetrics(text string, font Font) TextMetrics {
 	font = drawFont(font)
-	key := textKey{text, font}
+	key := textKey{text, FontKeyOf(font)}
 	if m, ok := d.measured[key]; ok {
 		return m
 	}
@@ -975,14 +1420,15 @@ func (d *Drawing) advanceLine(text string, font Font, line TextLine) float32 {
 // space needs it, and it does not change while the drawing lives, so it is
 // measured once per font rather than once per such text.
 func (d *Drawing) markWidth(font Font) float32 {
-	if w, ok := d.marks[font]; ok {
+	fk := FontKeyOf(font)
+	if w, ok := d.marks[fk]; ok {
 		return w
 	}
 	w := float32(d.firstLine(widthMark, font).Bounds.Size.Width)
 	if d.marks == nil {
-		d.marks = map[Font]float32{}
+		d.marks = map[FontKey]float32{}
 	}
-	d.marks[font] = w
+	d.marks[fk] = w
 	return w
 }
 
@@ -1032,7 +1478,7 @@ func (d *Drawing) Clear(x, y, w, h float32) *Drawing {
 
 // DrawImage draws img at (x, y) at its natural size.
 func (d *Drawing) DrawImage(img ImageSource, x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawImage, Image: &img, X: x, Y: y})
+	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), X: x, Y: y})
 }
 
 // DrawImageIn draws img stretched into the rectangle x, y, w, h.
@@ -1040,7 +1486,7 @@ func (d *Drawing) DrawImageIn(img ImageSource, x, y, w, h float32) *Drawing {
 	if w == 0 && h == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, Image: &img, X: x, Y: y, W: w, H: h})
+	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), X: x, Y: y, W: w, H: h})
 }
 
 // DrawImageFrom draws the part sx, sy, sw, sh of img, in its own points,
@@ -1049,7 +1495,7 @@ func (d *Drawing) DrawImageFrom(img ImageSource, sx, sy, sw, sh, x, y, w, h floa
 	if w == 0 && h == 0 || sw == 0 && sh == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, Image: &img, X1: sx, Y1: sy, X2: sw, Y2: sh, X: x, Y: y, W: w, H: h})
+	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), X1: sx, Y1: sy, X2: sw, Y2: sh, X: x, Y: y, W: w, H: h})
 }
 
 // DrawSVG draws svg at (x, y) at its intrinsic size, respecting its
@@ -1059,6 +1505,7 @@ func (d *Drawing) DrawImageFrom(img ImageSource, sx, sy, sw, sh, x, y, w, h floa
 // platform's text engine.
 func (d *Drawing) DrawSVG(svg *SVG, x, y float32) *Drawing {
 	if svg == nil {
+		d.noBind = true
 		return d
 	}
 	w, h := svg.Size()
@@ -1072,15 +1519,18 @@ func (d *Drawing) DrawSVG(svg *SVG, x, y float32) *Drawing {
 // platform's text engine.
 func (d *Drawing) DrawSVGIn(svg *SVG, x, y, w, h float32) *Drawing {
 	if svg == nil || w <= 0 || h <= 0 {
+		d.noBind = true
 		return d
 	}
 	t := d.tracked()
 	hasPath := len(t.pathOps) > 0
 	color := t.st.fill
+	before := len(d.Ops)
 	svg.drawAt(d, x, y, w, h, color)
 	if len(svg.ops) > 0 || svg.aspectSlice {
 		d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
 	}
+	d.noBind = len(d.Ops) == before
 	if hasPath {
 		d.pathAside = true
 	}
@@ -1093,7 +1543,7 @@ func (d *Drawing) DrawSVGIn(svg *SVG, x, y, w, h float32) *Drawing {
 // DrawTintedImage draws img at its natural size, multiplying each image
 // channel by tint's corresponding sRGB or opacity channel before compositing.
 func (d *Drawing) DrawTintedImage(img ImageSource, tint Color, x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawImage, Image: &img, Tinted: true, Color: tint, X: x, Y: y})
+	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), Tinted: true, Color: tint, X: x, Y: y})
 }
 
 // DrawTintedImageIn draws img into a rectangle with the same tint as DrawTintedImage.
@@ -1101,7 +1551,7 @@ func (d *Drawing) DrawTintedImageIn(img ImageSource, tint Color, x, y, w, h floa
 	if w == 0 && h == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, Image: &img, Tinted: true, Color: tint, X: x, Y: y, W: w, H: h})
+	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), Tinted: true, Color: tint, X: x, Y: y, W: w, H: h})
 }
 
 // DrawTintedImageFrom draws a part of img with the same tint as DrawTintedImage.
@@ -1109,7 +1559,7 @@ func (d *Drawing) DrawTintedImageFrom(img ImageSource, tint Color, sx, sy, sw, s
 	if w == 0 && h == 0 || sw == 0 && sh == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, Image: &img, Tinted: true, Color: tint,
+	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), Tinted: true, Color: tint,
 		X1: sx, Y1: sy, X2: sw, Y2: sh, X: x, Y: y, W: w, H: h})
 }
 
@@ -1117,7 +1567,7 @@ func (d *Drawing) DrawTintedImageFrom(img ImageSource, tint Color, sx, sy, sw, s
 // value of node, every frame it changes, in place of the one recorded.
 // The queries and the text placement read the recorded value.
 func (d *Drawing) Bind(arg DrawArg, node AnimatedArg) *Drawing {
-	if node == nil || len(d.Ops) == 0 || d.Ops[len(d.Ops)-1].Kind == DrawVertices {
+	if node == nil || d.noBind || len(d.Ops) == 0 || d.Ops[len(d.Ops)-1].Kind == DrawVertices {
 		return d
 	}
 	if id := node.AnimatedNodeID(); id != 0 {
@@ -1229,8 +1679,9 @@ func (d *Drawing) Painted(p *PaintStyle, current Color) *Drawing {
 	if len(d.ViewPaints) == 0 {
 		return d
 	}
-	out := &Drawing{Ops: slices.Clone(d.Ops), Slots: d.Slots, Nodes: d.Nodes, ViewPaints: d.ViewPaints,
-		Resolution: d.Resolution, Upscale: d.Upscale, text: d.text}
+	out := &Drawing{Ops: slices.Clone(d.Ops), Images: d.Images, Sprites: d.Sprites,
+		Slots: d.Slots, Nodes: d.Nodes, ViewPaints: d.ViewPaints,
+		Resolution: d.Resolution, Upscale: d.Upscale, text: d.text, shaded: d.shaded, lease: d.lease}
 	for _, v := range d.ViewPaints {
 		if v.Op >= len(out.Ops) {
 			continue

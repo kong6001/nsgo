@@ -33,7 +33,7 @@ On macOS, Automation is granted per target app: pass `core.PermissionAutomationO
 
 ## Usage descriptions
 
-On macOS and iOS, asking needs the permission's reason in the app's Info.plist, which `nsgo.yaml`'s `apple.info` holds; without it the request answers unavailable and logs the key, as the system would end the app. A message of the app's [catalogs](localization.md) with the same key, such as `NSCameraUsageDescription: Scans the codes you point it at.` in `locales/en.yaml`, translates the reason, which the system then asks in the user's language; a language that does not translate it says the source's.
+On macOS, iOS and watchOS, asking needs the permission's reason in the app's Info.plist, which `nsgo.yaml`'s `apple.info` holds; without it the request answers unavailable and logs the key, as the system would end the app. A message of the app's [catalogs](localization.md) with the same key, such as `NSCameraUsageDescription: Scans the codes you point it at.` in `locales/en.yaml`, translates the reason, which the system then asks in the user's language; a language that does not translate it says the source's.
 
 ```yaml
 apple:
@@ -80,7 +80,7 @@ Asking needs `NSLocalNetworkUsageDescription` in `apple.info`. With it, `nsgo bu
 
 ## Opening the settings
 
-`cx.OpenPermissionSettings` opens the page that gives a permission and answers whether one opened: Privacy & Security at the permission's pane (including Automation, Contacts, Photos, Location Services and, from macOS 15, Local Network) or Notifications on macOS, the app's page in Settings (or its Notifications page from iOS 16) on iOS, the app's page in Settings on Android, and the microphone's, camera's or notifications' page on Windows.
+`cx.OpenPermissionSettings` opens the page that gives a permission and answers whether one opened: Privacy & Security at the permission's pane (including Automation, Contacts, Photos, Location Services and, from macOS 15, Local Network) or Notifications on macOS, the app's page in Settings (or its Notifications page from iOS 16) on iOS, the app's page in Settings on Android, the microphone's, camera's or notifications' page on Windows, and the mini program's settings page (`openSetting`) for the microphone, camera and Bluetooth in mini programs.
 
 For `PermissionLocation` and `PermissionBackgroundLocation`, macOS opens Location Services; `PermissionMotion` opens Motion & Fitness, even though macOS does not supply motion samples. iOS and Android open the app's page for all three. Opening settings neither requests nor grants a permission.
 
@@ -106,7 +106,8 @@ The app held out is its bundle, else its executable; `GuideOptions.App` names an
 | Linux | Not gated outside sandboxes; notifications reflect whether a notification server answers; in Flatpak and Snap, the camera through the desktop portal and the microphone through the portal and PipeWire |
 | Web | The microphone and the camera (unknown in Firefox), notifications, location (not background location), and motion on mobile browsers |
 | Android | The microphone, the camera, calendars, Bluetooth and the media library, where `android.permissions` declares them; the local network is not gated |
-| Apple Watch, mini programs | Notifications, location and motion through their services; the rest kept by the system is unknown for now |
+| Apple Watch | The microphone, calendars, reminders, Bluetooth, notifications, location and motion; contacts and the local network are unknown; the camera, photos, media library and Mac-only permissions are unavailable |
+| Mini programs | The microphone, the camera and Bluetooth through `getSetting`, `authorize` (where the host provides it) and `openSetting` on WeChat, QQ, Douyin and Alipay; the rest is unavailable |
 
 Location and motion permissions follow each [platform's sensors](services.md#location-and-motion), and `PermissionNotifications` follows [notifications](notifications.md). Fitness uses `PermissionActivityRecognition` (`ACTIVITY_RECOGNITION` on Android, `NSMotionUsageDescription` on Apple), including Apple pressure; raw Android motion remains separate. On mobile Safari, ask for `PermissionMotion` from a press handler.
 
@@ -119,6 +120,8 @@ app.PermissionAnswers[core.PermissionMicrophone] = core.PermissionDenied
 app.Press("id:record")
 app.Find("text:The microphone is off")
 ```
+
+Under `nsgo test -target` the platform answers, with its prompt where it has one, until the test answers the permission itself: once `app.PermissionAnswers` has an answer for it, `app.NotificationAnswer` one for notifications, or `app.GrantPermission` turned it on, the model answers its requests from the next step on as it does headless, and keeps the notifications the app shows, which the platform then never shows. A machine nobody watches, such as a CI runner, so never waits on a prompt.
 
 ## Next
 

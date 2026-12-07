@@ -28,6 +28,7 @@ package windows
 import (
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -172,39 +173,70 @@ func fontFallback(list string) *comObject {
 	return fallback
 }
 
+const maxTypographies = 256
+
 var (
 	typographiesMu sync.Mutex
-	// typographies holds an IDWriteTypography per font variant, which
-	// texts share and keep for the process.
-	typographies = map[driver.FontVariant]*comObject{}
+	// typographies holds an IDWriteTypography per resolved feature set, which
+	// texts share and AddRef when borrowing.
+	typographies = map[string]*comObject{}
 )
 
-// typography returns the IDWriteTypography that turns on v's features,
-// or nil when it has none.
-func typography(v driver.FontVariant) *comObject {
-	tags := v.Tags()
-	if len(tags) == 0 {
+// typography returns an AddRef'd IDWriteTypography that applies f's OpenType
+// features (merged from Variant and Features), or nil when it has none. The
+// caller releases it.
+func typography(f driver.Font) *comObject {
+	feats := driver.ResolvedFontFeatures(f)
+	if len(feats) == 0 {
 		return nil
 	}
+	key := driver.FontFeaturesKey(f)
 	typographiesMu.Lock()
 	defer typographiesMu.Unlock()
-	if t, ok := typographies[v]; ok {
+	if t, ok := typographies[key]; ok {
+		if t != nil {
+			t.addRef()
+		}
 		return t
 	}
 	var t *comObject
-	if f := dwriteFactory(); f == nil || failed(f.call(dwCreateTypography, uintptr(unsafe.Pointer(&t)))) {
+	if factory := dwriteFactory(); factory == nil || failed(factory.call(dwCreateTypography, uintptr(unsafe.Pointer(&t)))) {
 		t = nil
 	}
-	for _, tag := range tags {
+	for _, feat := range feats {
 		// A DWRITE_FONT_FEATURE is a tag and a parameter, passed by value
 		// as a text range's start and length are.
-		name := uint32(tag[0]) | uint32(tag[1])<<8 | uint32(tag[2])<<16 | uint32(tag[3])<<24
+		name := driver.FontTagLE(feat.Tag)
+		param := uint32(max(feat.Value, 0))
 		if t != nil {
-			t.callRange(typographyAddFontFeature, 0, name, 1)
+			t.callRange(typographyAddFontFeature, 0, name, param)
 		}
 	}
-	typographies[v] = t
+	if len(typographies) >= maxTypographies {
+		for k, old := range typographies {
+			old.release()
+			delete(typographies, k)
+		}
+	}
+	if t != nil {
+		t.addRef()
+	}
+	typographies[key] = t
 	return t
+}
+
+// axisValues converts f's resolved variable font axes into DirectWrite's
+// DWRITE_FONT_AXIS_VALUE array.
+func axisValues(f driver.Font) []fontAxisValue {
+	axes := driver.ResolvedFontAxes(f)
+	if len(axes) == 0 {
+		return nil
+	}
+	out := make([]fontAxisValue, len(axes))
+	for i, a := range axes {
+		out[i] = fontAxisValue{axisTag: driver.FontTagLE(a.Tag), value: a.Value}
+	}
+	return out
 }
 
 // fontName returns the family DirectWrite is asked for.
@@ -331,6 +363,93 @@ func metricsOf(font driver.Font) faceMetrics {
 	return m
 }
 
+// textFormats caches immutable configured IDWriteTextFormat objects keyed by
+// their font, paragraph, wrapping, spacing, and trimming configuration.
+const maxTextFormats = 256
+
+var (
+	textFormatsMu sync.Mutex
+	textFormats   = map[formatKey]*comObject{}
+)
+
+func clearTextFormats() {
+	textFormatsMu.Lock()
+	for k, f := range textFormats {
+		f.release()
+		delete(textFormats, k)
+	}
+	textFormatsMu.Unlock()
+}
+
+// cachedTextFormat returns an AddRef'd configured IDWriteTextFormat for key, or nil.
+func cachedTextFormat(key formatKey, axes map[string]float32) *comObject {
+	textFormatsMu.Lock()
+	if f := textFormats[key]; f != nil {
+		f.addRef()
+		textFormatsMu.Unlock()
+		return f
+	}
+	textFormatsMu.Unlock()
+
+	font := driver.Font{
+		Family:   key.family,
+		Language: key.language,
+		Weight:   key.weight,
+		Italic:   key.italic,
+		Size:     driver.Points(key.size),
+		Axes:     axes,
+	}
+	format := textFormat(font)
+	if format == nil {
+		return nil
+	}
+	align := uintptr(dwAlignLeading)
+	switch key.align {
+	case driver.TextAlignCenter:
+		align = dwAlignCenter
+	case driver.TextAlignEnd:
+		align = dwAlignTrailing
+	case driver.TextAlignJustify:
+		align = dwAlignJustified
+	}
+	format.call(formatSetTextAlignment, align)
+	if key.rtl {
+		// Leading and trailing alignments follow it.
+		format.call(formatSetReadingDirection, dwReadingRTL)
+	}
+	if key.wrap != 0 {
+		format.call(formatSetWordWrapping, uintptr(key.wrap))
+	}
+	if key.step > 0 {
+		format.callF(formatSetLineSpacing, 0b110, dwLineSpacingUniform, f32(key.step), f32(key.baseline))
+	}
+	if key.trim {
+		var sign *comObject
+		dwriteFactory().call(dwCreateEllipsisTrimmingSign, format.ptr(), uintptr(unsafe.Pointer(&sign)))
+		trim := trimming{granularity: dwTrimmingCharacter}
+		format.call(formatSetTrimming, uintptr(unsafe.Pointer(&trim)), sign.ptr())
+		sign.release()
+	}
+
+	textFormatsMu.Lock()
+	if existing := textFormats[key]; existing != nil {
+		existing.addRef()
+		textFormatsMu.Unlock()
+		format.release()
+		return existing
+	}
+	if len(textFormats) >= maxTextFormats {
+		for k, f := range textFormats {
+			f.release()
+			delete(textFormats, k)
+		}
+	}
+	format.addRef()
+	textFormats[key] = format
+	textFormatsMu.Unlock()
+	return format
+}
+
 // textFormat returns a format of font, or nil.
 func textFormat(font driver.Font) *comObject {
 	f := dwriteFactory()
@@ -355,6 +474,12 @@ func textFormat(font driver.Font) *comObject {
 			format1.release()
 		}
 		fallback.release()
+	}
+	if vals := axisValues(font); len(vals) > 0 {
+		if format3 := format.query(&iidDWriteTextFormat3); format3 != nil {
+			format3.call(formatSetFontAxisValues, uintptr(unsafe.Pointer(&vals[0])), uintptr(len(vals)))
+			format3.release()
+		}
 	}
 	return format
 }
@@ -564,7 +689,6 @@ func (w *window) Prepare(t *driver.AttributedText) driver.PreparedText {
 		pt.inlines = append(pt.inlines, newInline(inlineMetrics{width: float32(a.size.Width),
 			height: a.above + a.below, baseline: a.above}))
 	}
-	pt.layout = pt.build()
 	return pt
 }
 
@@ -583,42 +707,35 @@ func (pt *preparedText) runAt(i uint32) *textRun {
 
 // build returns a layout of the text with no width limit, or nil.
 func (pt *preparedText) build() *comObject {
-	format := textFormat(pt.style.Font)
+	var wrap uint32
+	if pt.maxLines == 1 {
+		// A text limited to one line does not wrap: it is truncated.
+		wrap = dwNoWrap
+	} else if pt.keepAll {
+		// Keep Korean words whole between spaces while breaking a single word that overflows the line.
+		wrap = dwEmergencyBreak
+	}
+	base := pt.style.Font
+	baseAxesKey := driver.FontAxesKey(base)
+	key := formatKey{
+		family:   base.Family,
+		language: base.Language,
+		weight:   base.Weight,
+		italic:   base.Italic,
+		axes:     baseAxesKey,
+		size:     max(float32(base.Size), 0.1),
+		align:    pt.style.Align,
+		rtl:      pt.style.RTL,
+		wrap:     wrap,
+		step:     pt.step,
+		baseline: pt.baseline,
+		trim:     pt.maxLines > 0 && pt.ellipsize != driver.EllipsizeClip,
+	}
+	format := cachedTextFormat(key, base.Axes)
 	if format == nil {
 		return nil
 	}
 	defer format.release()
-	align := uintptr(dwAlignLeading)
-	switch pt.style.Align {
-	case driver.TextAlignCenter:
-		align = dwAlignCenter
-	case driver.TextAlignEnd:
-		align = dwAlignTrailing
-	case driver.TextAlignJustify:
-		align = dwAlignJustified
-	}
-	format.call(formatSetTextAlignment, align)
-	if pt.style.RTL {
-		// Leading and trailing alignments follow it.
-		format.call(formatSetReadingDirection, dwReadingRTL)
-	}
-	if pt.maxLines == 1 {
-		// A text limited to one line does not wrap: it is truncated.
-		format.call(formatSetWordWrapping, dwNoWrap)
-	} else if pt.keepAll {
-		// Keep Korean words whole between spaces while breaking a single word that overflows the line.
-		format.call(formatSetWordWrapping, dwEmergencyBreak)
-	}
-	if pt.step > 0 {
-		format.callF(formatSetLineSpacing, 0b110, dwLineSpacingUniform, f32(pt.step), f32(pt.baseline))
-	}
-	if pt.maxLines > 0 && pt.ellipsize != driver.EllipsizeClip {
-		var sign *comObject
-		dwriteFactory().call(dwCreateEllipsisTrimmingSign, format.ptr(), uintptr(unsafe.Pointer(&sign)))
-		trim := trimming{granularity: dwTrimmingCharacter}
-		format.call(formatSetTrimming, uintptr(unsafe.Pointer(&trim)), sign.ptr())
-		sign.release()
-	}
 	units := pt.units
 	if len(units) == 0 {
 		units = []uint16{0}
@@ -628,28 +745,57 @@ func (pt *preparedText) build() *comObject {
 		format.ptr(), f32(unbounded), f32(unboundedHeight), uintptr(unsafe.Pointer(&layout)))) {
 		return nil
 	}
-	spacing := layout.query(&iidDWriteTextLayout1)
+	var spacing, layout4 *comObject
+	baseSize := max(float32(base.Size), 0.1)
 	for _, r := range pt.runs {
 		n := r.end - r.start
 		f := r.style.Font
-		name := wide(fontName(f.Family))
-		layout.callRange(layoutSetFontFamilyName, 0, r.start, n, uintptr(unsafe.Pointer(name)))
-		layout.callRange(layoutSetFontWeight, 0, r.start, n, fontWeight(f.Weight))
-		layout.callRange(layoutSetFontStyle, 0, r.start, n, fontStyle(f.Italic))
-		layout.callRange(layoutSetFontSize, 1, r.start, n, f32(max(float32(f.Size), 0.1)))
-		if f.Language != pt.style.Font.Language {
+		if f.Family != base.Family {
+			name := wide(fontName(f.Family))
+			layout.callRange(layoutSetFontFamilyName, 0, r.start, n, uintptr(unsafe.Pointer(name)))
+		}
+		if f.Weight != base.Weight {
+			layout.callRange(layoutSetFontWeight, 0, r.start, n, fontWeight(f.Weight))
+		}
+		if f.Italic != base.Italic {
+			layout.callRange(layoutSetFontStyle, 0, r.start, n, fontStyle(f.Italic))
+		}
+		if sz := max(float32(f.Size), 0.1); sz != baseSize {
+			layout.callRange(layoutSetFontSize, 1, r.start, n, f32(sz))
+		}
+		if f.Language != base.Language {
 			// The format has the text's own; a span in another language picks its glyphs and fallback by its own.
 			locale := wide(f.Language)
 			layout.callRange(layoutSetLocaleName, 0, r.start, n, uintptr(unsafe.Pointer(locale)))
 		}
-		if ls := float32(r.style.LetterSpacing); ls != 0 && spacing != nil {
-			spacing.callRange(layoutSetCharacterSpacing, 0b111, r.start, n, f32(0), f32(ls), f32(0))
+		if driver.FontAxesKey(f) != baseAxesKey {
+			if layout4 == nil {
+				layout4 = layout.query(&iidDWriteTextLayout4)
+			}
+			if layout4 != nil {
+				vals := axisValues(f)
+				var ptr uintptr
+				if len(vals) > 0 {
+					ptr = uintptr(unsafe.Pointer(&vals[0]))
+				}
+				layout4.callRange(layoutSetFontAxisValues, 0, r.start, n, ptr, uintptr(len(vals)))
+			}
 		}
-		if t := typography(f.Variant); t != nil {
+		if ls := float32(r.style.LetterSpacing); ls != 0 {
+			if spacing == nil {
+				spacing = layout.query(&iidDWriteTextLayout1)
+			}
+			if spacing != nil {
+				spacing.callRange(layoutSetCharacterSpacing, 0b111, r.start, n, f32(0), f32(ls), f32(0))
+			}
+		}
+		if t := typography(f); t != nil {
 			layout.callRange(layoutSetTypography, 0, r.start, n, t.ptr())
+			t.release()
 		}
 	}
 	spacing.release()
+	layout4.release()
 	for i, a := range pt.attachments {
 		layout.callRange(layoutSetInlineObject, 0, a.pos, 1, pt.inlines[i].ptr())
 	}
@@ -749,7 +895,10 @@ func spanEdges(layout *comObject, start, end uint32) (left, right float32) {
 
 func (pt *preparedText) Measure(maxWidth driver.Points) driver.Size {
 	if pt.layout == nil {
-		return driver.Size{}
+		pt.layout = pt.build()
+		if pt.layout == nil {
+			return driver.Size{}
+		}
 	}
 	limit := float32(unbounded)
 	if !maxWidth.IsAuto() {
@@ -849,7 +998,13 @@ func (pt *preparedText) Layout(size driver.Size) driver.TextLayout {
 	}
 	l := &textLayout{color: pt.style.Color, offsets: pt.offsets, origUTF16: pt.origUTF16, attachments: make([]attachmentBox, len(pt.attachments)),
 		shadow: pt.shadow, hasHidden: pt.hasHidden, runs: pt.runs, style: pt.style}
-	layout := pt.build()
+	layout := pt.layout
+	if layout != nil {
+		pt.layout = nil
+		layout.callF(layoutSetMaxHeight, 1, f32(unboundedHeight))
+	} else {
+		layout = pt.build()
+	}
 	if layout == nil {
 		return l
 	}
@@ -1032,8 +1187,8 @@ func (d decoration) draw(p *painter, x, y float32) {
 				break
 			}
 		}
-		for i := len(bottom) - 1; i >= 0; i-- {
-			top = append(top, bottom[i])
+		for _, b := range slices.Backward(bottom) {
+			top = append(top, b)
 		}
 		if g := p.polygon(top); g != nil {
 			p.fillGeometry(g, d.color)

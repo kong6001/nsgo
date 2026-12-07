@@ -7,7 +7,7 @@ order: 10
 
 ## Persyaratan
 
-- [Go](https://go.dev/dl/) 1.27.3 atau lebih baru.
+- [Go](https://go.dev/dl/) 1.27.4 atau lebih baru.
 - Untuk membangun aplikasi iOS, tvOS, dan watchOS, dibutuhkan Mac dengan Xcode. Semua target lainnya dapat dibangun dari macOS dengan Go saja; emulator Android x86_64 juga membutuhkan Android NDK.
 - Untuk menjalankan di iPhone, dibutuhkan Apple ID di Accounts Xcode dan iPhone tersebut harus dipercaya (*trusted*), dengan Developer Mode aktif.
 - Untuk menjalankan di Android, dibutuhkan `adb` dari platform-tools Android SDK.
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | Aplikasi penghitung: komponen `Root` dan `main`, yang memanggil `nsgo.Run(Root)` |
 | `app_test.go` | Pengujian yang menekan tombol |
 | `nsgo.yaml` | Nama, id, versi, dan target aplikasi |
+| `.gitignore` | Mengabaikan `.nsgo/` dan `dist/`, yang ditulis `nsgo`; `.gitignore` yang sudah ada di direktori dipertahankan |
 
 `go tool nsgo init -template tsx` membuat aplikasi TSX, dan `-template mixed` membuat aplikasi Go yang entry TSX-nya menggunakan komponen Go miliknya sendiri.
+
+Dua argumen adalah template dan direktori: `nsgo init tsx hello` sama dengan `nsgo init -template tsx hello`. Nama template yang bukan bawaan maupun path modul, seperti `platformer2d`, adalah template bernama sama dari [NSGo Game](https://github.com/nsgo-dev/game), yaitu modul `github.com/nsgo-dev/game/template/<name>`, dengan `@version` opsional: `nsgo init platformer2d mygame`.
 
 Tambahkan pustaka dengan `nsgo add <modul>` alih-alih `go get`: perintah ini menampilkan apa yang akan diterima `go.mod` dan `go.sum` sebelum menulisnya, dan tidak pernah memindahkan NSGo proyek keluar dari rilisnya ([Menambahkan pustaka](building.md#menambahkan-pustaka)).
 

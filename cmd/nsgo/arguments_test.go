@@ -39,10 +39,16 @@ func TestCommandsRefuseTrailingArguments(t *testing.T) {
 		{[]string{"mcp", "missing-app", "-target", "web"}, "directory: nsgo mcp -target"},
 		{[]string{"check", "missing-app", "-target", "all"}, "directory: nsgo check -target"},
 		{[]string{"test", "missing-app", "-target", "web"}, "directory: nsgo test -target"},
+		{[]string{"test", ".", "./cmd/...", "-target", "web"}, `directory: nsgo test -target "web" "." "./cmd/..."`},
 		{[]string{"test", "missing-app", "--", "-test.target=web"}, "directory: nsgo test -target=web"},
 		{[]string{"test", "--", "-target", "web"}, "directory: nsgo test -target"},
+		{[]string{"test", "missing.tsx", "-v", "./extra"}, `takes package patterns before its flags, not "./extra" after them`},
+		{[]string{"test", "--", "-v", "./extra"}, `takes package patterns before its flags, not "./extra" after them`},
 		{[]string{"init", "missing-app", "-name", "Name"}, "directory: nsgo init -name"},
 		{[]string{"init", "-list", "app"}, "-list takes only -template"},
+		{[]string{"init", "platformer2d", "missing-app", "-name", "Name"}, `directory: nsgo init -name "Name" "platformer2d" "missing-app"`},
+		{[]string{"init", "platformer2d", "app", "extra"}, "init: takes at most 2 arguments, not \"extra\" as well"},
+		{[]string{"init", "-template", "tsx", "go", "app"}, "not both"},
 		{[]string{"init", "-list", "-name", "Name"}, "-list takes only -template"},
 		{[]string{"init", "-list", "-module", "example.com/app"}, "-list takes only -template"},
 		{[]string{"i18n", "missing-app", "-source", "en"}, "directory: nsgo i18n -source"},
@@ -53,8 +59,10 @@ func TestCommandsRefuseTrailingArguments(t *testing.T) {
 		{[]string{"dev", "first", "second"}, "takes one path"},
 		{[]string{"mcp", "first", "second"}, "takes one path"},
 		{[]string{"check", "first", "second"}, "takes one path"},
-		{[]string{"test", "first", "second"}, "takes one directory"},
 		{[]string{"doctor", "extra"}, "takes no positional arguments"},
+		{[]string{"fetch", "-target", "linux_x64", "extra"}, "takes no positional arguments"},
+		{[]string{"fetch"}, "fetch: set -target"},
+		{[]string{"fetch", "-target", "linux_x64,unknown"}, `unknown target "unknown"`},
 		{[]string{"certify", "extra"}, "takes no positional arguments"},
 		{[]string{"revoke", "extra"}, "takes no positional arguments"},
 	} {
@@ -82,28 +90,38 @@ func TestMisplacedFlagsNameTheCommand(t *testing.T) {
 		executable = func() (string, error) { return exe, nil }
 		fs := flag.NewFlagSet("build", flag.ContinueOnError)
 		fs.String("target", "", "")
-		if err := misplacedFlags(fs, "app", []string{"-target", "web"}, nil); err == nil || err.Error() != want {
+		if err := misplacedFlags(fs, []string{"app"}, []string{"-target", "web"}, nil); err == nil || err.Error() != want {
 			t.Errorf("from %s: %v, want %q", exe, err, want)
 		}
+	}
+	executable = func() (string, error) { return filepath.Join("/home/ada/.local/bin", "nsgo"), nil }
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("target", "", "")
+	const wantMulti = `test: flags go before the directory: nsgo test -target "web" "." "./cmd/..."`
+	if err := misplacedFlags(fs, []string{".", "./cmd/..."}, []string{"-target", "web"}, nil); err == nil || err.Error() != wantMulti {
+		t.Errorf("multiple patterns: %v, want %q", err, wantMulti)
 	}
 }
 
 func TestTestArgumentsKeepGoTestFlags(t *testing.T) {
 	for _, tc := range []struct {
-		args []string
-		dir  string
-		rest []string
+		args     []string
+		patterns []string
+		rest     []string
 	}{
-		{[]string{"-target", "web", "app", "--", "-short"}, "app", []string{"-short"}},
-		{[]string{"--", "-short", "-count=2"}, "", []string{"-short", "-count=2"}},
-		{[]string{"app", "--", "-short"}, "app", []string{"-short"}},
-		{[]string{"app", "-count", "2"}, "app", []string{"-count", "2"}},
-		{[]string{"app", "--", "-args", "-target", "custom"}, "app", []string{"-args", "-target", "custom"}},
-		{[]string{"app", "--", "-update=--target=custom"}, "app", []string{"-update=--target=custom"}},
-		// go test owns these too, so after the directory they are its flags, not misplaced ones.
-		{[]string{"--", "-timeout=20m", "-run", "TestOne"}, "", []string{"-timeout=20m", "-run", "TestOne"}},
-		{[]string{"app", "-test.bench=.", "-trace", "trace.out"}, "app", []string{"-test.bench=.", "-trace", "trace.out"}},
-		{[]string{"-ldflags", "-X a.b=c", "app", "-ldflags", "-X a.b=d"}, "app", []string{"-ldflags", "-X a.b=d"}},
+		{[]string{"-target", "web", "app", "--", "-short"}, []string{"app"}, []string{"-short"}},
+		{[]string{"--", "-short", "-count=2"}, nil, []string{"-short", "-count=2"}},
+		{[]string{"app", "--", "-short"}, []string{"app"}, []string{"-short"}},
+		{[]string{"app", "-count", "2"}, []string{"app"}, []string{"-count", "2"}},
+		{[]string{"app", "--", "-args", "-target", "custom"}, []string{"app"}, []string{"-args", "-target", "custom"}},
+		{[]string{"app", "--", "-update=--target=custom"}, []string{"app"}, []string{"-update=--target=custom"}},
+		// go test owns these too, so after the patterns they are its flags, not misplaced ones.
+		{[]string{"--", "-timeout=20m", "-run", "TestOne"}, nil, []string{"-timeout=20m", "-run", "TestOne"}},
+		{[]string{"app", "-test.bench=.", "-trace", "trace.out"}, []string{"app"}, []string{"-test.bench=.", "-trace", "trace.out"}},
+		{[]string{"-ldflags", "-X a.b=c", "app", "-ldflags", "-X a.b=d"}, []string{"app"}, []string{"-ldflags", "-X a.b=d"}},
+		{[]string{"-target", "web", "app", "--", "-failfast"}, []string{"app"}, []string{"-failfast"}},
+		{[]string{"app", "--", "-failfast"}, []string{"app"}, []string{"-failfast"}},
+		{[]string{"--", "-failfast"}, nil, []string{"-failfast"}},
 	} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -111,13 +129,63 @@ func TestTestArgumentsKeepGoTestFlags(t *testing.T) {
 		fs.String("run", "", "")
 		fs.Duration("timeout", 0, "")
 		fs.String("bench", "", "")
+		fs.Bool("failfast", false, "")
 		fs.Bool("trace", false, "")
 		fs.String("ldflags", "", "")
 		if err := parseCommand(fs, tc.args, -1); err != nil {
 			t.Fatal(err)
 		}
-		if dir, rest := splitTestArgs(fs.Args()); dir != tc.dir || !slices.Equal(rest, tc.rest) {
-			t.Errorf("%q: dir=%q flags=%q, want %q %q", tc.args, dir, rest, tc.dir, tc.rest)
+		if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, tc.patterns) || !slices.Equal(rest, tc.rest) {
+			t.Errorf("%q: patterns=%q flags=%q, want %q %q", tc.args, patterns, rest, tc.patterns, tc.rest)
+		}
+	}
+}
+
+// A shard of the suite names the packages it tests, so test takes go package patterns rather than one directory.
+func TestTestTakesPackagePatterns(t *testing.T) {
+	var o testOptions
+	fs := testFlagSet(&o)
+	if err := parseCommand(fs, []string{".", "./cmd/...", "./ui/...", "--", "-short"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	patterns, rest := splitTestArgs(fs.Args())
+	if !slices.Equal(patterns, []string{".", "./cmd/...", "./ui/..."}) || !slices.Equal(rest, []string{"-short"}) {
+		t.Fatalf("patterns=%q forwarded=%q", patterns, rest)
+	}
+}
+
+// testEntry takes an app's directory, a TSX entry, or another Go module's directory whole, and leaves the current module's packages to their patterns.
+func TestTestEntryTakesAnAppButNotAModule(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":            "module rootmod\n\ngo 1.26\n",
+		"pkg/pkg.go":        "package pkg\n",
+		"app/nsgo.yaml":     "name: App\n",
+		"nested/go.mod":     "module nestedmod\n\ngo 1.26\n",
+		"nested/sub/sub.go": "package sub\n",
+	})
+	writeFiles(t, outside, map[string]string{
+		"go.mod": "module outsidemod\n\ngo 1.26\n",
+	})
+	t.Chdir(dir)
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{".", false},
+		{"./pkg", false},
+		{"./pkg/...", false},
+		{"./missing", false},
+		{"./app", true},
+		{"./app/...", true},
+		{"./app/App.tsx", true},
+		{"./nested", true},
+		{"./nested/sub", true},
+		{outside, true},
+	} {
+		if got := testEntry(tc.path); got != tc.want {
+			t.Errorf("testEntry(%q) = %v, want %v", tc.path, got, tc.want)
 		}
 	}
 }
@@ -216,7 +284,67 @@ func TestTestCommandRegistersJSON(t *testing.T) {
 	if !o.jsonOutput {
 		t.Fatal("-json did not reach the test options")
 	}
-	if dir, rest := splitTestArgs(fs.Args()); dir != "app" || len(rest) != 0 {
-		t.Fatalf("dir=%q flags=%q, want app and no forwarded flags", dir, rest)
+	if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, []string{"app"}) || len(rest) != 0 {
+		t.Fatalf("patterns=%q flags=%q, want app and no forwarded flags", patterns, rest)
+	}
+}
+
+// The test command parses -failfast before the directory as its own flag, and still accepts -failfast after the directory or -- as a forwarded go test flag.
+func TestTestCommandRegistersFailFast(t *testing.T) {
+	var o testOptions
+	fs := testFlagSet(&o)
+	if err := parseCommand(fs, []string{"-failfast", "app"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if !o.failfast {
+		t.Fatal("-failfast did not reach the test options")
+	}
+	if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, []string{"app"}) || len(rest) != 0 {
+		t.Fatalf("patterns=%q flags=%q, want app and no forwarded flags", patterns, rest)
+	}
+	for _, tc := range []struct {
+		args     []string
+		target   string
+		patterns []string
+		rest     []string
+	}{
+		{[]string{"-target", "web", "app", "--", "-failfast"}, "web", []string{"app"}, []string{"-failfast"}},
+		{[]string{"app", "--", "-failfast"}, "", []string{"app"}, []string{"-failfast"}},
+		{[]string{"--", "-failfast"}, "", nil, []string{"-failfast"}},
+	} {
+		var o testOptions
+		fs := testFlagSet(&o)
+		if err := parseCommand(fs, tc.args, -1); err != nil {
+			t.Fatalf("%q: %v", tc.args, err)
+		}
+		if o.failfast || o.target != tc.target {
+			t.Fatalf("%q: options=%+v, want failfast=false target=%q", tc.args, o, tc.target)
+		}
+		if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, tc.patterns) || !slices.Equal(rest, tc.rest) {
+			t.Fatalf("%q: patterns=%q flags=%q, want %q %q", tc.args, patterns, rest, tc.patterns, tc.rest)
+		}
+	}
+}
+
+func TestWithTargetFailFast(t *testing.T) {
+	base, err := parseTargetTestFlags([]string{"-count=3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := withTargetFailFast(base)
+	if !got.failfast || !slices.Equal(got.args, []string{"-test.count=3", "-test.failfast=true"}) {
+		t.Fatalf("appended failfast = %+v, want failfast=true and -test.failfast=true", got)
+	}
+	if base.failfast || slices.Contains(base.args, "-test.failfast=true") {
+		t.Fatalf("withTargetFailFast mutated input: %+v", base)
+	}
+
+	disabled, err := parseTargetTestFlags([]string{"-count=3", "-failfast=false"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = withTargetFailFast(disabled)
+	if !got.failfast || !slices.Equal(got.args, []string{"-test.count=3", "-test.failfast=true"}) {
+		t.Fatalf("replaced failfast = %+v, want failfast=true and a single -test.failfast=true", got)
 	}
 }

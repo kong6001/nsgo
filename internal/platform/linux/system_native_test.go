@@ -127,6 +127,24 @@ func TestServicesReachGTK(t *testing.T) {
 		t.Errorf("text = %s", got)
 	}
 
+	// Files written to the clipboard read back as their file: URLs, offered to file managers as text/uri-list and GNOME's copy.
+	file := filepath.Join(t.TempDir(), "clip probe #1.txt")
+	if err := os.WriteFile(file, []byte("clipboard fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(func(say func(string)) {
+		cx.WriteClipboardFiles([]string{file}, func(err error) {
+			cx.ReadClipboardFiles(func(uris []string) { say(fmt.Sprintf("%v %v", err, uris)) })
+		})
+	}); got != fmt.Sprintf("<nil> [%s]", fileURL(file)) {
+		t.Errorf("files = %s", got)
+	}
+	wait("the files' formats", func() bool {
+		formats := gdkClipboardGetFormats(displayClipboard())
+		return gdkContentFormatsContainMimeType(formats, cstr("text/uri-list")) != 0 &&
+			gdkContentFormatsContainMimeType(formats, cstr("x-special/gnome-copied-files")) != 0
+	})
+
 	// A forced appearance has GTK draw dark, and the system's setting
 	// comes back.
 	dark := func() bool {
@@ -257,11 +275,13 @@ func TestServicesReachGTK(t *testing.T) {
 // saves a copy of it, and saves nothing when the dialog is cancelled. The
 // dialogs show in the process only without the desktop's portal, which
 // GTK reads from its environment as it starts, so the test runs in a
-// process of its own started with GDK_DEBUG=no-portals.
+// process of its own started with GDK_DEBUG=no-portals. That process adds
+// gl-disable: where EGL has no DRI3 device, GTK warns and then takes
+// SIGSEGV inside its main loop, and a dialog needs no GL context.
 func TestFileDialogsReachGTK(t *testing.T) {
 	if !strings.Contains(os.Getenv("GDK_DEBUG"), "no-portals") {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestFileDialogsReachGTK$", "-test.v")
-		cmd.Env = append(os.Environ(), "GDK_DEBUG=no-portals")
+		cmd.Env = append(os.Environ(), "GDK_DEBUG=no-portals,gl-disable")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v\n%s", err, out)

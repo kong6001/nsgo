@@ -37,8 +37,9 @@ type captureSession struct {
 }
 
 type localRecorderHooks struct {
+	hasDevice func(id string) bool
 	authorize func() error
-	open      func(rate, channels int, onSamples func([]int16), onInterrupt func(bool), onError func(error)) (*captureSession, error)
+	open      func(device string, rate, channels int, onSamples func([]int16), onInterrupt func(bool), onError func(error)) (*captureSession, error)
 	freeSpace func(dir string) int64
 	maxData   uint64
 	reserve   int64
@@ -46,6 +47,7 @@ type localRecorderHooks struct {
 
 func defaultLocalHooks() localRecorderHooks {
 	return localRecorderHooks{
+		hasDevice: hasDevice,
 		authorize: authorizeSystem,
 		open:      openWAVCapture,
 		freeSpace: availableDiskSpace,
@@ -109,6 +111,10 @@ type localRecording struct {
 
 func startLocalWAV(name string, o RecordOptions) (*Recording, error) {
 	hooks := currentLocalHooks()
+	// An unknown input fails before the permission prompt, as CaptureFrom's does.
+	if o.Device != "" && !hooks.hasDevice(o.Device) {
+		return nil, ErrNoDevice
+	}
 	if err := hooks.authorize(); err != nil {
 		return nil, err
 	}
@@ -226,7 +232,7 @@ func startLocalWAV(name string, o RecordOptions) (*Recording, error) {
 		go lr.finish(err)
 	}
 
-	sess, err := hooks.open(o.Rate, max(o.Channels, 1), onSamples, onInterrupt, onError)
+	sess, err := hooks.open(o.Device, o.Rate, max(o.Channels, 1), onSamples, onInterrupt, onError)
 	if err != nil {
 		f.Close()
 		os.Remove(part)

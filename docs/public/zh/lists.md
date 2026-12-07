@@ -50,7 +50,7 @@ core.List{
 }
 ```
 
-`Row` 对每个复用的单元格只运行一次，复用到另一行时会更新 `r.Index()`，因此应在响应式函数（`ContentFunc`、`StyleFunc`、`NewMemo`）里读取 `r.Index()` 和条目 signal，而不要在构建行组件时读成静态值。空闲单元格的作用域会被挂起（park），其中的计算会等到单元格重新绑定到有效行时再运行。
+`Row` 对每个复用的单元格只运行一次，复用到另一行时会更新 `r.Index()`，因此应在响应式函数（`ContentFunc`、`StyleFunc`、`NewMemo`）里读取 `r.Index()` 和条目 signal，而不要在构建行组件时读成静态值。空闲单元格的作用域会被挂起（park），其中的计算会等到单元格重新绑定到有效行时再运行。挂起的单元格不会运行 `Cleanup`，所以行在单元格外注册的内容仍然存在：在单元格外读取 `cx.Spare()` 可得知单元格已成为备用，行加入的分组据此把它排除，直到单元格再次显示一行。
 
 `Header`、`Footer`、`Empty` 和 `Separator` 放置在列表首尾和行之间。`NumColumns` 让行并排，`Gap` 和 `ColumnGap` 设置间距，`Horizontal` 横向滚动。`StickyHeaderIndices` 把这些行固定在视口起点，直到下一行把它们推走，`StickyHeaderOffset` 让它们上方的内容保持可见。
 

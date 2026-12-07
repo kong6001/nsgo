@@ -17,7 +17,8 @@ const (
 )
 
 func (c *canvasPlayer) vertices(op *driver.DrawOp) {
-	if op.Image == nil {
+	imgSrc := c.drawing.Image(op)
+	if imgSrc == nil {
 		return
 	}
 	if draw, ok := op.ImageRect(); ok {
@@ -25,7 +26,7 @@ func (c *canvasPlayer) vertices(op *driver.DrawOp) {
 		return
 	}
 	var texture canvasmesh.Texture
-	switch src := *op.Image; {
+	switch src := *imgSrc; {
 	case src.Pixels != nil:
 		texture = canvasmesh.RGBA(src.Pixels, src.Size)
 	case src.Offscreen != nil:
@@ -38,7 +39,7 @@ func (c *canvasPlayer) vertices(op *driver.DrawOp) {
 			texture.Points = src.Size
 		}
 	default:
-		slot := c.p.w.canvasImage(src)
+		slot := c.p.canvasImage(src)
 		if slot == nil || slot.pic == nil || len(slot.pic.frames) == 0 {
 			c.waited = c.waited || (slot != nil && slot.load != nil)
 			return

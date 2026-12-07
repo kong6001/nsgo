@@ -156,8 +156,7 @@ func TestAutomationBridgeRefusesStrangers(t *testing.T) {
 
 func TestAutomationRelaysToTheApp(t *testing.T) {
 	h := startHub(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	app := fakeApp(ctx, t, h, func(r automation.Request) automation.Answer {
 		return automation.Reply(r.ID, automation.WindowsResult{Windows: []automation.Window{{ID: 1, Title: r.Method}}}, nil)
 	})
@@ -194,8 +193,7 @@ func TestAutomationAnswersReachTheAutomationAlone(t *testing.T) {
 	h.srv.mu.Lock()
 	h.srv.pages[page] = true
 	h.srv.mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	requests := make(chan automation.Request, 1)
 	app := fakeApp(ctx, t, h, func(r automation.Request) automation.Answer {
 		requests <- r
@@ -233,8 +231,7 @@ func TestAutomationAnswerOverTheLimitFails(t *testing.T) {
 	maxAnswer = 1 << 10
 	t.Cleanup(func() { maxAnswer = limit })
 	h := startHub(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	app := fakeApp(ctx, t, h, func(r automation.Request) automation.Answer {
 		return automation.Reply(r.ID, automation.SnapshotResult{Text: strings.Repeat("x", 2<<10)}, nil)
 	})
@@ -717,6 +714,39 @@ func TestAutomationSupportedTargets(t *testing.T) {
 	for _, tc := range cases {
 		if got := automationSupported(tc.target, tc.hostOS); got != tc.want {
 			t.Errorf("automationSupported(%q, %q) = %v, want %v", tc.target, tc.hostOS, got, tc.want)
+		}
+	}
+}
+
+func TestCheckTargetSupportsAutomation(t *testing.T) {
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"macos_arm64", true},
+		{"macos_x64", true},
+		{"macos_universal", true},
+		{"windows_arm64", true},
+		{"windows_x64", true},
+		{"linux_arm64", true},
+		{"linux_x64", true},
+		{"web", true},
+		{"android_arm64", true},
+		{"android_x64", true},
+		{"ios", true},
+		{"tvos", true},
+		{"watchos", true},
+		{"ios_simulator", true},
+		{"tvos_simulator", true},
+		{"watchos_simulator", true},
+		{"miniprogram_wechat", true},
+		{"miniprogram_alipay", true},
+		{"tui", false},
+		{"harmonyos", false},
+	}
+	for _, tc := range cases {
+		if got := targetSupportsAutomation(tc.target); got != tc.want {
+			t.Errorf("targetSupportsAutomation(%q) = %v, want %v", tc.target, got, tc.want)
 		}
 	}
 }

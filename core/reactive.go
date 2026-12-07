@@ -28,6 +28,7 @@ import (
 // Go has no goroutine-local state, so cx is how code finds its graph.
 // While the graph runs code, reactive primitives (Effect, Memo, Cleanup, AfterFunc, Context, Child, Key.Provide and event registrations) belong to the innermost running owner, whichever cx the code captured, so closures inside an Effect clean up when the Effect runs again; use Scope.Run to switch the running owner when calling those from another handler. Explicit-lifetime resources and surfaces (OpenWindow, OpenPanel, NewTray, OpenOverlay, NewAudioPlayer, LoadSound, NewHolder and Post) instead belong to cx itself, so passing a longer-lived scope such as the app's from an OnPress handler keeps them alive after the button's scope goes.
 type Scope struct {
+	scopeCausal
 	rt       *runtime
 	parent   *Scope
 	first    *Scope // owned scopes, oldest first
@@ -49,7 +50,7 @@ type Scope struct {
 	surf *Tree
 	// park, set on a list cell's scope, holds back what runs under it while the cell is spare.
 	park     *parking
-	disposed bool
+	disposed atomic.Bool
 }
 
 // parking holds back the computations under a list cell's scope while the cell is spare, as its index may name a row that is gone or another row's, and runs them when the cell shows a row again: its effects, and its memos read from outside it, for their readers. guard, the list's computation that frees and binds its cells, is brought up to date before anything under the scope runs, so a row's binding never runs with an index its list has not settled.
@@ -57,6 +58,8 @@ type parking struct {
 	guard    *computation
 	parked   bool
 	deferred []*computation
+	// spare is parked for readers outside the cell (Scope.Spare).
+	spare *Signal[bool]
 }
 
 // park holds back what runs under p's scope.
@@ -74,7 +77,7 @@ func (rt *runtime) unpark(p *parking) {
 		rt.parked--
 	}
 	for _, c := range p.deferred {
-		if !c.disposed && c.state != clean {
+		if !c.Disposed() && c.state != clean {
 			rt.enqueue(c)
 		}
 	}
@@ -124,9 +127,12 @@ type RootOptions struct {
 	// it until its root is disposed.
 	Host *Host
 	// Windows, set where the platform opens windows, are the main
-	// window's options (SetMainView): the first tree is then the app's
-	// own surface, which shows no view.
+	// window's options (SetMainView). Unless PlatformMain is set, the
+	// first tree is then the app's own surface, which shows no view.
 	Windows *WindowOptions
+	// PlatformMain says the first tree already has a visible window. It
+	// is the main window, and OpenWindow and OpenPanel open others beside it.
+	PlatformMain bool
 	// HotKeys, set where the platform registers global shortcuts but opens no windows, sends RegisterHotKey's shortcuts to the first tree, as a platform that opens windows has them sent to the app's own surface. The platform answers each with EventHotKeyState; elsewhere RegisterHotKey's handles are unsupported at once.
 	HotKeys bool
 	// Tray is set where the platform supports app-level tray icons without
@@ -141,7 +147,7 @@ func NewRoot(opts RootOptions) *Scope {
 	}
 	rt := &runtime{graphOwner: newGraphOwner(opts.CheckCommits), post: opts.Post, clock: opts.Clock, report: opts.Report, checkCommits: opts.CheckCommits,
 		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, gameServices: opts.GameServices, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, userDir: opts.UserDir,
-		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher}
+		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher}
 	rt.root = &Scope{rt: rt}
 	if devtools.Enabled {
 		rt.dev = newDevState()
@@ -157,15 +163,20 @@ const maxRuns = 1_000_000
 
 type runtime struct {
 	graphOwner
-	workObserved bool
-	activeWork   *workObserver
-	automation   automationToolRegistry
-	aborted      bool // fault recovery must never schedule another computation
-	checkCommits bool
-	classCache   parseCache[classSource, *classList]
-	templates    parseCache[GridTracks, *gridTemplate]
-	reported     parseCache[string, bool]
-	tokenSets    uint64 // the host token sets given so far, which number them
+	causalState
+	workObserved   bool
+	activeWork     *workObserver
+	automation     automationToolRegistry
+	aborted        bool // fault recovery must never schedule another computation
+	checkCommits   bool
+	classCache     parseCache[classSource, *classList]
+	templates      parseCache[GridTracks, *gridTemplate]
+	reported       parseCache[string, bool]
+	styles         styleIntern
+	layoutStyles   layoutStyleIntern
+	viewStyles     parseCache[driver.ViewStyle, *driver.ViewStyle]
+	textFieldCache parseCache[textFields, *textFields]
+	tokenSets      uint64 // the host token sets given so far, which number them
 
 	owner    *Scope       // the owner of what running code creates
 	observer *computation // the computation reads subscribe
@@ -254,11 +265,12 @@ type runtime struct {
 	// windows are the main window's options where the platform opens
 	// windows (RootOptions.Windows); surfaces the trees of the windows,
 	// panels and tray views opened, keyed those opened with a key.
-	windows   *WindowOptions
-	tray      bool
-	surfaces  []*Tree
-	surfaceID uint32
-	keyed     map[string]*Window
+	windows      *WindowOptions
+	platformMain bool
+	tray         bool
+	surfaces     []*Tree
+	surfaceID    uint32
+	keyed        map[string]*Window
 	// globalKeys are the bindings made with KeyOptions.AllSurfaces, which every tree opened takes.
 	globalKeys []*globalKey
 	// menuBar is the tree that set the application menu last, whose menu macOS's menu bar shows (menuHasKey).
@@ -266,10 +278,10 @@ type runtime struct {
 	menuOrder uint64
 	// overlay is the overlay over other apps opened last (OpenOverlay).
 	overlay *Window
-	// shutdown says when the app ends; main is its main window, ownMain
-	// the one SetMainView opened to show mainView.
+	// shutdown says when the app ends; main is its main window, ownMain the one SetMainView opened to show mainView, and mainFrame the frame SetMainWindowFrame gave it.
 	shutdown      ShutdownMode
 	main, ownMain *Window
+	mainFrame     WindowFrame
 	mainView      *Signal[func(cx *Scope) Node]
 	// rootView is what the first tree mounted, which a platform's further scenes show when the app set no main view (openScene).
 	rootView func(cx *Scope) Node
@@ -294,6 +306,8 @@ type runtime struct {
 	subtreeAppearance bool
 	// confined is set once a scope is confined (Scope.Confine), as apps without one skip finding its frames and its owners (confinement).
 	confined bool
+	// devKeep holds per-graph dev-restart state counters in nsgodev builds (empty in release builds).
+	devKeep devKeepState
 }
 
 // tree is the tree of the surface cx is in: its window's, or the
@@ -319,8 +333,8 @@ func (cx *Scope) adopt(child *Scope) {
 	if child.surf == nil {
 		child.surf = cx.surf
 	}
-	if cx.disposed {
-		child.disposed = true
+	if cx.Disposed() {
+		child.disposed.Store(true)
 		return
 	}
 	child.prev = cx.last
@@ -343,7 +357,7 @@ func (cx *Scope) Child() *Scope {
 // cancels its Context.
 func (cx *Scope) Dispose() {
 	cx.rt.check()
-	if cx.disposed {
+	if cx.Disposed() {
 		return
 	}
 	rt := cx.rt
@@ -354,8 +368,10 @@ func (cx *Scope) Dispose() {
 			rt.flush()
 		}
 	}()
+	disp := rt.beginExplicitDisposal(cx)
 	cx.disposeOwned()
-	cx.disposed = true
+	rt.endDisposal(disp)
+	cx.disposed.Store(true)
 	if rt.dev != nil {
 		rt.dev.forget(cx)
 	}
@@ -392,8 +408,10 @@ func (cx *Scope) Abort() {
 	cx.Dispose()
 }
 
-// Disposed reports whether the scope has been disposed.
-func (cx *Scope) Disposed() bool { return cx.disposed }
+// Disposed reports whether the scope has been disposed. It is safe to
+// call from any goroutine. Use Post to run graph work only if the scope
+// is still live when the work runs.
+func (cx *Scope) Disposed() bool { return cx.disposed.Load() }
 
 // HasTree reports whether the scope belongs to a view tree.
 func (cx *Scope) HasTree() bool { return cx.tree() != nil }
@@ -409,13 +427,13 @@ func (cx *Scope) disposeOwned() {
 	cx.first, cx.last = nil, nil
 	// Cleanups registered while these run join cx.cleanups past the end and are dropped with it, as they always were; a removal compacts into a new array, so this one stays as it is.
 	cs := cx.cleanups
-	for i := len(cs) - 1; i >= 0; i-- {
-		c := cs[i]
+	for _, c := range slices.Backward(cs) {
 		if c == nil || c.fn == nil {
 			continue
 		}
 		fn := c.fn
 		c.fn, c.owner = nil, nil
+		cx.rt.noteCleanupRan(c)
 		cx.rt.guard(cx, fn)
 	}
 	cx.cleanups = nil
@@ -430,8 +448,10 @@ func (cx *Scope) disposeOwned() {
 }
 
 func (cx *Scope) disposeDetached() {
+	disp := cx.rt.beginCascadeDisposal(cx)
 	cx.disposeOwned()
-	cx.disposed = true
+	cx.rt.endDisposal(disp)
+	cx.disposed.Store(true)
 	if cx.rt != nil && cx.rt.dev != nil {
 		cx.rt.dev.forget(cx)
 	}
@@ -441,11 +461,14 @@ func (cx *Scope) disposeDetached() {
 }
 
 // Cleanup registers fn to run when the current owner is disposed or runs again, last registered first, as testing.T.Cleanup does. Readers of what fn writes run once the disposal, or the owner's new run, is over, never against a half-disposed tree.
-func (cx *Scope) Cleanup(fn func()) { cx.current().addCleanup(fn) }
+func (cx *Scope) Cleanup(fn func()) {
+	o := cx.current()
+	o.annotateCleanup(o.addCleanup(fn), "cleanup")
+}
 
 // addCleanup registers fn on o, or runs it at once if o is disposed, in which case it returns nil.
 func (o *Scope) addCleanup(fn func()) *cleanup {
-	if o.disposed {
+	if o.Disposed() {
 		o.rt.guard(o, fn)
 		return nil
 	}
@@ -456,6 +479,7 @@ func (o *Scope) addCleanup(fn func()) *cleanup {
 
 // cleanup is one function registered on an owner, which runs it as the owner is disposed or runs again.
 type cleanup struct {
+	cleanupCausal
 	owner *Scope
 	fn    func()
 }
@@ -489,7 +513,9 @@ func (c *cleanup) remove() {
 
 func init() {
 	driver.ScopeCleanup = func(scope any, fn func()) func() {
-		c := scope.(*Scope).current().addCleanup(fn)
+		o := scope.(*Scope).current()
+		c := o.addCleanup(fn)
+		o.annotateCleanup(c, "cleanup")
 		if c == nil {
 			return func() {}
 		}
@@ -508,7 +534,7 @@ func (o *Scope) context() context.Context {
 			parent = o.parent.context()
 		}
 		o.ctx, o.cancel = context.WithCancel(parent)
-		if o.disposed {
+		if o.Disposed() {
 			o.cancel()
 		}
 	}
@@ -524,7 +550,7 @@ func (cx *Scope) Post(fn func()) {
 		panic("core: Post needs a host: start the scope's graph with an engine or a test driver")
 	}
 	rt.post(func() {
-		if !o.disposed {
+		if !o.Disposed() {
 			rt.run(o, fn)
 		}
 	})
@@ -597,7 +623,7 @@ func (o *Scope) stopTimers() {
 func (cx *Scope) AfterFunc(d time.Duration, fn func()) (stop func() bool) {
 	o := cx.current()
 	t := &afterTimer{owner: o, fn: fn}
-	if o.disposed {
+	if o.Disposed() {
 		// As a cleanup registered on a disposed owner runs at once, the timer is stopped before it starts.
 		t.done.Store(true)
 		t.fn = nil
@@ -733,7 +759,7 @@ func (rt *runtime) fail(o *Scope, r any) {
 // raise sends err to the nearest Catch above o, or to the host's Report without one.
 func (rt *runtime) raise(o *Scope, err error) {
 	for s := o; s != nil; s = s.parent {
-		if s.catch != nil && !s.disposed {
+		if s.catch != nil && !s.Disposed() {
 			s.catch(err)
 			return
 		}
@@ -798,6 +824,7 @@ type source interface {
 }
 
 type computation struct {
+	compCausal
 	Scope
 	fn     func() (changed bool)
 	effect func() // an effect's, which changes nothing it is read for, in place of fn
@@ -818,6 +845,7 @@ func newComputation(owner *Scope, kind compKind, fn func() bool) *computation {
 	if c.rt.dev != nil {
 		c.rt.dev.computation(c)
 	}
+	c.rt.noteNewComputation(c)
 	return c
 }
 
@@ -830,7 +858,11 @@ func (c *computation) unlink() {
 }
 
 func (c *computation) mark(s compState) {
-	if c.state >= s || c.disposed {
+	if c.Disposed() {
+		return
+	}
+	c.rt.noteMarked(c)
+	if c.state >= s {
 		return
 	}
 	wasClean := c.state == clean
@@ -849,7 +881,7 @@ func (c *computation) mark(s compState) {
 
 // update recomputes c if a source really changed.
 func (c *computation) update() {
-	if c.disposed {
+	if c.Disposed() {
 		return
 	}
 	if c.state == check {
@@ -874,6 +906,24 @@ func (c *computation) update() {
 		return
 	}
 	c.state = clean
+	c.clearPendingCause()
+}
+
+// Spare reports whether the scope is in a List's spare cell, which shows
+// no row since its row left the list or its window and waits to show
+// another. What runs in the cell waits meanwhile, and its Cleanups do not
+// run, so what the content registered outside it, such as an item of a
+// group around the list, stays; that group reads Spare to leave the item
+// out until the cell shows a row again. Content in the cell never sees
+// true, as it runs only once the cell shows a row. Tracked.
+func (cx *Scope) Spare() bool {
+	spare := false
+	for s := cx; s != nil; s = s.parent {
+		if s.park != nil && s.park.spare != nil && s.park.spare.Get() {
+			spare = true
+		}
+	}
+	return spare
 }
 
 // heldBack returns the parking of s or the nearest owner above it that is parked, or nil.
@@ -901,6 +951,7 @@ func (c *computation) run() {
 		began = time.Now()
 	}
 	rt := c.rt
+	runTok := rt.beginCompRun(c)
 	// The batch covers the disposal too, so a cleanup's write runs nothing before c has run again.
 	rt.batch++
 	end := c.Scope.BeginWork()
@@ -911,7 +962,9 @@ func (c *computation) run() {
 			}
 		}()
 	}
+	disp := rt.beginRerunDisposal(c)
 	c.disposeOwned()
+	rt.endDisposal(disp)
 	c.unlink()
 	c.state = clean
 	prevOwner, prevObs := rt.owner, rt.observer
@@ -932,12 +985,15 @@ func (c *computation) run() {
 	if rt.dev != nil {
 		rt.dev.ran(c, time.Since(began))
 	}
+	rt.endCompRun(c, runTok)
 	rt.batch--
 	rt.owner, rt.observer = prevOwner, prevObs
 	if changed && c.subs != nil {
+		memoTok := rt.beginMemoNotify(runTok)
 		for _, r := range c.subs.list {
 			r.c.mark(dirty)
 		}
+		rt.endMemoNotify(memoTok)
 	}
 	rt.maybeFlush()
 }
@@ -1015,14 +1071,13 @@ func (c *computation) runTop() {
 			path = append(path, s)
 		}
 	}
-	for i := len(path) - 1; i >= 0; i-- {
-		s := path[i]
+	for _, s := range slices.Backward(path) {
 		if p := s.park; p != nil {
 			if p.guard != nil && p.guard.state != clean {
 				p.guard.update()
 			}
 			if p.parked {
-				if !c.disposed && c.state != clean {
+				if !c.Disposed() && c.state != clean {
 					p.deferred = append(p.deferred, c)
 				}
 				return
@@ -1071,7 +1126,7 @@ func (s *subscribers) remove(i int) {
 func (rt *runtime) track(src source, subs *subscribers) {
 	c := rt.observer
 	// A disposed computation never runs again, so nothing would take out a link it made (#997).
-	if c == nil || c.disposed {
+	if c == nil || c.Disposed() {
 		return
 	}
 	for _, s := range c.sources {
@@ -1085,6 +1140,7 @@ func (rt *runtime) track(src source, subs *subscribers) {
 
 // Signal is a value computations subscribe to by reading it.
 type Signal[T any] struct {
+	signalCausal
 	rt    *runtime
 	value T
 	equal func(a, b T) bool
@@ -1133,10 +1189,12 @@ func (s *Signal[T]) Set(v T) {
 	if driver.TraceCauses {
 		rt.noteWrite()
 	}
+	writeTok := rt.beginSignalWrite(&s.signalCausal)
 	rt.batch++
 	for _, r := range s.subs.list {
 		r.c.mark(dirty)
 	}
+	rt.endSignalWrite(writeTok)
 	rt.batch--
 	rt.maybeFlush()
 }

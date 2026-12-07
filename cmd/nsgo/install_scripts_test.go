@@ -54,7 +54,7 @@ func TestInstallScriptsEscapeTagPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range strings.Fields(string(requests)) {
+	for raw := range strings.FieldsSeq(string(requests)) {
 		u, err := url.Parse(raw)
 		if err != nil || u.Fragment != "" || !strings.HasPrefix(u.EscapedPath(), "/fixture/example/releases/download/releases%2F%23v1.2.3/") {
 			t.Errorf("download URL lost part of its release tag: %q (%v)", raw, err)

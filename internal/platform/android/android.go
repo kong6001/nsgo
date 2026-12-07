@@ -150,6 +150,8 @@ const (
 	msgAudioOutputReport = 37
 	// msgCaptureReply is a capture result answering ItemCapture: surface, count, error and PNG (capture.go, SurfaceCapture.java).
 	msgCaptureReply = 39
+	// msgDataSyncReport is what the runtime's DataSyncService reports for mobile.StartDataSync, JSON (driver.ReportDataSync).
+	msgDataSyncReport = 43
 )
 
 // Extended Go-to-Java message kinds, the sub-kind byte of a msgExtended message, kept in sync with Protocol.java's EXT_* constants (TestJavaExtendedKindsMatchGo). Each is extName = n, with n from 1 up: 0 is never a kind, so a msgExtended message whose sub-kind was left out is refused rather than read as one.
@@ -174,6 +176,8 @@ const (
 	extPlayUpdate = 13
 	// extCloudStorage is a JSON command for package cloud to the runtime's Play Games Saved Games bridge (CloudStorage.java), from driver.SendCloudStorage, answered by msgCloudStorageReport.
 	extCloudStorage = 14
+	// extDataSync carries a process-wide dataSync foreground service command as JSON, which NsgoEngine hands to DataSyncService, answered by msgDataSyncReport.
+	extDataSync = 15
 	// extDownload carries a process-wide background download command as JSON, which NsgoEngine hands to BackgroundDownloadService.
 	extDownload = 5
 	// extGPUFrame submits an off-commit 3D GPU frame to GpuView.java, gpu.go's encoding.
@@ -210,6 +214,7 @@ type surface struct {
 	textRPC   *textRPC
 	engine    *engine.Engine
 	started   chan struct{}      // closed once engine is set
+	envMu     sync.Mutex         // guards env, which the battery watcher also reads
 	env       driver.Environment // the last reported, on the reader goroutine
 	// omu guards overlays, the overlays over other apps the app opened, by their surface IDs (overlay.go).
 	omu      sync.Mutex
@@ -232,6 +237,12 @@ type surface struct {
 	videoPiP atomic.Bool
 	// folderHandles is set once the runtime's environment says it keeps opened document descriptors across folder reads (capFolderHandles).
 	folderHandles atomic.Bool
+	// folderPersist is set once the runtime's environment says it supports persistent directory grants (capFolderPersist).
+	folderPersist atomic.Bool
+	// fetchNoRedirect is set once the runtime's environment says Downloads.java honors fetchNoRedirect (capFetchNoRedirect).
+	fetchNoRedirect atomic.Bool
+	// dataSync is set once the runtime's environment says it reads extDataSync and runs DataSyncService (capDataSync).
+	dataSync atomic.Bool
 	// perf measures the surface when an app or test asks (-fps).
 	perf *performance
 
@@ -321,7 +332,7 @@ func connect(opts Options) *surface {
 	s.textRPC = newTextRPC(func(payload []byte, deadline time.Time) error {
 		s.bulk.priority.Lock()
 		defer s.bulk.priority.Unlock()
-		return s.sendBefore(msgTextRequest, deadline, func(w *writer) { w.buf = append(w.buf, payload...) })
+		return s.sendRawBefore(msgTextRequest, deadline, payload)
 	})
 	if !hostRuntime {
 		useDNS()
@@ -383,6 +394,16 @@ func connect(opts Options) *surface {
 			driver.ReportCloudStorage(cloudStorageUnavailable(msg))
 		}
 	})
+	driver.ConnectDataSync(func(msg []byte) error {
+		if !s.dataSync.Load() {
+			return driver.ErrDataSyncUnavailable
+		}
+		err := s.sendExtended(extDataSync, func(w *writer) { w.buf = append(w.buf, msg...) })
+		if errors.Is(err, errNoExtendedMessages) {
+			return driver.ErrDataSyncUnavailable
+		}
+		return err
+	})
 	return s
 }
 
@@ -390,10 +411,13 @@ func connect(opts Options) *surface {
 // host's app is the test's: the runtime's size goes to test, and the
 // test starts the engine.
 func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
+	stopBattery := watchBattery(s.batteryChanged)
+	defer stopBattery()
 	in := bufio.NewReader(s.in)
 	bulk := bulkReader{accept: func(kind byte) bool { return kind == msgFolderReply || kind == msgFetched }}
+	var readScratch []byte
 	for {
-		kind, payload, err := readMessage(in)
+		kind, payload, err := readMessageInto(in, &readScratch)
 		if err == nil && kind == msgBulkReply {
 			if len(payload) == 0 {
 				s.bulkReady.Store(true)
@@ -409,12 +433,17 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 		}
 		if err != nil {
 			// The runtime is gone, and the app with it.
+			stopBattery()
 			s.textRPC.close()
 			s.assets.close()
 			s.closeAudioOutputs()
 			s.out.Close()
-			if s.engine != nil {
-				s.engine.Close()
+			s.envMu.Lock()
+			eng := s.engine
+			s.engine = nil
+			s.envMu.Unlock()
+			if eng != nil {
+				eng.Close()
 			}
 			if cr := canvasReqs.Load(); cr != nil {
 				cr.closeAll(&s.canvasRequests)
@@ -451,14 +480,23 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.perfFrame(&r)
 		case msgResize:
 			size, g, env := readResize(&r)
+			if env != nil {
+				env.Battery = readBattery()
+			}
+			s.envMu.Lock()
 			if env == nil || env.Equal(s.env) {
-				s.engine.Resize(size, g)
+				eng := s.engine
+				s.envMu.Unlock()
+				eng.Resize(size, g)
 				break
 			}
 			// The environment that changed with the size, as a rotation's safe area, goes with it.
 			s.env = *env
 			s.ratio.Store(math.Float32bits(env.PixelRatio))
-			s.engine.ResizeWithEnvironment(size, g, *env)
+			if s.engine != nil {
+				s.engine.ResizeWithEnvironment(size, g, *env)
+			}
+			s.envMu.Unlock()
 		case msgEvent:
 			from, ev, data := readEvent(&r)
 			if ev.Kind == driver.EventNative {
@@ -545,18 +583,23 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.captures.Store(fourth&capCapture != 0)
 			s.videoPiP.Store(fourth&capVideoPiP != 0)
 			s.folderHandles.Store(fourth&capFolderHandles != 0)
+			s.folderPersist.Store(fourth&capFolderPersist != 0)
+			s.fetchNoRedirect.Store(fourth&capFetchNoRedirect != 0)
+			s.dataSync.Store(fourth&capDataSync != 0)
 			// The bulk hello waits for the first environment, which says whether the runtime reads extended messages: one that does not keeps both sides on complete messages (errNoExtendedMessages).
 			if s.extendedMessages.Load() && s.bulkHello.CompareAndSwap(false, true) {
 				_ = s.sendExtended(extBulk, func(*writer) {})
 			}
-			if env.Equal(s.env) {
-				break
+			env.Battery = readBattery()
+			s.envMu.Lock()
+			if !env.Equal(s.env) {
+				s.env = env
+				s.ratio.Store(math.Float32bits(env.PixelRatio))
+				if s.engine != nil {
+					s.engine.SetEnvironment(env)
+				}
 			}
-			s.env = env
-			s.ratio.Store(math.Float32bits(env.PixelRatio))
-			if s.engine != nil {
-				s.engine.SetEnvironment(env)
-			}
+			s.envMu.Unlock()
 		case msgSurface:
 			s.surfaceReport(&r)
 		case msgFolderReply:
@@ -620,6 +663,8 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.audioOutputReport(&r)
 		case msgCloudStorageReport:
 			driver.ReportCloudStorage(slices.Clone(payload))
+		case msgDataSyncReport:
+			driver.ReportDataSync(slices.Clone(payload))
 		case msgDNS:
 			servers := make([]string, r.u32())
 			for i := range servers {
@@ -644,7 +689,10 @@ func init() {
 
 // startEngine starts app's engine at size with the fold geometry g measured at it; test, when set, is what a test host opens it with.
 func (s *surface) startEngine(app engine.App, size driver.Size, g driver.Geometry, opts Options, test *testOpen) {
-	eopts := engine.Options{Updater: updateConfig.State(false), Size: size, Geometry: g, Environment: s.env, Appearance: opts.Appearance, Host: s.hostOptions(),
+	s.envMu.Lock()
+	initialEnv := s.env
+	s.envMu.Unlock()
+	eopts := engine.Options{Updater: updateConfig.State(false), Size: size, Geometry: g, Environment: initialEnv, Appearance: opts.Appearance, Host: s.hostOptions(),
 		Secrets: keystore{s}, ReadAsset: s.readAsset}
 	eopts.SetDirs(engine.AppDirs(""))
 	if test != nil {
@@ -661,9 +709,16 @@ func (s *surface) startEngine(app engine.App, size driver.Size, g driver.Geometr
 		s.send(msgPerfPanel, func(w *writer) { w.flags(s.perf.showPanel) })
 	}
 	imageload.HTTP = s.httpGet
+	imageload.HTTPNoRedirect = s.httpGetNoRedirect
 	imageload.HTTPToFile = s.httpGetToFile
 	imageload.UseDiskCache(eopts.CacheDir)
-	s.engine = engine.Start(s, app, eopts)
+	eng := engine.Start(s, app, eopts)
+	s.envMu.Lock()
+	s.engine = eng
+	if !s.env.Equal(initialEnv) {
+		eng.SetEnvironment(s.env)
+	}
+	s.envMu.Unlock()
 	close(s.started)
 }
 
@@ -682,7 +737,7 @@ type testOpen struct {
 // bytes or "error" and why for one Java could not give, or "uri" lines of
 // a file's file: URL.
 func readClipboard(ev *driver.Event, data string) {
-	for _, line := range strings.Split(data, "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		kind, rest, _ := strings.Cut(line, "\t")
 		switch kind {
 		case "uri":
@@ -719,7 +774,7 @@ func readSpeak(ev driver.Event, data string) *driver.SpeakEvent {
 // last changed in milliseconds and the bytes in base64.
 func readPicked(data string) []driver.PickedFile {
 	var files []driver.PickedFile
-	for _, line := range strings.Split(data, "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		f := strings.Split(line, "\t")
 		if len(f) != 6 {
 			continue
@@ -743,7 +798,7 @@ func readPicked(data string) []driver.PickedFile {
 // line: the name, the MIME type and the path of the copy Java made.
 func readFiles(data string) []driver.File {
 	var files []driver.File
-	for _, line := range strings.Split(data, "\n") {
+	for line := range strings.SplitSeq(data, "\n") {
 		if f := strings.Split(line, "\t"); len(f) == 3 {
 			files = append(files, driver.File{Name: f[0], MIME: f[1], Path: f[2], Temporary: true})
 		}
@@ -818,7 +873,7 @@ func (s *surface) unstage(save uint64) {
 // dnsServers are the DNS servers the runtime last reported.
 var dnsServers atomic.Pointer[[]string]
 
-func (s *surface) requestText(kind byte, body func(*writer)) ([]byte, bool) {
+func (s *surface) requestTextReply(kind byte, body func(*writer)) (textReply, bool) {
 	var start time.Time
 	if s.perf != nil {
 		start = time.Now()
@@ -829,9 +884,25 @@ func (s *surface) requestText(kind byte, body func(*writer)) ([]byte, bool) {
 	}
 	if reply.err != nil {
 		log.Printf("android text %s %d: %v", textOperation(kind), id, reply.err)
+		return textReply{}, false
+	}
+	return reply, true
+}
+
+func (s *surface) requestText(kind byte, body func(*writer)) ([]byte, bool) {
+	reply, ok := s.requestTextReply(kind, body)
+	if !ok {
 		return nil, false
 	}
-	return reply.data, true
+	if reply.data != nil {
+		return reply.data, true
+	}
+	if reply.inlineLen == 0 {
+		return nil, true
+	}
+	out := make([]byte, reply.inlineLen)
+	copy(out, reply.inline[:reply.inlineLen])
+	return out, true
 }
 
 func (s *surface) receiveText(r *reader) {
@@ -840,13 +911,18 @@ func (s *surface) receiveText(r *reader) {
 		return
 	}
 	id, kind, failed := r.u64(), r.byte(), r.byte()
-	reply := textReply{data: r.buf}
+	var reply textReply
 	if failed != 0 {
 		if failed == 1 && len(r.buf) >= 4 && uint32(len(r.buf)-4) == binary.BigEndian.Uint32(r.buf) {
 			reply = textReply{err: errors.New(r.str())}
 		} else {
 			reply = textReply{err: errors.New("malformed error reply")}
 		}
+	} else if len(r.buf) <= len(reply.inline) {
+		reply.inlineLen = uint8(len(r.buf))
+		copy(reply.inline[:], r.buf)
+	} else {
+		reply.data = slices.Clone(r.buf)
 	}
 	if !s.textRPC.complete(id, kind, reply) {
 		log.Printf("android text: unexpected %s reply %d", textOperation(kind), id)
@@ -865,7 +941,7 @@ func (s *surface) prepare(owner uint32, t *driver.AttributedText) preparedText {
 	for _, a := range t.Attachments {
 		p.attachments = append(p.attachments, a.Size)
 	}
-	_, p.ready = s.requestText(textPrepare, func(w *writer) {
+	_, p.ready = s.requestTextReply(textPrepare, func(w *writer) {
 		w.u32(p.id)
 		writeTextPrepare(w, t, owner)
 	})
@@ -888,11 +964,12 @@ type preparedText struct {
 // Measure asks the runtime's StaticLayout and estimates the size on failure.
 func (p preparedText) Measure(maxWidth driver.Points) driver.Size {
 	if p.ready {
-		if data, ok := p.s.requestText(textMeasure, func(w *writer) {
+		if reply, ok := p.s.requestTextReply(textMeasure, func(w *writer) {
 			w.u32(p.id)
 			w.points(maxWidth) // Auto, a NaN, does not wrap
 			w.u32(p.owner)
 		}); ok {
+			data := reply.bytes()
 			if len(data) == 8 {
 				r := reader{data}
 				return driver.Size{Width: r.points(), Height: r.points()}
@@ -916,7 +993,7 @@ func (p preparedText) Layout(size driver.Size) driver.TextLayout {
 		return l
 	}
 	l.id = p.s.ids.Add(1)
-	data, ok := p.s.requestText(textLayoutOp, func(w *writer) {
+	reply, ok := p.s.requestTextReply(textLayoutOp, func(w *writer) {
 		w.u32(p.id)
 		w.u32(l.id)
 		w.points(size.Width)
@@ -925,6 +1002,7 @@ func (p preparedText) Layout(size driver.Size) driver.TextLayout {
 	if !ok {
 		return l
 	}
+	data := reply.bytes()
 	if len(data) < 4 {
 		log.Print("android text layout: missing attachments count")
 		return l
@@ -936,20 +1014,19 @@ func (p preparedText) Layout(size driver.Size) driver.TextLayout {
 		return l
 	}
 	l.native = true
-	l.attachments = make([]attachmentBox, n)
-	l.sizes = p.attachments
-	for i := range l.attachments {
-		x, y := r.points(), r.points()
-		l.attachments[i] = attachmentBox{driver.Point{X: x, Y: y}, !math.IsNaN(float64(x))}
+	if n > 0 {
+		l.attachments = make([]attachmentBox, n)
+		l.sizes = p.attachments
+		for i := range l.attachments {
+			x, y := r.points(), r.points()
+			l.attachments[i] = attachmentBox{driver.Point{X: x, Y: y}, !math.IsNaN(float64(x))}
+		}
 	}
 	return l
 }
 
 func (p preparedText) Release() {
-	p.s.send(msgRelease, func(w *writer) {
-		w.u32(p.id)
-		w.u32(p.owner)
-	})
+	_ = p.s.sendRelease(p.id, p.owner)
 }
 
 // layoutCut lays p out with its last line's rest cut at its head or
@@ -1110,10 +1187,7 @@ type attachmentBox struct {
 // Release frees a StaticLayout that no mount batch will name.
 func (l *textLayout) Release() {
 	if l.id != 0 {
-		l.s.send(msgRelease, func(w *writer) {
-			w.u32(l.id)
-			w.u32(l.owner)
-		})
+		_ = l.s.sendRelease(l.id, l.owner)
 	}
 }
 
@@ -1181,6 +1255,8 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) {
 	// Disk space and discovery use messages of their own, disk space on a worker. Android has no file manager an app can reveal in or trash through, and keeps no local network from an app at the runtime's target SDK, so Go answers that permission. A test's observer may hold the batch, so filter these items from a copy.
 	outsideBatch := func(it driver.MountItem) bool {
 		return it.Kind == driver.ItemRevealFile || it.Kind == driver.ItemTrashFile ||
+			it.Kind == driver.ItemOpenDirectory || it.Kind == driver.ItemReleaseDirectory ||
+			it.Kind == driver.ItemRenderDrawing ||
 			it.Kind == driver.ItemDiskSpace || it.Kind == driver.ItemDiscovery ||
 			it.Kind == driver.ItemPermission && it.Permission.Name == driver.PermissionLocalNetwork
 	}
@@ -1189,6 +1265,12 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) {
 			switch it.Kind {
 			case driver.ItemRevealFile, driver.ItemTrashFile:
 				s.dispatchTo(v.id, driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoFileRevealer})
+			case driver.ItemOpenDirectory:
+				s.openDirectory(v.id, it.Count, it.Value)
+			case driver.ItemReleaseDirectory:
+				s.releaseDirectory(v.id, it.Count, it.Value)
+			case driver.ItemRenderDrawing:
+				s.dispatchTo(v.id, driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 			case driver.ItemDiskSpace:
 				s.diskSpace(v.id, it.Count, it.Value)
 			case driver.ItemDiscovery:
@@ -1593,6 +1675,32 @@ func (s *surface) sendParts(kind byte, head, body []byte) error {
 	})
 }
 
+func (s *surface) sendRelease(id, owner uint32) error {
+	var payload [8]byte
+	binary.BigEndian.PutUint32(payload[0:], id)
+	binary.BigEndian.PutUint32(payload[4:], owner)
+	return s.sendRawBefore(msgRelease, time.Time{}, payload[:])
+}
+
+func (s *surface) sendRawBefore(kind byte, deadline time.Time, payload []byte) error {
+	if err := checkMessage(kind, len(payload)); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return errTextTimeout
+	}
+	buf := append(s.buf[:0], kind, 0, 0, 0, 0)
+	binary.BigEndian.PutUint32(buf[1:], uint32(len(payload)))
+	buf = append(buf, payload...)
+	_, err := s.out.Write(buf)
+	if cap(buf) <= 1<<20 {
+		s.buf = buf
+	}
+	return err
+}
+
 func (s *surface) sendBefore(kind byte, deadline time.Time, body func(w *writer)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1613,6 +1721,10 @@ func (s *surface) sendBefore(kind byte, deadline time.Time, body func(w *writer)
 }
 
 func readMessage(r *bufio.Reader) (byte, []byte, error) {
+	return readMessageInto(r, nil)
+}
+
+func readMessageInto(r *bufio.Reader, scratch *[]byte) (byte, []byte, error) {
 	var head [5]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return 0, nil, err
@@ -1621,8 +1733,9 @@ func readMessage(r *bufio.Reader) (byte, []byte, error) {
 	if head[0] == msgBulkReply && size > bulkHeader+bulkChunk {
 		return 0, nil, errBulkFrame
 	}
-	payload := make([]byte, size)
-	if _, err := io.ReadFull(r, payload); err != nil {
+	reuse := head[0] == msgTextReply || head[0] == msgFrame || head[0] == msgPerfFrame || head[0] == msgEvent
+	payload, err := readFramePayload(r, size, scratch, reuse)
+	if err != nil {
 		return 0, nil, err
 	}
 	return head[0], payload, nil
@@ -1660,6 +1773,9 @@ func encode(w *writer, b *driver.MountBatch, first bool, requests []uint32, nati
 		if kind == driver.ItemSaveFile && it.Save.Preflight {
 			kind = driver.ItemSaveFilePreflight
 		}
+		if kind == driver.ItemSaveFile && it.Save.Photo {
+			kind = driver.ItemSavePhoto
+		}
 		if kind == driver.ItemPictureInPictureCommand {
 			// Existing runtimes safely consume and ignore this native command.
 			kind = driver.ItemNativeCommand
@@ -1677,6 +1793,11 @@ func encode(w *writer, b *driver.MountBatch, first bool, requests []uint32, nati
 			writeLayoutTransition(w, it.Transition)
 		case driver.ItemMatch:
 			w.u32(uint32(it.Before))
+		case driver.ItemHistory:
+			w.flags(it.BackTaken)
+		case driver.ItemBackPreview:
+			w.u32(uint32(it.Uncovered))
+			w.u32(uint32(it.Scrim))
 		case driver.ItemViewStyle:
 			writeViewStyle(w, it.ViewStyle)
 		case driver.ItemText:
@@ -1798,9 +1919,18 @@ func encode(w *writer, b *driver.MountBatch, first bool, requests []uint32, nati
 				w.u32(0) // no program
 			}
 		case driver.ItemGPU:
-			writeGPUViewConfig(w, it.GPU)
+			if g := gpus.Load(); g != nil {
+				g.writeViewConfig(w, it.GPU)
+			} else {
+				// NsgoView.apply reads the payload whatever the enabler says: a
+				// defaulted one keeps the rest of the batch in step without
+				// referencing writeGPUViewConfig directly.
+				w.byte(0)
+				w.byte(0)
+				w.u32(1)
+			}
 		case driver.ItemSetClipboard, driver.ItemAnnounce, driver.ItemTitle, driver.ItemAccessibilityLabel,
-			driver.ItemKeepImage, driver.ItemReleaseImage:
+			driver.ItemAccessibilityFocus, driver.ItemKeepImage, driver.ItemReleaseImage:
 			w.str(it.Value)
 		case driver.ItemReadClipboard:
 			w.u32(it.Count)
@@ -1901,7 +2031,11 @@ func encode(w *writer, b *driver.MountBatch, first bool, requests []uint32, nati
 			}
 		case driver.ItemPickDirectories:
 			w.u32(it.Count)
-			w.u32(uint32(it.Directories.Limit))
+			flags := uint32(it.Directories.Limit)
+			if it.Directories.Persist {
+				flags |= pickDirPersist
+			}
+			w.u32(flags)
 		case driver.ItemSaveFile:
 			// The file Java copies to where the user chose, "" for a save
 			// that failed already, then the name and type suggested.

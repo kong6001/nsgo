@@ -51,7 +51,9 @@ core.Text{Style: core.Style{FontSize: 17, LineHeight: 24}, Spans: []core.Span{
 
 ## Fonts
 
-`FontFamily` names a family or a CSS list (`Inter, "Noto Sans SC", sans-serif`), each used for the characters those before it lack. Each family in the list takes the weight and style. On macOS and iOS a line takes its height and baseline from the faces its characters are set in, so a line set wholly in a later family takes that family's, where a browser keeps the first family's as a floor. `FontWeight`, `FontStyle`, `FontVariant`, `LineHeight`, `LineHeightMultiple`, `LetterSpacing` and `LetterSpacingEm` set the face and the spacing, and `core.FontMonospace` is the platform's fixed-pitch family.
+`FontFamily` names a family or a CSS list (`Inter, "Noto Sans SC", sans-serif`), each used for the characters those before it lack. Each family in the list takes the weight and style. On macOS and iOS a line takes its height and baseline from the faces its characters are set in, so a line set wholly in a later family takes that family's, where a browser keeps the first family's as a floor. `FontWeight`, `FontStyle`, `FontVariant`, `FontAxes`, `FontFeatures`, `LineHeight`, `LineHeightMultiple`, `LetterSpacing` and `LetterSpacingEm` set the face and the spacing, and `core.FontMonospace` is the platform's fixed-pitch family.
+
+Set `FontAxes` on `core.Style` (or `Axes` on `core.Font`) to pick variable font axis coordinates by four-letter OpenType tag (`"wdth"`, `"opsz"`, `"slnt"`, or a custom axis), and `FontFeatures` (or `Features` on `core.Font`) to enable, disable (`0`) or pick alternates for arbitrary OpenType feature tags (`"ss01"`, `"zero"`, `"liga"`, `"cv01"`, `"frac"`). `FontVariant` remains a shorthand for small capitals and figure forms; an explicit `Features` entry for the same tag overrides it, and a non-nil empty map clears inherited axes or features.
 
 `Language` is the text's BCP 47 tag, inherited like the fields above on texts, spans and inputs. Han characters are drawn in its forms, so `直` set in `ja` takes its Japanese form even where the system prefers Chinese, and Korean (`ko`) breaks lines between words as CSS's `word-break: keep-all` does. Text and inputs that set none are in the language the app shows and follow it when it changes. Set it on a view for a subtree, or on a `Span` for one run:
 
@@ -93,32 +95,15 @@ textview.TextView{
 }
 ```
 
-Formulas (`$…$`, `$$…$$`) show their TeX until the app passes `RenderMath: formula.RenderMath` from `base/formula`, which typesets them in the size and color of the text around them, read aloud in the app's language and copied as TeX; it adds about 6.5 MB to a desktop app and 3 MB gzipped to a web one, its font included. `formula.View` shows a formula anywhere else, in TeX or Typst; its `OnHit` callback reports the Untie source part, nearest caret and overlapping diagnostics for formula editors. On watchOS, formulas use the same canvas path; linking them adds about 6.1 MB of executable, including the 1.4 MB font. A watch simulator run measured about 3.9 MB of retained Go heap for loading and parsing that font, including its owned byte copy. Simulator measurements establish neither a physical watch's memory limit nor its available headroom; measure those on the watch that runs the app. Text runs (`\text{}` or Typst strings) that its configured fonts cannot cover use the system fonts, including CJK and other scripts; explicit `formula.Fonts.Fallbacks` take priority.
+Formulas (`$…$`, `$$…$$`) show their TeX. To typeset them, add [NSGo Formula](https://github.com/nsgo-dev/nsgo-formula) (`github.com/nsgo-dev/nsgo-formula`) and pass its `formula.Plugin()` in the view's `Plugins`; its README also covers streaming source, copying as MathML and the platforms it runs on.
 
-For source arriving in pieces, pass `SourceFunc` to `formula.View` and set `Streaming: true`, or bind `StreamingFunc` to the app's receiving state. This hides recoverable error and placeholder ink while valid content continues to lay out. Clear the flag when receiving finishes to show any errors left. In a `TextView`, supply a `RenderMath` function returning that `formula.View` with the provided `Math.TeX` and `Math.Display`; its `StreamingFunc` can read the same receiving state.
+A `mermaid` code block shows its source. To draw it as a native diagram, add [NSGo Diagram](https://github.com/nsgo-dev/nsgo-diagram) (`github.com/nsgo-dev/nsgo-diagram`) and pass its `diagram.Plugin()` in the view's `Plugins`; its README also shows diagrams in an app's `ui` palette.
 
-Display formulas wrap at safe relations and operators to the block's width inside its padding and borders, keeping the text's font size. Resizing or changing the text size reflows the lines. Unbreakable parts still scroll sideways; inline formulas keep their natural size.
-
-A `mermaid` code block shows its source until the app passes `RenderDiagram: diagram.RenderDiagram` from `base/diagram`, which draws it as a native diagram, with limu: flowcharts, sequence, class, state and entity relationship diagrams, Gantt charts, pies, mind maps, timelines and more, in the platform's font, light or dark as the app shows. Diagram items with links open them through the app's URL service when pressed, and an item's Mermaid tooltip appears while the pointer rests over it. It lays out to the text's available width, turning a wide flowchart to run down while keeping its label size; diagrams that cannot fit still scroll sideways. A copy takes its source, and a block still streaming in shows as code until it is complete. `diagram.View` shows a diagram anywhere else and follows its container's width as it changes. Its `Icons` maps Mermaid names such as `"fa:fa-car"` to `*core.SVG` documents, including those from `icons/lucide`; absent names leave no inline gap. Image nodes load HTTP(S), file or `asset:` sources through the shared canvas image loader, fitting and centering when `constraint: "on"` is set and stretching otherwise. Mermaid filters image addresses before loading (including rejecting `data:` URLs). To supply icons in a text view, set `RenderDiagram` to a callback returning `diagram.View{Source: code.Code, Icons: icons}`.
-
-To give diagrams your `ui` palette, return a `diagram.View` with `ThemeFunc` from your `RenderDiagram` callback. The function reads colors as the canvas draws, so a palette or subtree appearance change recolors the existing view. Colors left zero keep the diagram's defaults.
-
-```go
-func drawDiagram(cx *core.Scope, code textview.CodeBlock) core.Node {
-	colors := ui.ColorsOf(cx)
-	return diagram.View{Source: code.Code, ThemeFunc: func() *diagram.Theme {
-		return &diagram.Theme{
-			Text: colors.Text(), Surface: colors.Surface(), Border: colors.Border(),
-			Line: colors.Muted(), Accent: colors.Accent(), Critical: colors.Danger(),
-		}
-	}}
-}
-// ui.TextView{Markdown: source, RenderDiagram: drawDiagram}
-```
+Any package can draw a code language the same way: a `textview.Plugin` whose `RenderCode` draws each block of its `CodeLanguage`, in any case. The view copies the drawing as its fenced source, shows a block still streaming in as code, and gives the drawing the block's width through `textview.BlockWidth(cx)`, since a drawing lays out as an attachment in unbounded space. `textview.Provide(cx, plugins...)` gives plugins to every text view below a scope, after each view's own. `PartDrawing` and `PartDrawingScroll` style the block around what plugins draw, display formulas included, and `NoDrawingScrollbar` hides its scroll bar.
 
 `textview.Parse` reads Markdown and `textview.ParseHTML` reads HTML into blocks the app can also build. `Options.Streaming` repairs a document that arrives in pieces, closing what its end leaves open and holding back a last line whose meaning the next characters decide, such as a list marker alone, so a reply never flashes markers as text, and `StreamingCaret` draws a caret at its end, for a reply written as it streams. `FadeIn` fades in each character the document gains, one after another and never far behind its arrival, so a reply arriving in bursts reads smoothly.
 
-A `textview.Search` finds text across the views that join it, through their `Search` field or `textview.ProvideSearch` above them. `SetQuery`, `Open` and `Close` drive it from a find bar, `Count` and `Selected` say where it is, and `Next` and `Previous` step through its matches in reading order. The views mark each match with `PartSearch` and the selected one with `PartSearchSelected`, for the app's styles to color, scroll it into view, and leave the user's selection alone.
+A `textview.Search` finds text across the views that join it, through their `Search` field or `textview.ProvideSearch` above them. `SetQuery`, `Open` and `Close` drive it from a find bar, `Count` and `Selected` say where it is, and `Next` and `Previous` step through its matches in reading order. The views mark each match with `PartSearch` and the selected one with `PartSearchSelected`, for the app's styles to color, scroll it into view, and leave the user's selection alone. `chat.Conversation` and `chat.FloatingConversation` open their search in a find bar on Mod+F; an app's Find button or menu item opens and closes it with the `ConversationState`'s `OpenSearch` and `CloseSearch`, which give the focus back to where it was as the bar opened, as Mod+F and Escape do.
 
 ```go
 search := textview.NewSearch(cx)

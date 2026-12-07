@@ -34,12 +34,18 @@ func check(ctx context.Context, p *project, target string, jobs int) error {
 		return err
 	}
 	defer unlock()
+	if err := checkModuleComponents(ctx, p); err != nil {
+		return err
+	}
 	s := begin("checking catalogs")
-	if err := p.prepareCatalogs(ctx, "./...", true); err != nil {
+	if err := p.prepareCatalogs(ctx, true, "./..."); err != nil {
 		s.fail()
 		return err
 	}
 	s.done("checked catalogs", "")
+	if err := checkCopies(p.Dir); err != nil {
+		return err
+	}
 	if !p.bare && !hasGo(p.Dir) {
 		return checkTSX(ctx, p)
 	}
@@ -59,11 +65,16 @@ func check(ctx context.Context, p *project, target string, jobs int) error {
 // checkHost vets p for the host and, in NSGo's own repository, the dev client.
 func checkHost(ctx context.Context, p *project, jobs int) error {
 	s := begin("vetting")
-	if err := goToolWithTags(ctx, p, nil, nil, vetArgs(jobs, "./...")...); err != nil {
+	if err := vetVariants(ctx, p, nil, nil, jobs); err != nil {
 		s.fail()
 		return err
 	}
 	s.done("vetted", "")
+	if target := hostTargetName(); target != "" {
+		for _, w := range checkLinkedModuleTargets(ctx, p, target, nil, nil) {
+			warn("%s", w)
+		}
+	}
 	// The dev client builds only into nsgo dev's builds, which take the nsgodev tag, and the automation agent with nsgoautomation, so NSGo's own repository vets them as they build them.
 	if path, err := importPathOf(p.Dir); err == nil && path == nsgoModule {
 		s = begin("vetting the dev client")
@@ -94,6 +105,16 @@ func checkHost(ctx context.Context, p *project, jobs int) error {
 			return err
 		}
 		s.done("vetted the dev client", "")
+		s = begin("checking go fix")
+		if err := goToolWithTags(ctx, p, nil, nil, fixArgs(jobs, "./...")...); err != nil {
+			s.fail()
+			return err
+		}
+		if err := goToolWithTags(ctx, p, nil, []string{"nsgodev"}, fixArgs(jobs, ".", "./internal/dev")...); err != nil {
+			s.fail()
+			return err
+		}
+		s.done("checked go fix", "")
 	}
 	return nil
 }
@@ -110,6 +131,49 @@ func vetArgs(jobs int, patterns ...string) []string {
 		args = append(args, "-p", strconv.Itoa(jobs))
 	}
 	return append(args, patterns...)
+}
+
+// fixArgs is go fix's arguments for checking modernization without modifying files, with -p jobs when jobs is above 0.
+func fixArgs(jobs int, patterns ...string) []string {
+	args := []string{"fix", "-diff"}
+	if jobs > 0 {
+		args = append(args, "-p", strconv.Itoa(jobs))
+	}
+	return append(args, patterns...)
+}
+
+// vetVariants checks the app as a local build and, if configured, as a release
+// build. A variant with no packages is a skip only when neither has packages.
+func vetVariants(ctx context.Context, p *project, env, extra []string, jobs int) error {
+	args := vetArgs(jobs, "./...")
+	base := goToolWithTags(ctx, p, env, extra, args...)
+	if len(p.Build.ReleaseTags) == 0 || ctx.Err() != nil {
+		return base
+	}
+	release := *p
+	release.buildReleaseTags = true
+	tagged := goToolWithTags(ctx, &release, env, extra, args...)
+	if ctx.Err() == nil {
+		baseEmpty := base != nil && base.Error() == emptyVetError
+		taggedEmpty := tagged != nil && tagged.Error() == emptyVetError
+		if baseEmpty && taggedEmpty {
+			return base
+		}
+		if baseEmpty {
+			base = nil
+		}
+		if taggedEmpty {
+			tagged = nil
+		}
+	}
+	if tagged == nil {
+		return base
+	}
+	tagged = fmt.Errorf("release tags: %w", tagged)
+	if base == nil {
+		return tagged
+	}
+	return errors.Join(base, tagged)
 }
 
 const emptyVetReason = "no packages match ./... under the build constraints"
@@ -135,11 +199,12 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 		path, err := importPathOf(p.Dir)
 		repository = err == nil && path == nsgoModule
 	}
-	// Each target's outcome stands at its index, so the skips and failures are reported in the targets' order whichever finishes first.
+	// Each target's outcome stands at its index, so the skips, warnings and failures are reported in the targets' order whichever finishes first.
 	type outcome struct {
 		err error
 		// why is set when the target was skipped.
-		why string
+		why      string
+		warnings []string
 	}
 	outcomes := make([]outcome, len(names))
 	slots := make(chan struct{}, max(1, min(jobs, len(names))))
@@ -170,7 +235,7 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 			}
 			s := begin("vetting for %s", name)
 			if err == nil {
-				err = goToolWithTags(ctx, p, env, targetTags(name), vetArgs(jobs, "./...")...)
+				err = vetVariants(ctx, p, env, targetTags(name), jobs)
 				if err != nil && ctx.Err() == nil && err.Error() == emptyVetError {
 					s.fail()
 					outcomes[i].why = emptyVetReason
@@ -196,17 +261,40 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 					err = fmt.Errorf("automation: %w", err)
 				}
 			}
-			if err == nil && repository && strings.HasPrefix(name, "miniprogram_") {
-				// Mini programs build their own nsgodev transport without net/http.
+			if err == nil && repository && (strings.HasPrefix(name, "miniprogram_") || strings.HasPrefix(name, "minigame_")) {
+				// Mini programs and mini games build their own nsgodev transport without net/http.
 				err = goToolWithTags(ctx, p, env, slices.Concat(targetTags(name), []string{"nsgodev"}), vetArgs(jobs, ".", "./internal/dev", "./internal/devtools", "./internal/backend")...)
 				if err != nil {
 					err = fmt.Errorf("dev client: %w", err)
+				}
+			}
+			if err == nil && repository && strings.HasPrefix(name, "minigame_") {
+				// A mini game that draws with shaders builds without nsgo_noshader, which takes the screen's WebGL code in.
+				err = goToolWithTags(ctx, p, env, minigameGPUTags, vetArgs(jobs, "./internal/platform/miniprogram/...", "./internal/platform/webgl/...")...)
+				if err != nil {
+					err = fmt.Errorf("WebGL: %w", err)
+				}
+			}
+			if err == nil && repository {
+				// Guard every checked target with go fix -diff so modernization regressions fail check.
+				err = goToolWithTags(ctx, p, env, targetTags(name), fixArgs(jobs, "./...")...)
+				if err == nil {
+					err = goToolWithTags(ctx, p, env, slices.Concat(targetTags(name), []string{"nsgotest"}), fixArgs(jobs, "./internal/platform/...")...)
+				}
+				if err != nil {
+					err = fmt.Errorf("go fix: %w", err)
 				}
 			}
 			if err != nil {
 				s.fail()
 				outcomes[i].err = fmt.Errorf("%s: %w", name, err)
 				return
+			}
+			outcomes[i].warnings = checkLinkedModuleTargets(ctx, p, name, env, targetTags(name))
+			if !repository && strings.HasPrefix(name, "miniprogram_") {
+				if use, err := shaderUse(ctx, p, env, targetTags(name)...); err == nil && use != "" {
+					outcomes[i].warnings = append(outcomes[i].warnings, name+": "+miniProgramShaderWarning(use))
+				}
 			}
 			s.done("vetted for "+name, "")
 		})
@@ -233,6 +321,9 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 			failures = append(failures, o.err)
 		default:
 			vetted = true
+			for _, w := range o.warnings {
+				warn("%s", w)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -338,7 +429,7 @@ func targetSupportsAutomation(name string) bool {
 		return true
 	}
 	switch name {
-	case "macos_arm64", "macos_x64", "macos_universal", "linux_arm64", "linux_x64", "ios", "tvos", "watchos", "ios_simulator", "tvos_simulator", "watchos_simulator":
+	case "macos_arm64", "macos_x64", "macos_universal", "windows_arm64", "windows_x64", "linux_arm64", "linux_x64", "web", "ios", "tvos", "watchos", "ios_simulator", "tvos_simulator", "watchos_simulator":
 		return true
 	}
 	return false
@@ -358,7 +449,7 @@ func vetEnv(ctx context.Context, target string) ([]string, error) {
 		return []string{"GOOS=darwin", "GOARCH=" + goArch(arch), "CGO_ENABLED=0"}, nil
 	case "windows", "linux":
 		return []string{"GOOS=" + os, "GOARCH=" + goArch(arch), "CGO_ENABLED=0"}, nil
-	case "web", "miniprogram":
+	case "web", "miniprogram", "minigame":
 		return []string{"GOOS=js", "GOARCH=wasm"}, nil
 	case "harmonyos":
 		return []string{"GOOS=js", "GOARCH=wasm"}, nil
@@ -509,11 +600,11 @@ func generateTypes(ctx context.Context, p *project) error {
 // directory of TSX alone, from a main package of typesInit the tool makes
 // in its cache.
 func generateModuleTypes(ctx context.Context, p *project) error {
-	imports := ""
+	var imports strings.Builder
 	for _, m := range tsxModules {
-		imports += "\t_ \"github.com/nsgo-dev/nsgo/tsx/" + m + "\"\n"
+		imports.WriteString("\t_ \"github.com/nsgo-dev/nsgo/tsx/" + m + "\"\n")
 	}
-	src := strings.Replace(typesInit, "import (\n", "import (\n"+imports, 1) + "\nfunc main() {}\n"
+	src := strings.Replace(typesInit, "import (\n", "import (\n"+imports.String(), 1) + "\nfunc main() {}\n"
 	pkgDir := p.cache("typesmain")
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
 		return err
@@ -557,16 +648,52 @@ func goToolWithTags(ctx context.Context, p *project, env, extra []string, args .
 		return err
 	}
 	args = append(append([]string{args[0]}, tagsArgs(tags)...), args[1:]...)
-	if args[0] == "vet" {
+	given := env
+	if args[0] == "vet" || args[0] == "fix" {
 		if slices.Contains(extra, "nsgominiprogram") {
 			env, err = miniProgramJSONEnv(ctx, p.Dir, env)
 		} else {
-			// Include test dependencies and leave package load errors to vet.
-			env, err = smallJSON(ctx, p.Dir, env, append([]string{"-e", "-test"}, args[1:]...)...)
+			// Include test dependencies and leave package load errors to vet or fix.
+			listArgs := append([]string{"-e", "-test"}, args[1:]...)
+			if args[0] == "fix" {
+				listArgs = slices.DeleteFunc(listArgs, func(a string) bool { return a == "-diff" })
+			}
+			env, err = smallJSON(ctx, p.Dir, env, listArgs...)
 		}
 		if err != nil {
 			return err
 		}
 	}
-	return goTool(ctx, p.Dir, env, args...)
+	err = goTool(ctx, p.Dir, env, args...)
+	if err != nil && args[0] == "fix" {
+		return fmt.Errorf("%w\napply it at the module's root with: %s", err, fixCommand(given, args))
+	}
+	return err
+}
+
+// fixCommand is the shell command that applies what go fix -diff args reports, in env.
+func fixCommand(env, args []string) string {
+	words := slices.Clone(env)
+	words = append(words, "go")
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-diff":
+			continue
+		case "-p":
+			i++
+			continue
+		}
+		words = append(words, args[i])
+	}
+	for i, w := range words {
+		if strings.ContainsFunc(w, unsafeInShell) {
+			words[i] = "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+// unsafeInShell reports whether r needs quoting in a POSIX shell word.
+func unsafeInShell(r rune) bool {
+	return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=./,:+@%", r)
 }

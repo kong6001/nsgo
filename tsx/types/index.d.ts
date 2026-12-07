@@ -91,6 +91,7 @@ export type LineCap = "butt" | "round" | "square";
 export type LineJoin = "miter" | "round" | "bevel";
 export type CanvasTextAlign = "start" | "end" | "left" | "right" | "center";
 export type CanvasTextBaseline = "alphabetic" | "top" | "hanging" | "middle" | "ideographic" | "bottom";
+export type CanvasTextRendering = "auto" | "optimizeSpeed" | "optimizeLegibility" | "geometricPrecision";
 /** What measureText measures of a text. */
 export interface TextMetrics { width: number; fontBoundingBoxAscent: number; fontBoundingBoxDescent: number }
 export interface CanvasPathMethods {
@@ -134,6 +135,7 @@ export interface CanvasProperties {
   fontVariantNumeric: string;
   textAlign: CanvasTextAlign;
   textBaseline: CanvasTextBaseline;
+  textRendering: CanvasTextRendering;
 }
 /** What the context does besides its paths. */
 export interface CanvasContextMethods {
@@ -420,6 +422,7 @@ export interface PurchaseOptions {
   offer?: { id: string; keyId: string; nonce: string; signature: string; timestamp: number };
 }
 export type PurchaseResult = { status: "purchased"; transaction: Transaction } | { status: "pending" } | { status: "cancelled" };
+export type RefundStatus = "success" | "cancelled";
 export interface PurchasesModule {
   /** Whether this build reaches a store: macOS, iOS and tvOS packages built with `apple.purchases`. */
   available(): Promise<boolean>;
@@ -433,6 +436,10 @@ export interface PurchasesModule {
   currentEntitlements(): Promise<Transaction[]>;
   /** Brings the user's transactions up to date, from a Restore Purchases button; false when the user declines to sign in. */
   sync(): Promise<boolean>;
+  /** Opens the store's subscription-management UI: the system sheet on iOS, or the App Store subscriptions page on macOS and tvOS. */
+  manageSubscriptions(): Promise<void>;
+  /** Begins a refund request for `transactionId`, resolving with `"success"` or `"cancelled"`. */
+  requestRefund(transactionId: string): Promise<RefundStatus>;
   /** A transaction made or changed outside `purchase`, those unfinished at launch included. Returns a function that stops listening. */
   on(event: "update", listener: (transaction: Transaction) => void): () => void;
 }

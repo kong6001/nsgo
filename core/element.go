@@ -225,6 +225,11 @@ type View struct {
 	// AccessibilityLevel is the element's level for assistive technology,
 	// from 1: a heading's among the page's, a tree item's depth.
 	AccessibilityLevel func() int
+	// AccessibilityPosition is where the element is among the rows or
+	// items around it, as a virtualized list's rows say what is not
+	// rendered: a row's index and its table's row count, an item's place
+	// among its siblings and their number.
+	AccessibilityPosition func() AccessibilityPosition
 	// Label is what assistive technology reads.
 	Label     string
 	LabelFunc func() string
@@ -232,6 +237,8 @@ type View struct {
 	LabelFor *Ref
 	// LabelledBy names the view from these visible elements, in order, ahead of Label. Without it or Label, LabelFor labels name a control in tree order. Missing, hidden, repeated and cyclic references are ignored. LabelledBy alone does not forward presses.
 	LabelledBy []*Ref
+	// DescribedBy describes the view by the text of these visible elements, in order, over AccessibilityDescription, as LabelledBy names it.
+	DescribedBy []*Ref
 	// Hint says what activating the element does, read after its label.
 	Hint     string
 	HintFunc func() string
@@ -396,6 +403,8 @@ type Span struct {
 	OnLongPress func(PressEvent)
 	// Attachment, when set, is a view in the text's lines in place of Content: laid out at its content size, it wraps with the words around it and takes its own presses. Style is then its view's style, and Style.VerticalAlign places it in its line, else the VerticalAlign of the one view Attachment makes; aligned to the baseline, the first text line inside the view supplies its baseline, and an Em canvas puts its own baseline on the line's (Canvas.Em). Content is then what copying text takes in its place, as a formula copies as its TeX, and without it a copy leaves the attachment out; screen readers read the attachment's labels instead. When a Text's SpansFunc runs again, each attachment the new spans hold again, with the same Class and Style, keeps its view, whatever text lies around it and wherever it moves among the others; only the new ones are made, and those the spans no longer hold go. An attachment is the same as the same pointer, or as an equal value of a type that compares; a Func, or a struct holding a func or a slice, as View does, is never the same, so a SpansFunc that should keep such an attachment's view gives a pointer to it, made once.
 	Attachment Node
+	// CopyItem supplies extra clipboard representations (such as application/mathml+xml and text/x-tex) when a selection copies this single attachment; Content still supplies its plain text.
+	CopyItem *ClipboardItem
 }
 
 // Input is the platform's text field, a single line unless Multiline:
@@ -531,7 +540,7 @@ func (i Input) Render(*Scope) Node { return i }
 
 func (i Input) mountIn(t *Tree, cx *Scope, parent *node) { t.mountInput(cx, parent, i) }
 
-// Scroll scrolls its children, laid out as a column (or a row when Horizontal) as long as they need. Like React Native's ScrollView, it shrinks to fit its parent (FlexShrink 1) unless its style says else; NoShrink keeps it at its requested size when its parent is short.
+// Scroll scrolls its children, laid out as a column (or a row when Horizontal) as long as they need. Along its scroll axis, it and auto-sized wrappers around it shrink to fit their container unless their style sets FlexShrink: NoShrink; NoShrink is a shorthand for that on Scroll.
 type Scroll struct {
 	// Class is Tailwind CSS classes, as View's.
 	Class      string
@@ -548,6 +557,8 @@ type Scroll struct {
 	BehaviorFunc func() ScrollBehavior
 	// ContentOffset is where it starts.
 	ContentOffset Point
+	// AnchorContent keeps what shows at the start of the viewport in place as content before it is added, removed or resized, as browsers' scroll anchoring does: after each layout it scrolls by as much as the first view showing moved, unless the app scrolled it to an offset in the same commit. It does not look inside a List or another scroll view, nor zoom.
+	AnchorContent bool
 	// EdgeEffects set the bars over its sides (View.EdgeBar) apart from
 	// the content scrolling under them (EdgeEffect).
 	EdgeEffects EdgeEffects
@@ -635,7 +646,7 @@ func (r *Ref) PointerLocked() bool {
 		return false
 	}
 	if r.n.pointerLocked == nil {
-		r.n.pointerLocked = NewSignal(r.n.owner, r.t.pointerLock != nil && r.t.pointerLock.node == r.n)
+		r.n.ownExtra().pointerLocked = NewSignal(r.n.owner, r.t.pointerLock != nil && r.t.pointerLock.node == r.n)
 	}
 	return r.n.pointerLocked.Get()
 }
@@ -681,7 +692,7 @@ func (r *Ref) ContentBox() (Bounds, bool) {
 	}
 	n := r.n
 	if n.contentBox == nil {
-		n.contentBox = NewSignal(n.owner, n.layoutContentBox())
+		n.ownExtra().contentBox = NewSignal(n.owner, n.layoutContentBox())
 	}
 	return n.contentBox.Get(), true
 }
@@ -899,7 +910,14 @@ func Src(uri string) ImageSource { return ImageSource{URI: uri} }
 
 // Overlay floats its children above everything in the nearest Modal or the surface, or a confined owner's in its frame when that is nearer (Scope.Confine), outside the flow: placed beside Anchor on Placement, or by its style's Top, Right, Bottom and Left without one. It never closes itself; the app removes it.
 type Overlay struct {
+	// Anchor's animated translations (Style.Animated.TranslateX and TranslateY,
+	// not static Transform translations or scales) and those of its ancestors
+	// are sampled when the overlay opens and on later relayouts. It does not
+	// subscribe to animation frames.
 	Anchor *Ref
+	// AnchorFunc, when set, is the anchor, again when what it returns
+	// changes: one popup shared by several triggers.
+	AnchorFunc func() *Ref
 	// AnchorContent places it against the box around what Anchor holds
 	// rather than Anchor's own: a popup's trigger, a view its column
 	// stretches around the app's element.
@@ -908,12 +926,16 @@ type Overlay struct {
 	// the bounds it returns in the surface, again when they change: an
 	// input's caret (CaretEvent.PageBounds), or a point.
 	AnchorBounds func() Bounds
-	Placement    Placement
+	// Centered centers an overlay with no anchor in its host along each
+	// axis its insets leave open, as a dialog that leaves the page usable.
+	Centered  bool
+	Placement Placement
 	// Align places the overlay along the anchor's side; centered when 0.
 	Align Align
 	// Offset is the gap to the anchor; Margin keeps the overlay off the
-	// edges of its host.
-	Offset, Margin Points
+	// edges of its host. AlignOffset moves it along the anchor's side
+	// from where Align puts it, toward the end.
+	Offset, Margin, AlignOffset Points
 	// Cover, while CoverShown holds, names a view inside the overlay to
 	// lay over the anchor, a select's selected row over its trigger: the
 	// overlay starts where the anchor does, the view centered on it, then
@@ -941,6 +963,11 @@ type Overlay struct {
 	OnCancel func()
 	// OnMouseEnter and OnMouseLeave are View's.
 	OnMouseEnter, OnMouseLeave func(MouseEvent)
+	// Focusable, OnFocus, OnBlur, OnFocusIn, OnFocusOut and OnKeyDown are View's, for a popup that takes the focus itself.
+	Focusable             func() bool
+	OnFocus, OnBlur       func()
+	OnFocusIn, OnFocusOut func()
+	OnKeyDown             func(KeyEvent) bool
 	// OnPosition reports where an anchored overlay went, again when it
 	// moves or its room changes.
 	OnPosition func(OverlayPosition)
@@ -958,7 +985,12 @@ type Overlay struct {
 	Role      Role
 	Label     string
 	LabelFunc func() string
-	TestID    string
+	// DescribedBy, AccessibilityDescription and AccessibilityElementsHidden are View's.
+	DescribedBy                  []*Ref
+	AccessibilityDescription     string
+	AccessibilityDescriptionFunc func() string
+	AccessibilityElementsHidden  func() bool
+	TestID                       string
 }
 
 // Render implements Node.
@@ -973,6 +1005,10 @@ type OverlayPosition struct {
 	Placement Placement
 	Bounds    Bounds
 	Available Size
+	// Anchor is the anchor's box in the host, and AnchorHidden reports an
+	// anchor gone, out of its host or scrolled out of sight.
+	Anchor       Bounds
+	AnchorHidden bool
 }
 
 // Placement is the side of its anchor an overlay goes on.

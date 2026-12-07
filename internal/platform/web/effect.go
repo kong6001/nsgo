@@ -62,9 +62,7 @@ func (s *surface) setEffect(v *view, sh *driver.Shader) {
 	}
 	if !s.effectStyled {
 		s.effectStyled = true
-		el := s.doc.Call("createElement", "style")
-		el.Set("textContent", effectCSS)
-		s.doc.Get("head").Call("appendChild", el)
+		pageStyle(s.doc, "nsgo-effects", effectCSS)
 	}
 	fx := v.fx
 	if fx == nil {
@@ -156,6 +154,11 @@ func (s *surface) paintPicture(pic *fxPicture, host *view, ov float64, backdrop 
 	hidden := list.Call("contains", "nsgo-fx").Bool()
 	if hidden {
 		list.Call("remove", "nsgo-fx")
+	}
+	for _, v := range s.views {
+		if v != nil && v.gpu != nil {
+			v.gpu.prepareCapture()
+		}
 	}
 	p := painter{ctx: ctx, x0: x0, y0: y0}
 	if backdrop {
@@ -318,7 +321,7 @@ func (p *painter) text(n js.Value, alpha float64) {
 			line.Get("top").Float()-p.y0+line.Get("height").Float()/2)
 	}
 	var last js.Value
-	for i := 0; i < units; i++ {
+	for i := range units {
 		rng.Call("setStart", n, i)
 		rng.Call("setEnd", n, i+1)
 		r := rng.Call("getBoundingClientRect")

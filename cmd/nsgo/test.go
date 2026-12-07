@@ -27,6 +27,7 @@ type testOptions struct {
 	bench       string        // the benchmarks to run, as go test's -bench
 	junit       string        // where to write a JUnit report
 	trace       bool          // print each step's batches and commit times
+	failfast    bool          // stop the run at the first failing test
 	activate    bool          // explicitly activate macOS's test app for keyboard input
 	target      string        // the platform to run on; headless when ""
 	screenshots string        // screenshot output directory for target runs
@@ -36,8 +37,11 @@ type testOptions struct {
 	ldflags     []string      // app linker flags -ldflags adds to nsgo.yaml's build.ldflags
 	// env are the tests' KEY=VALUE variables, on every target: a
 	// phone's tests see no others of this machine's.
-	env        []string
-	args       []string
+	env  []string
+	args []string
+	// patterns are the Go package patterns the run tests, relative to p.Dir;
+	// nil tests every package under p.Dir.
+	patterns   []string
 	jsonOutput bool // write go test's -json stream to stdout, for tools such as benchstat
 }
 
@@ -63,7 +67,7 @@ type testResult struct {
 	// Message is a skip's reason or why the tool failed a test after it ran, used in place of the output's first line.
 	Message  string
 	reported int // how much of a benchmark's Output it reported
-	// whole marks the result of one target test process, which counts in the tally whatever its name, a selected subtest's included, since no parent result is reported beside it.
+	// whole marks a result that counts in the tally whatever its name, such as one target test process's selected subtest or the failing subtest that ended a -failfast run before its parent reported.
 	whole    bool
 	children []*testResult
 }
@@ -126,6 +130,10 @@ type testRun struct {
 	label string
 	trace bool
 	out   io.Writer
+	// stop ends the current run's test processes, set when -failfast stops at the first failure.
+	stop func()
+	// stopped reports that -failfast ended the run.
+	stopped bool
 }
 
 // runTests runs the app's tests headless, or on a target, printing a line
@@ -136,6 +144,7 @@ func testFlagSet(o *testOptions) *flag.FlagSet {
 	fs.StringVar(&o.run, "run", "", "run only the tests matching this `regexp`, as go test's -run")
 	fs.DurationVar(&o.timeout, "timeout", testTimeout, "per-test timeout on a target (0 means no timeout)")
 	fs.StringVar(&o.bench, "bench", "", "run the benchmarks matching this `regexp`, as go test's -bench, and no tests unless -run names them")
+	fs.BoolVar(&o.failfast, "failfast", false, "stop the run at the first failing test")
 	fs.StringVar(&o.junit, "junit", "", "write a JUnit XML report to `file`")
 	fs.BoolVar(&o.trace, "trace", false, "print each step's mount items and commit times")
 	fs.BoolVar(&o.activate, "activate", false, "activate the test app for keyboard input (with -target macos)")
@@ -181,14 +190,43 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 			return err
 		}
 	}
-	pattern := "./..."
+	patterns := opts.patterns
+	if len(patterns) == 0 {
+		patterns = []string{"./..."}
+	}
+	if opts.target != "" {
+		if len(patterns) > 1 {
+			return errors.New("test: a target run tests one directory, not several package patterns")
+		}
+		if len(opts.patterns) == 1 {
+			targetDir := treeOf(opts.patterns[0])
+			if !filepath.IsAbs(targetDir) && p != nil && p.Dir != "" {
+				targetDir = filepath.Join(p.Dir, targetDir)
+			}
+			if p == nil || realPath(targetDir) != realPath(p.Dir) {
+				loaded, err := loadForTest(targetDir, nil)
+				if err != nil {
+					return err
+				}
+				p = loaded
+			}
+			opts.patterns = nil
+			patterns = []string{"./..."}
+		}
+	}
 	fuzz := opts.target == "" && testFuzzEnabled(opts.args)
 	if fuzz {
 		// Go only fuzzes one package. Prepare and probe only that package too.
-		pattern = "."
+		if len(patterns) > 1 {
+			return errors.New("test: -fuzz runs one package")
+		}
+		if len(opts.patterns) == 0 {
+			patterns = []string{"."}
+		}
 	}
 	p.Build.LDFlags = append(p.Build.LDFlags, opts.ldflags...)
-	if err := p.prepareCatalogs(ctx, pattern, false); err != nil {
+	// Prepare catalogs for the packages this run tests and their dependencies.
+	if err := p.prepareCatalogs(ctx, false, patterns...); err != nil {
 		return err
 	}
 	if opts.fps && !slices.Contains([]string{"macos", "windows", "linux", "ios_simulator", "web", "android"}, opts.target) {
@@ -203,10 +241,29 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 	if opts.target != "" {
 		return runTargetTests(ctx, p, opts)
 	}
+	// The parent owns go test's work directory. A fail-fast run kills the
+	// process group, so the child cannot remove its work directory. It
+	// stays under the GOTMPDIR the user chose, such as one off a noexec /tmp.
+	goEnv, err := goEnvValues(ctx, "go", p.Dir, append(os.Environ(), opts.env...), "GOTMPDIR", "GOOS", "GOARCH", "GOROOT")
+	if err != nil {
+		return err
+	}
+	workDir, err := os.MkdirTemp(goEnv["GOTMPDIR"], "nsgo-test-work-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(workDir)
 	if p.steps != nil {
 		opts.run = "^" + stepsTest + "$"
 	}
 	args := []string{"test", "-json"}
+	// The run's own variables, which js/wasm test binaries keep as nsgo runs them (wasmexec.go).
+	keep := append(slices.Clone(opts.env), "NSGO_TEST_RESOURCES=", "NSGO_TEST_TRACE=", "GOTMPDIR=")
+	execFlags, execEnv, err := wasmTestExec(goEnv, opts.args, keep)
+	if err != nil {
+		return err
+	}
+	args = append(args, execFlags...)
 	if ldflags := p.appLdflags(); ldflags != "" {
 		args = append(args, "-ldflags", ldflags)
 	}
@@ -223,6 +280,9 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 	}
 	if opts.run != "" {
 		args = append(args, "-run", opts.run)
+	}
+	if opts.failfast {
+		args = append(args, "-failfast")
 	}
 	if opts.trace {
 		// Traces print as the tests run; -v keeps go test from hiding them.
@@ -243,32 +303,39 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 	}
 	// Keep core's graph ownership checks even when the command line replaces the app's tags.
 	runTags, flags, listFlags, profile := testTagArgs(p.Dir, tags, opts.args)
-	command := func(pattern string, tags, testFlags []string) (*exec.Cmd, error) {
+	command := func(patterns []string, tags, testFlags []string) (*exec.Cmd, error) {
 		tagFlags := tagsArgs(tags)
 		// Probe the same test packages, leaving package load errors to go test's reporter.
 		list := append([]string{"-e", "-test"}, tagFlags...)
 		list = append(append(list, overlayFlags...), listFlags...)
-		env, err := smallJSON(ctx, p.Dir, opts.env, append(list, pattern)...)
+		env, err := smallJSON(ctx, p.Dir, opts.env, append(list, patterns...)...)
 		if err != nil {
 			return nil, err
 		}
 		a := append(slices.Clone(args), tagFlags...)
 		// Packages precede flags a test binary may take, including -args.
-		a = append(append(a, pattern), testFlags...)
+		a = append(append(a, patterns...), testFlags...)
 		cmd := exec.CommandContext(ctx, "go", a...)
 		cmd.Dir = p.Dir
-		cmd.Env = append(os.Environ(), env...)
+		if opts.failfast {
+			prepareTestProcess(cmd)
+			// A cancelled run, from an interrupt or a signal such as SIGTERM, ends the whole group too.
+			cmd.Cancel = func() error { return stopTestProcess(cmd) }
+			cmd.WaitDelay = 5 * time.Second
+		}
+		cmd.Env = append(append(os.Environ(), env...), execEnv...)
 		cmd.Env = append(cmd.Env, "NSGO_TEST_RESOURCES="+filepath.Join(p.Dir, resourcesDir))
 		if opts.trace {
 			cmd.Env = append(cmd.Env, "NSGO_TEST_TRACE=1")
 		}
+		cmd.Env = withEnv(cmd.Env, "GOTMPDIR", workDir)
 		return cmd, nil
 	}
 	runFlags := flags
 	if profile != "" {
 		runFlags = append([]string{"-coverprofile=" + profile}, flags...)
 	}
-	cmd, err := command(pattern, uniqueTags(append(runTags, "nsgocheck")), runFlags)
+	cmd, err := command(patterns, uniqueTags(append(runTags, "nsgocheck")), runFlags)
 	if err != nil {
 		return err
 	}
@@ -278,7 +345,7 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 	}
 	// As check does, NSGo's own repository also tests the dev client, whose files build only with nsgodev, unless the run's tags already include it; there are no automation-only dev tests. Its coverage profile goes to a file of its own, appended to the run's once both have ended, since go test would overwrite the first run's.
 	var cover, devCover string
-	if dev, ok := devClientPattern(p.Dir); ok && p.steps == nil && !slices.Contains(runTags, "nsgodev") {
+	if dev, ok := devClientPattern(p.Dir); ok && p.steps == nil && !slices.Contains(runTags, "nsgodev") && runCovers(ctx, p.Dir, opts.patterns, nsgoModule+"/internal/dev") {
 		if profile != "" {
 			f, err := os.CreateTemp("", "nsgo-dev-*.cover")
 			if err != nil {
@@ -289,7 +356,7 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 			cover, devCover = profile, f.Name()
 			flags = append([]string{"-coverprofile=" + devCover}, flags...)
 		}
-		cmd, err := command(dev, append(runTags, "nsgodev"), flags)
+		cmd, err := command([]string{dev}, append(runTags, "nsgodev"), flags)
 		if err != nil {
 			return err
 		}
@@ -302,6 +369,34 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 		}
 	}
 	return err
+}
+
+// withEnv returns env with key set to value, replacing earlier values. The
+// child must see one GOTMPDIR: the directory the parent removes.
+func withEnv(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if k, _, ok := strings.Cut(e, "="); ok && k == key {
+			continue
+		}
+		out = append(out, e)
+	}
+	return append(out, key+"="+value)
+}
+
+// runCovers reports whether the run's package patterns name importPath, which they name from dir: a run without patterns of its own tests every package.
+func runCovers(ctx context.Context, dir string, patterns []string, importPath string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	cmd := exec.CommandContext(ctx, "go", append([]string{"list", "-e", "-f", "{{.ImportPath}}"}, patterns...)...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		// go test reports a listing failure itself.
+		return false
+	}
+	return slices.Contains(strings.Fields(string(out)), importPath)
 }
 
 // devClientLabel follows the names of the dev client's packages tested with nsgodev, as go test names a test variant of a package, so the report sets them apart from the ordinary build's.
@@ -444,15 +539,72 @@ func appendCoverProfile(to, from string) error {
 	return err
 }
 
-// splitTestArgs takes the optional project directory before forwarded Go flags. flag.Parse already consumes -- when no directory precedes it.
-func splitTestArgs(rest []string) (dir string, args []string) {
-	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
-		dir, rest = rest[0], rest[1:]
+// splitTestArgs takes the project directory or the go package patterns before forwarded Go flags, and what follows them. flag.Parse already consumes -- when no pattern precedes it.
+func splitTestArgs(rest []string) (patterns []string, args []string) {
+	for len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		patterns, rest = append(patterns, rest[0]), rest[1:]
 	}
 	if len(rest) > 0 && rest[0] == "--" {
 		rest = rest[1:]
 	}
-	return dir, rest
+	return patterns, rest
+}
+
+// testEntry reports whether path names a project a run loads as its own
+// directory rather than as a Go package pattern in the current module: a TSX
+// entry, an app directory holding nsgo.yaml, or an existing directory in a
+// different Go module (or outside the current module, such as ./benchmark).
+func testEntry(path string) bool {
+	return testEntryIn(".", path)
+}
+
+func testEntryIn(cwd, path string) bool {
+	if ext := filepath.Ext(path); ext == ".tsx" || ext == ".ts" {
+		return true
+	}
+	dir := treeOf(path)
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(cwd, dir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "nsgo.yaml")); err == nil {
+		return true
+	}
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	cwdMod := moduleRoot(cwd)
+	targetMod := moduleRoot(dir)
+	if cwdMod == "" {
+		return targetMod != "" || realPath(dir) != realPath(cwd)
+	}
+	return targetMod != cwdMod
+}
+
+// moduleRoot returns the directory of the Go module containing dir, or "" when dir is in no module.
+func moduleRoot(dir string) string {
+	abs := realPath(dir)
+	for {
+		if fi, err := os.Stat(filepath.Join(abs, "go.mod")); err == nil && !fi.IsDir() {
+			return abs
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return ""
+		}
+		abs = parent
+	}
+}
+
+func realPath(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
 }
 
 // loadForTest reads the app's nsgo.yaml; a directory without one still
@@ -552,9 +704,17 @@ func reportTests(opts testOptions, runs ...testCommand) error {
 			break
 		}
 		r.label, r.builds = run.label, nil
+		r.stop = nil
+		if opts.failfast {
+			cmd := run.cmd
+			r.stop = func() { _ = stopTestProcess(cmd) }
+		}
 		r.read(stdout)
 		err = run.cmd.Wait()
 		waitErr = cmp.Or(waitErr, err)
+		if r.stopped {
+			break
+		}
 		var exit *exec.ExitError
 		if err != nil && (!errors.As(err, &exit) || !exit.Exited()) {
 			break
@@ -579,6 +739,11 @@ func (r *testRun) read(in io.Reader) {
 			continue
 		}
 		r.event(ev)
+		if r.stopped {
+			_, _ = io.Copy(io.Discard, in)
+			r.builds = nil
+			return
+		}
 	}
 	for path, build := range r.builds {
 		if !build.failed || build.attached {
@@ -645,6 +810,7 @@ func (r *testRun) event(ev testEvent) {
 				r.unbuilt[ev.Package] = true
 			}
 			r.interrupted(ev.Package)
+			r.stopOnFailure()
 		case "pass", "skip":
 			pkg.Status = ev.Action
 		}
@@ -679,7 +845,20 @@ func (r *testRun) event(ev testEvent) {
 		delete(r.running, key)
 		r.results = append(r.results, t)
 		r.print(t)
+		if t.Status == "fail" && r.stopOnFailure() && strings.Contains(t.Name, "/") {
+			t.whole = true
+		}
 	}
+}
+
+// stopOnFailure ends the run at its first failing test when -failfast asked for it, reporting whether it stopped the run.
+func (r *testRun) stopOnFailure() bool {
+	if r.stop == nil || r.stopped {
+		return false
+	}
+	r.stopped = true
+	r.stop()
+	return true
 }
 
 // interrupted fails the tests still running when pkg's process ends without
@@ -772,7 +951,7 @@ func (r *testRun) print(t *testResult) {
 	fmt.Fprintf(r.out, "%s%s %s (%s)\n", margin, mark, t.Name, t.Elapsed.Round(time.Millisecond))
 	if t.Status == "fail" {
 		var lines []string
-		for _, line := range strings.Split(strings.TrimRight(t.Output, "\n"), "\n") {
+		for line := range strings.SplitSeq(strings.TrimRight(t.Output, "\n"), "\n") {
 			if goTestLine(line) {
 				continue
 			}
@@ -871,7 +1050,7 @@ func (r *testRun) anyFailed(pkg string) bool {
 
 func indent(s string) string {
 	var b strings.Builder
-	for _, line := range strings.Split(strings.TrimRight(s, "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimRight(s, "\n"), "\n") {
 		b.WriteString(margin + "    " + line + "\n")
 	}
 	return b.String()
@@ -985,7 +1164,7 @@ func seconds(d time.Duration) string { return fmt.Sprintf("%.3f", d.Seconds()) }
 
 // firstLine is a failure's message: the first line it printed that is not go test's own.
 func firstLine(output string) string {
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		if line = strings.TrimSpace(line); line != "" && !goTestLine(line) {
 			return line
 		}
@@ -996,7 +1175,7 @@ func firstLine(output string) string {
 // skipMessage keeps the test's diagnostics, including multiline Skip reasons, without Go's progress and result lines.
 func skipMessage(output string) string {
 	var lines []string
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		if line = strings.TrimSpace(line); line != "" && !goTestLine(line) {
 			lines = append(lines, line)
 		}

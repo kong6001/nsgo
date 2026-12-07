@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/binary"
 	"math"
-	"reflect"
 	"slices"
 	"strings"
 	"unicode"
@@ -16,8 +15,9 @@ import (
 // parent as in CSS. A style with nothing set draws nothing: NSGo has no
 // look of its own.
 type Style struct {
-	// Layout, with React Native's defaults: a column flexbox, items that
-	// do not shrink and stretch on the cross axis, border-box sizes, no
+	// Layout: a column flexbox whose ordinary items keep their size while
+	// growing items and scroll views (and their auto-sized wrappers) shrink
+	// to fit, stretching on the cross axis, with border-box sizes and no
 	// automatic minimum sizes. Grid and block layout are CSS's.
 	Display        Display
 	Position       Position
@@ -32,7 +32,7 @@ type Style struct {
 	JustifyItems Align
 	JustifySelf  Align
 	FlexGrow     float32
-	FlexShrink   float32
+	FlexShrink   FlexShrink
 	FlexBasis    Length
 
 	Width, Height       Length
@@ -213,6 +213,15 @@ type Style struct {
 	// figures; FontVariantNormal undoes an inherited one. A node's
 	// variant replaces its parent's.
 	FontVariant FontVariant
+	// FontAxes sets variable font axis coordinates by four-character OpenType
+	// tag (for example "wdth", "opsz", "slnt" or a custom axis). Inherited;
+	// a non-nil empty map clears inherited axes.
+	FontAxes map[string]float32
+	// FontFeatures sets OpenType feature tags to integer values (1 to enable,
+	// 0 to disable, or an alternate index). Inherited; a non-nil empty map
+	// clears inherited features. Explicit entries override FontVariant for
+	// the same tag.
+	FontFeatures map[string]int
 	// LineHeight is the height of each line. LineHeightMultiple is one in
 	// multiples of the font size, which descendants inherit as a multiple
 	// of theirs; LineHeightEm is one too, resolved where it is set and
@@ -571,6 +580,39 @@ const (
 	OverflowScroll
 )
 
+// FlexShrink is a flex item's shrink factor. Its zero value is unset:
+// ordinary items do not shrink (0), while growing items (FlexGrow > 0),
+// scroll views along their scroll axis, and auto-sized wrappers around
+// them shrink to fit (1). Direct children of a Scroll along its scroll
+// axis default to 0. Make an explicit factor with Shrink, or use NoShrink
+// for 0.
+type FlexShrink struct {
+	value float32
+	set   bool
+}
+
+// NoShrink keeps a flex item from shrinking (a shrink factor of 0).
+var NoShrink = Shrink(0)
+
+// Shrink returns a flex shrink factor, clamped to at least 0.
+func Shrink(factor float32) FlexShrink {
+	if factor <= 0 || factor != factor {
+		factor = 0
+	}
+	return FlexShrink{value: factor, set: true}
+}
+
+// IsSet reports whether the shrink factor was set explicitly.
+func (f FlexShrink) IsSet() bool { return f.set }
+
+// Value returns the shrink factor, 0 when unset.
+func (f FlexShrink) Value() float32 {
+	if !f.set {
+		return 0
+	}
+	return f.value
+}
+
 // Opacity is a node's opacity from 0 to 1. Its zero value is unset,
 // which is opaque; make one with Alpha.
 type Opacity struct {
@@ -681,7 +723,7 @@ func (s Style) unzeroed() Style {
 }
 
 // IsZero reports whether s sets nothing.
-func (s Style) IsZero() bool { return reflect.ValueOf(s).IsZero() }
+func (s Style) IsZero() bool { return isZeroStyle(&s) }
 
 // Merge returns s with every field o sets replacing s's.
 func (s Style) Merge(o Style) Style {
@@ -911,6 +953,8 @@ func (s *Style) mergeText(o Style) {
 	set(&s.TextDecorationThickness, o.TextDecorationThickness)
 	set(&s.TextUnderlineOffset, o.TextUnderlineOffset)
 	set(&s.FontVariant, o.FontVariant)
+	setMap(&s.FontAxes, o.FontAxes)
+	setMap(&s.FontFeatures, o.FontFeatures)
 	set(&s.TextTransform, o.TextTransform)
 	set(&s.TextShadowColor, o.TextShadowColor)
 	set(&s.TextShadowOffset, o.TextShadowOffset)
@@ -944,26 +988,38 @@ func setSlice[T any](dst *[]T, v []T) {
 	}
 }
 
+// setMap sets dst to v unless v is nil: an empty map that is not nil
+// clears what dst had.
+func setMap[K comparable, V any](dst *map[K]V, v map[K]V) {
+	if v != nil {
+		*dst = v
+	}
+}
+
 // textFields are a style's text fields, which views pass the views inside
 // them: comparable, and small enough to copy down the tree.
 type textFields struct {
 	Color Color
 	// paletteColor distinguishes the default ink from an explicit inherited color.
-	paletteColor                     bool
-	FontFamily                       string
-	Language                         string
-	FontSize                         Points
-	FontWeight                       FontWeight
-	FontStyle                        FontStyle
-	LineHeight, LetterSpacing        Points
-	TextAlign                        TextAlign
-	TextDecoration                   TextDecoration
-	SelectionColor                   Color
-	TextDecorationStyle              TextDecorationStyle
-	TextDecorationColor              Color
-	TextDecorationThickness          Length
-	TextUnderlineOffset              Length
-	FontVariant                      FontVariant
+	paletteColor              bool
+	FontFamily                string
+	Language                  string
+	FontSize                  Points
+	FontWeight                FontWeight
+	FontStyle                 FontStyle
+	LineHeight, LetterSpacing Points
+	TextAlign                 TextAlign
+	TextDecoration            TextDecoration
+	SelectionColor            Color
+	TextDecorationStyle       TextDecorationStyle
+	TextDecorationColor       Color
+	TextDecorationThickness   Length
+	TextUnderlineOffset       Length
+	FontVariant               FontVariant
+	// FontAxes and FontFeatures hold encoded axis/feature settings, so
+	// textFields stays comparable; empty is unset.
+	FontAxes                         string
+	FontFeatures                     string
 	TextTransform                    TextTransform
 	TextShadowColor                  Color
 	TextShadowOffset                 Point
@@ -1008,6 +1064,12 @@ func (s *Style) inherit(parent textFields) textFields {
 	set(&t.TextDecorationThickness, s.TextDecorationThickness)
 	set(&t.TextUnderlineOffset, s.TextUnderlineOffset)
 	set(&t.FontVariant, s.FontVariant)
+	if s.FontAxes != nil {
+		t.FontAxes = driver.EncodeFontAxes(s.FontAxes)
+	}
+	if s.FontFeatures != nil {
+		t.FontFeatures = driver.EncodeFontFeatures(s.FontFeatures)
+	}
 	set(&t.TextTransform, s.TextTransform)
 	set(&t.TextShadowColor, s.TextShadowColor)
 	set(&t.TextShadowOffset, s.TextShadowOffset)
@@ -1087,7 +1149,9 @@ func (s *textFields) textStyle() driver.TextStyle {
 			Weight:   s.FontWeight,
 			Italic:   s.FontStyle == FontStyleItalic,
 			// The normal bit only marks a variant as set.
-			Variant: s.FontVariant &^ FontVariantNormal,
+			Variant:  s.FontVariant &^ FontVariantNormal,
+			Axes:     driver.DecodeFontAxes(s.FontAxes),
+			Features: driver.DecodeFontFeatures(s.FontFeatures),
 		},
 		Color:         s.Color,
 		LineHeight:    s.LineHeight,

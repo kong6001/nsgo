@@ -78,6 +78,11 @@ func signMacStoreApp(ctx context.Context, p *project, app string) (string, error
 	if len(p.Widgets) > 0 && (p.Sign.MacOSProfile == "" || p.Sign.WidgetsProfile == "") {
 		return "", fmt.Errorf("sandboxed widgets need sign.macos_profile and sign.widgets_profile granting app group %s", p.appGroup())
 	}
+	for _, ext := range p.quickLookExtensions() {
+		if p.Sign.MacOSProfile != "" && ext.profile == "" {
+			return "", fmt.Errorf("sandboxed QuickLook extension %s needs sign.%s", ext.ID, ext.profileKey)
+		}
+	}
 	if !p.Game && p.MacOSCategory() == "" {
 		detailIn(ctx, "set macos.category, which the Mac App Store requires, such as public.app-category.productivity")
 	}
@@ -90,6 +95,9 @@ func signMacStoreApp(ctx context.Context, p *project, app string) (string, error
 		}
 		if p.cloudEnabled() {
 			warnIn(ctx, "iCloud is left out: macOS grants it only with sign.macos_profile")
+		}
+		if err := signMacQuickLooks(ctx, p, app, "-"); err != nil {
+			return "", err
 		}
 	} else {
 		data, err := os.ReadFile(p.Sign.MacOSProfile)
@@ -126,6 +134,11 @@ func signMacStoreApp(ctx context.Context, p *project, app string) (string, error
 		}
 		if len(p.Widgets) > 0 {
 			if err := signMacStoreWidgets(ctx, p, app, team); err != nil {
+				return "", err
+			}
+		}
+		for _, ext := range p.quickLookExtensions() {
+			if err := signMacStoreQuickLook(ctx, ext, app, team); err != nil {
 				return "", err
 			}
 		}

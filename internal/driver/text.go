@@ -45,6 +45,8 @@ type TextSpan struct {
 	Background TextBackground
 	// Copy is what a copy takes in place of the attachment the span styles, as a formula copies as its TeX; empty leaves the attachment out. Screen readers read the attachment's label instead (ShownText).
 	Copy string
+	// CopyItem holds extra clipboard representations offered alongside Copy when a selection copies this single attachment, such as a formula's MathML and text/x-tex source.
+	CopyItem *ClipboardItem
 }
 
 // SpanCursor returns the cursor a span names over byte offset i (-1 off the text's glyphs), and false where none does.
@@ -141,6 +143,41 @@ func attachmentCopy(spans []TextSpan, i int) string {
 		}
 	}
 	return ""
+}
+
+// attachmentSpan returns the span styling the attachment at byte offset i.
+func attachmentSpan(spans []TextSpan, i int) (TextSpan, bool) {
+	for _, sp := range spans {
+		if sp.Start == i && sp.End == i+len(string(AttachmentRune)) {
+			return sp, true
+		}
+	}
+	return TextSpan{}, false
+}
+
+// copiedSingleAttachment reports whether the visible bytes of text[from:to] consist solely of one attachment span with CopyItem representations.
+func copiedSingleAttachment(text string, spans []TextSpan, from, to int) (TextSpan, bool) {
+	var found TextSpan
+	hasAttachment := false
+	hasOther := false
+	attachLen := len(string(AttachmentRune))
+	eachShown(text, spans, from, to, func(s string, start int) {
+		if hasOther || s == "" {
+			return
+		}
+		if s == string(AttachmentRune) && !hasAttachment {
+			if sp, ok := attachmentSpan(spans, start); ok && sp.CopyItem != nil && len(sp.CopyItem.Representations) > 0 {
+				found, hasAttachment = sp, true
+				return
+			}
+		}
+		if len(s) != attachLen || s != string(AttachmentRune) {
+			hasOther = true
+			return
+		}
+		hasOther = true
+	})
+	return found, hasAttachment && !hasOther
 }
 
 // VisibleText is text with its hidden spans left out, its attachments'
@@ -271,13 +308,13 @@ func (t *AttributedText) CutToFit(fits func(*AttributedText) bool) AttributedTex
 
 // Equal reports whether a and b lay out and draw the same.
 func (a *AttributedText) Equal(b *AttributedText) bool {
-	if a.Text != b.Text || a.Style != b.Style || a.MaxLines != b.MaxLines ||
+	if a.Text != b.Text || !a.Style.Equal(b.Style) || a.MaxLines != b.MaxLines ||
 		a.Ellipsize != b.Ellipsize || a.Shadow != b.Shadow ||
 		len(a.Spans) != len(b.Spans) || len(a.Attachments) != len(b.Attachments) {
 		return false
 	}
 	for i := range a.Spans {
-		if a.Spans[i] != b.Spans[i] {
+		if !a.Spans[i].Equal(b.Spans[i]) {
 			return false
 		}
 	}
@@ -287,6 +324,14 @@ func (a *AttributedText) Equal(b *AttributedText) bool {
 		}
 	}
 	return true
+}
+
+// Equal reports whether a and b describe the same styled text span.
+func (a TextSpan) Equal(b TextSpan) bool {
+	return a.Start == b.Start && a.End == b.End && a.Style.Equal(b.Style) &&
+		a.Cursor == b.Cursor && a.Link == b.Link && a.Hidden == b.Hidden &&
+		a.Background == b.Background && a.Copy == b.Copy &&
+		ClipboardItemEqual(a.CopyItem, b.CopyItem)
 }
 
 // TextStyle is resolved text style: nothing in it is unset.
@@ -489,6 +534,14 @@ type Font struct {
 	// Variant turns on OpenType features: small capitals and the forms
 	// and widths of figures.
 	Variant FontVariant
+	// Axes sets variable font axis coordinates by four-character OpenType
+	// tag (for example "wdth", "opsz", "slnt" or a custom axis). Explicit
+	// "wght" or "slnt" entries override Weight or Italic where supported.
+	Axes map[string]float32
+	// Features sets OpenType feature tags to integer values (1 to enable,
+	// 0 to disable, or an alternate index). Explicit entries override
+	// shorthand flags from Variant for the same tag.
+	Features map[string]int
 }
 
 // FontVariant is a set of OpenType features, as CSS's font-variant-caps

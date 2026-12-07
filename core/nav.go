@@ -1,6 +1,8 @@
 package core
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -13,8 +15,11 @@ import (
 //
 // Where the platform reports header heights (iOS, Android), a screen has the system header, as NSH's do: the platform draws it over the top of the screen's view from ItemScreen, the core pads the content below it, and the header views are layout roots of their own that the platform puts in the bar. HeaderLeft and HeaderRight take their content's size; HeaderTitle fills the room between the bar's ends when its views grow or ask for a share of the width, and otherwise takes its content's size bounded by that room. Elsewhere the screen's Header is its first child.
 
+// screenSpec holds Screen's fields without its Node methods so screenNode does not keep Screen.mountIn live when an app never uses Screen.
+type screenSpec Screen
+
 type screenNode struct {
-	screen *Screen
+	screen *screenSpec
 	stack  *node // the stack it is in, if any
 	popped bool
 	hidden bool
@@ -53,7 +58,7 @@ type screenNode struct {
 func (t *Tree) mountStack(cx *Scope, parent *node, s Stack) {
 	n := t.newNode(driver.KindView, parent, cx)
 	t.bindStyle(cx, n, Style{Overflow: Hidden}.Merge(s.Style), nil)
-	n.props = driver.ViewProps{TestID: s.TestID}
+	n.setProps(driver.ViewProps{TestID: s.TestID})
 	n.isStack = true
 	t.stacks = append(t.stacks, n)
 	for _, c := range s.Children {
@@ -64,10 +69,13 @@ func (t *Tree) mountStack(cx *Scope, parent *node, s Stack) {
 var fill = Style{Position: Absolute, Top: Pt(0), Right: Pt(0), Bottom: Pt(0), Left: Pt(0)}
 
 func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
+	t.sizeHeadersFn = t.sizeHeaders
+	t.emitHeaderViewsFn = t.emitHeaderViews
 	n := t.newNode(driver.KindView, parent, cx)
 	// iOS and Android draw the header, not a watch or a web build that runs as them; elsewhere a platform does where it reports a header's height.
 	env := t.root.Env()
-	sn := &screenNode{screen: &s, title: s.Title, headerStyle: s.HeaderStyle,
+	spec := screenSpec(s)
+	sn := &screenNode{screen: &spec, title: s.Title, headerStyle: s.HeaderStyle,
 		titleStyle: s.HeaderTitleStyle, largeTitleStyle: s.HeaderLargeTitleStyle,
 		native: env.headers[0] > 0 || Untracked(cx, env.mobileBars), top: NewSignal(cx, Points(0)),
 		reported: NewSignal[*Edges](cx, nil)}
@@ -77,14 +85,14 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 			break
 		}
 	}
-	n.screen = sn
+	n.ownExtra().screen = sn
 	t.setClasses(n, s.Class)
 	t.bindStyle(cx, n, fill.Merge(s.Style), s.StyleFunc)
-	n.props = driver.ViewProps{Label: s.Title, TestID: s.TestID}
+	n.setProps(driver.ViewProps{Label: s.Title, TestID: s.TestID})
 	if s.TitleFunc != nil {
 		cx.renderEffect(func() {
 			sn.title = s.TitleFunc()
-			n.props.Label = sn.title
+			n.ownProps().Label = sn.title
 			t.touch(n)
 		})
 	}
@@ -206,13 +214,13 @@ func (t *Tree) layoutHeaderViews() {
 			room := t.titleRoom(n.parent, fills)
 			if fills != sn.titleFills {
 				sn.titleFills = fills
-				n.lstyleOK = false
+				n.lstyle = nil
 				t.markLayout(n)
 				t.mark(n.parent)
 			}
 			if room != sn.titleLaidWidth {
 				sn.titleLaidWidth = room
-				n.lstyleOK = false
+				n.lstyle = nil
 				t.markLayout(n)
 			}
 			if room > 0 {
@@ -270,7 +278,7 @@ func headerTitleFills(root *node) bool {
 }
 
 func nodeFillsWidth(n *node) bool {
-	s := &n.style
+	s := n.style
 	if s.Display == DisplayNone || s.Position == Absolute || s.Position == Fixed {
 		return false
 	}
@@ -323,10 +331,8 @@ func gridFillsWidth(n *node) bool {
 			if comp.Repeat.Count == layout.AutoFill || comp.Repeat.Count == layout.AutoFit {
 				return true
 			}
-			for _, ts := range comp.Repeat.Tracks {
-				if trackFills(ts) {
-					return true
-				}
+			if slices.ContainsFunc(comp.Repeat.Tracks, trackFills) {
+				return true
 			}
 			continue
 		}
@@ -383,7 +389,7 @@ func (t *Tree) sizeHeaders() bool {
 			sn.header = header
 			if pad != sn.pad {
 				sn.pad = pad
-				n.lstyleOK = false
+				n.lstyle = nil
 				t.markLayout(n)
 				changed = true
 			}
@@ -504,7 +510,7 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 // emitScreen sends screen n's header config when it changed.
 func (t *Tree) emitScreen(n *node) {
 	sn, c := n.screen, t.screenConfig(n)
-	if sn.sentOK && c == sn.sent {
+	if sn.sentOK && c.Equal(sn.sent) {
 		return
 	}
 	sn.sent, sn.sentOK = c, true
@@ -571,16 +577,52 @@ func (t *Tree) historyDepth() int {
 	return depth
 }
 
+// backTaken reports whether something besides the stacks' screens and the
+// modals takes back now: an overlay hearing cancel, or a back handler shown
+// whose BackOptions.Takes does not say no. It runs on every commit at the
+// root, so it finds what the user can see only for a handler that would
+// take back.
+func (t *Tree) backTaken() bool {
+	if t.topmostCancel(t.view) != nil || t.topOverlay(t.view) != nil || t.framedCancel(t.view) != nil {
+		return true
+	}
+	var places *keyPlaces
+	for _, b := range t.backs {
+		if b.owner.Disposed() || !t.focusWithin(b.within) || !t.backTakes(b) {
+			continue
+		}
+		if places == nil {
+			places = t.keyPlaces()
+		}
+		if places.shows(b.owner, true) {
+			return true
+		}
+	}
+	return false
+}
+
+// backTakes reports whether back handler b takes back now, as its
+// BackOptions.Takes says, or always without it.
+func (t *Tree) backTakes(b *backHandler) bool {
+	if b.takes == nil {
+		return true
+	}
+	takes := false
+	t.within(b.owner, func() { takes = Untracked(b.owner, b.takes) })
+	return takes
+}
+
 // emitHistory commits navigation depth and the application address together.
 func (t *Tree) emitHistory() {
 	depth := t.historyDepth()
+	taken := depth > 0 || t.backTaken()
 	a := t.rt.address
 	addressed := a != nil && a.tree == t && a.page != ""
-	if depth == t.history && !t.historyAgain && (!addressed || a.pending == nil) {
+	if depth == t.history && taken == t.historyTaken && !t.historyAgain && (!addressed || a.pending == nil) {
 		return
 	}
-	t.history, t.historyAgain = depth, false
-	item := driver.MountItem{Kind: driver.ItemHistory, Count: uint32(depth)}
+	t.history, t.historyTaken, t.historyAgain = depth, taken, false
+	item := driver.MountItem{Kind: driver.ItemHistory, Count: uint32(depth), BackTaken: taken}
 	if addressed {
 		item.Address = a.pending
 		if item.Address == nil {
@@ -600,7 +642,7 @@ func (t *Tree) markScreens(n *node) {
 		if sn == nil || !sn.native || c.deleted {
 			continue
 		}
-		if !sn.sentOK || t.screenConfig(c) != sn.sent {
+		if !sn.sentOK || !t.screenConfig(c).Equal(sn.sent) {
 			t.mark(c)
 		}
 	}
@@ -716,5 +758,13 @@ func (t *Tree) innerStack(host *node) *node {
 
 // headerFont leaves defaults unresolved so each native bar keeps its own font.
 func headerFont(s Style) driver.Font {
-	return driver.Font{Family: s.FontFamily, Size: s.FontSize, Weight: s.FontWeight, Italic: s.FontStyle == FontStyleItalic}
+	return driver.Font{
+		Family:   s.FontFamily,
+		Size:     s.FontSize,
+		Weight:   s.FontWeight,
+		Italic:   s.FontStyle == FontStyleItalic,
+		Variant:  s.FontVariant &^ FontVariantNormal,
+		Axes:     maps.Clone(s.FontAxes),
+		Features: maps.Clone(s.FontFeatures),
+	}
 }

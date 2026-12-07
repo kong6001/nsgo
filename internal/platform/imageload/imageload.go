@@ -137,6 +137,10 @@ type call struct {
 
 // Load returns src's bytes. It blocks; call it on a goroutine of its own.
 // Cancelling ctx stops waiting, and stops the fetch once nobody waits.
+// When core attached a source check to src (for a restricted scope), every
+// HTTP redirect hop is validated before it is followed, cached entries are
+// served only after every recorded hop passes the check, and local files are
+// re-verified right before reading.
 func Load(ctx context.Context, src driver.ImageSource, progress Progress) ([]byte, error) {
 	if len(src.Data) > 0 {
 		return src.Data, nil
@@ -145,10 +149,16 @@ func Load(ctx context.Context, src driver.ImageSource, progress Progress) ([]byt
 	if uri == "" {
 		return nil, errors.New("imageload: empty source")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if check := driver.ImageSourceCheck(src); check != nil {
+		return loadChecked(ctx, uri, check, progress)
+	}
 	mu.Lock()
-	if data, ok := cache.get(uri); ok {
+	if ent, ok := cache.get(uri); ok {
 		mu.Unlock()
-		return data, nil
+		return ent.data, nil
 	}
 	c := inflight[uri]
 	if c == nil || c.waiters == 0 {
@@ -177,6 +187,121 @@ func Load(ctx context.Context, src driver.ImageSource, progress Progress) ([]byt
 	}
 }
 
+const maxCheckedRedirects = 10
+
+func loadChecked(ctx context.Context, uri string, check func(string) error, progress Progress) ([]byte, error) {
+	switch {
+	case strings.HasPrefix(uri, "data:"):
+		return decodeDataURI(uri)
+	case strings.HasPrefix(uri, "asset:"):
+		return readResource(strings.TrimLeft(uri[len("asset:"):], "/"))
+	case driver.HasSchemePrefix(uri, "http"), driver.HasSchemePrefix(uri, "https"):
+		canon, err := driver.CanonicalHTTPURL(uri)
+		if err != nil {
+			return nil, err
+		}
+		if err := check(canon); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		ent, ok := cache.get(canon)
+		mu.Unlock()
+		if ok && ent.hopsVerified {
+			for _, hop := range ent.hops {
+				if err := check(hop); err != nil {
+					return nil, err
+				}
+			}
+			return ent.data, nil
+		}
+		data, hops, err := fetchCheckedHTTP(ctx, canon, check, progress)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		cache.put(canon, data, hops, true)
+		mu.Unlock()
+		return data, nil
+	default:
+		// Local file (file: URL or bare path): re-resolve symlinks and verify
+		// against fs.read right before reading to prevent symlink-swap TOCTOU.
+		win := runtime.GOOS == "windows"
+		canonPath, err := driver.ResolveLocalMediaPath(uri, win)
+		if err != nil {
+			return nil, check(uri)
+		}
+		canonURL := driver.CanonicalFileURL(canonPath, win)
+		if err := check(canonURL); err != nil {
+			return nil, err
+		}
+		return readFile(ctx, canonPath, progress)
+	}
+}
+
+func fetchCheckedHTTP(ctx context.Context, startURL string, check func(string) error, progress Progress) ([]byte, []string, error) {
+	cur := startURL
+	hops := []string{cur}
+	for range maxCheckedRedirects + 1 {
+		resp, err := getNoRedirect(ctx, cur, Header{}, progress)
+		if err != nil {
+			return nil, nil, err
+		}
+		switch resp.Status {
+		case 200, 203:
+			return resp.Body, hops, nil
+		case 301, 302, 303, 307, 308:
+			if len(hops) > maxCheckedRedirects {
+				return nil, nil, fmt.Errorf("imageload: %s: too many redirects", startURL)
+			}
+			loc := resp.Header.Get("Location")
+			if loc == "" {
+				return nil, nil, fmt.Errorf("imageload: %s: redirect without Location", cur)
+			}
+			next, err := resolveCheckedRedirect(cur, loc)
+			if err != nil {
+				if checkErr := check(loc); checkErr != nil {
+					return nil, nil, checkErr
+				}
+				return nil, nil, err
+			}
+			if err := check(next); err != nil {
+				return nil, nil, err
+			}
+			hops = append(hops, next)
+			cur = next
+		default:
+			return nil, nil, fmt.Errorf("imageload: %s: status %d", cur, resp.Status)
+		}
+	}
+	return nil, nil, fmt.Errorf("imageload: %s: too many redirects", startURL)
+}
+
+func resolveCheckedRedirect(baseRaw, loc string) (string, error) {
+	if strings.ContainsAny(loc, "\r\n\x00") {
+		return "", errors.New("imageload: redirect Location contains control characters")
+	}
+	beforeQuery := loc
+	if i := strings.IndexAny(beforeQuery, "?#"); i >= 0 {
+		beforeQuery = beforeQuery[:i]
+	}
+	if strings.ContainsRune(beforeQuery, '\\') {
+		return "", errors.New("imageload: redirect Location contains backslash")
+	}
+	base, err := url.Parse(baseRaw)
+	if err != nil {
+		return "", err
+	}
+	ref, err := url.Parse(loc)
+	if err != nil {
+		return "", err
+	}
+	resolved := base.ResolveReference(ref)
+	return driver.CanonicalHTTPURL(resolved.String())
+}
+
 // Info answers an ItemImageInfo: it loads the item's source, which keeps
 // its bytes in the cache for the views that show it next, and returns the
 // EventImageInfo with the size read by size from the bytes, or the error.
@@ -203,8 +328,8 @@ func (c *call) fetch(ctx context.Context, uri string) {
 	if inflight[uri] == c {
 		delete(inflight, uri)
 	}
-	if err == nil {
-		cache.put(uri, data)
+	if err == nil && ctx.Err() == nil {
+		cache.put(uri, data, nil, false)
 	}
 	c.data, c.err = data, err
 	mu.Unlock()
@@ -235,7 +360,7 @@ func fetch(ctx context.Context, uri string, progress Progress) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("imageload: %s: %w", uri, err)
 		}
-		return os.ReadFile(path)
+		return readFile(ctx, path, progress)
 	case strings.HasPrefix(uri, "http://"), strings.HasPrefix(uri, "https://"):
 		if c := disk.Load(); c != nil {
 			return c.fetch(ctx, uri, progress)
@@ -249,7 +374,72 @@ func fetch(ctx context.Context, uri string, progress Progress) ([]byte, error) {
 		}
 		return resp.Body, nil
 	}
-	return os.ReadFile(uri)
+	return readFile(ctx, uri, progress)
+}
+
+const (
+	// fileReadChunk bounds each Read during local file loads so cancelling ctx
+	// stops large reads (e.g. from network-mounted volumes) promptly.
+	fileReadChunk = 256 << 10
+	// fileReadMaxInitCap caps the initial buffer preallocation for local file reads.
+	fileReadMaxInitCap = 64 << 20
+)
+
+func fileReadInitCap(total int64) int64 {
+	if total <= 0 {
+		return 32 << 10
+	}
+	// +1 lets the final Read see io.EOF without reallocating the buffer.
+	return min(total, fileReadMaxInitCap-1) + 1
+}
+
+func readFile(ctx context.Context, path string, progress Progress) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var total int64
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		total = info.Size()
+	}
+	return readContext(ctx, f, total, progress)
+}
+
+func readContext(ctx context.Context, r io.Reader, total int64, progress Progress) ([]byte, error) {
+	buf := make([]byte, 0, fileReadInitCap(total))
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
+		end := min(len(buf)+fileReadChunk, cap(buf))
+		n, err := r.Read(buf[len(buf):end])
+		buf = buf[:len(buf)+n]
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		if n > 0 && progress != nil {
+			progress(int64(len(buf)), max(total, 0))
+		}
+		if err == io.EOF {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			if len(buf) == 0 {
+				return []byte{}, nil
+			}
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }
 
 // ReadAll reads r to its end, total bytes long or 0 when unknown,
@@ -324,8 +514,10 @@ type lru struct {
 }
 
 type entry struct {
-	key  string
-	data []byte
+	key          string
+	data         []byte
+	hops         []string
+	hopsVerified bool
 }
 
 func newLRU(limit int64) *lru {
@@ -341,15 +533,15 @@ func newLRU(limit int64) *lru {
 	}
 }
 
-func (c *lru) get(key string) ([]byte, bool) {
+func (c *lru) get(key string) (*entry, bool) {
 	if e, ok := c.items[key]; ok {
 		c.order.MoveToFront(e)
-		return e.Value.(*entry).data, true
+		return e.Value.(*entry), true
 	}
 	return nil, false
 }
 
-func (c *lru) put(key string, data []byte) {
+func (c *lru) put(key string, data []byte, hops []string, hopsVerified bool) {
 	n := int64(len(data))
 	isKept := c.kept[key] > 0
 	if e, ok := c.items[key]; ok {
@@ -365,7 +557,7 @@ func (c *lru) put(key string, data []byte) {
 		c.evict()
 		return
 	}
-	c.items[key] = c.order.PushFront(&entry{key, data})
+	c.items[key] = c.order.PushFront(&entry{key: key, data: data, hops: hops, hopsVerified: hopsVerified})
 	c.totalBytes += n
 	if !isKept {
 		c.unkeptBytes += n

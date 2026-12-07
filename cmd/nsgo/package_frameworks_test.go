@@ -203,7 +203,7 @@ func TestPackageFrameworksSimulatorBundles(t *testing.T) {
 			data := frameworkMachO(c.platform, "15.0", "@rpath/Fixture.framework/Fixture")
 			p := frameworkFixture(t, target, data)
 			p.Apple.Info = map[string]any{"MinimumOSVersion": "17.2"}
-			if _, err := p.licenseNoticesFile(t.Context(), target, iosListEnv, nil, nil, ""); err != nil {
+			if _, err := p.collectLicenseNotices(t.Context(), target, iosListEnv, nil, nil, ""); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(p.thirdPartyNotices, "native library Fixture.framework") || !strings.Contains(p.thirdPartyNotices, "legal/native.txt") {
@@ -245,7 +245,7 @@ func TestPackageFrameworksSimulatorBundles(t *testing.T) {
 // A device build leaves its frameworks unsigned, and sign.profile signs them with the app's identity before the app, whose signature seals them.
 func TestPackageFrameworksSignedBeforeDeviceApp(t *testing.T) {
 	p := frameworkFixture(t, "ios", frameworkMachO(2, "15.0", "@rpath/Fixture.framework/Fixture"))
-	if _, err := p.licenseNoticesFile(t.Context(), "ios", iosListEnv, nil, nil, ""); err != nil {
+	if _, err := p.collectLicenseNotices(t.Context(), "ios", iosListEnv, nil, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
@@ -286,7 +286,7 @@ func TestPackageFrameworksSignedBeforeDeviceApp(t *testing.T) {
 func TestPackageFrameworksVersion1Unchanged(t *testing.T) {
 	p := nativeFixture(t, "linux_x64", "libfixture.so", nativeELF(false))
 	for _, target := range []string{"ios", "ios_simulator", "tvos", "tvos_simulator"} {
-		if _, err := p.licenseNoticesFile(t.Context(), target, iosListEnv, nil, nil, ""); err != nil {
+		if _, err := p.collectLicenseNotices(t.Context(), target, iosListEnv, nil, nil, ""); err != nil {
 			t.Fatalf("%s: %v", target, err)
 		}
 		if len(p.nativeLibraries) != 0 || strings.Contains(p.thirdPartyNotices, "native library") {
@@ -309,7 +309,7 @@ func TestPackageFrameworksVersion1Unchanged(t *testing.T) {
 	if err := os.WriteFile(dep, bytes.Replace(data, []byte("version: 1"), []byte("version: 2"), 1), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.licenseNoticesFile(t.Context(), "ios", iosListEnv, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "has no ios entry") {
+	if _, err := p.collectLicenseNotices(t.Context(), "ios", iosListEnv, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "has no ios entry") {
 		t.Fatalf("a version 2 file without ios: %v", err)
 	}
 }
@@ -457,12 +457,12 @@ func TestTUIDevRebuildsLibraries(t *testing.T) {
 // -embed has nowhere to put a package's frameworks, so it stops at the first slice that links one, naming the package.
 func TestPackageFrameworksRefusedByEmbed(t *testing.T) {
 	p := frameworkFixture(t, "ios", frameworkMachO(2, "15.0", "@rpath/Fixture.framework/Fixture"), "ios_simulator")
-	p.Build.embed = true
+	p.buildEmbed = true
 	p.packageLicenses = false
 	// The file -embed adds to the app imports NSGo, which go list then only has to find.
 	writeFiles(t, filepath.Dir(p.Dir), map[string]string{
-		"app/go.mod":   "module example.com/app\ngo 1.27.3\nrequire (\n\texample.com/native v0.0.0\n\tgithub.com/nsgo-dev/nsgo v0.0.0\n)\nreplace example.com/native => ../dep\nreplace github.com/nsgo-dev/nsgo => ../nsgo\n",
-		"nsgo/go.mod":  "module github.com/nsgo-dev/nsgo\ngo 1.27.3\n",
+		"app/go.mod":   "module example.com/app\ngo 1.27.4\nrequire (\n\texample.com/native v0.0.0\n\tgithub.com/nsgo-dev/nsgo v0.0.0\n)\nreplace example.com/native => ../dep\nreplace github.com/nsgo-dev/nsgo => ../nsgo\n",
+		"nsgo/go.mod":  "module github.com/nsgo-dev/nsgo\ngo 1.27.4\n",
 		"nsgo/nsgo.go": "package nsgo\n\nfunc StartEmbedded(func()) {}\n",
 	})
 	ctx := withProcessRunner(t, func(ctx context.Context, cmd processCommand) ([]byte, error) {
@@ -479,12 +479,17 @@ func TestPackageFrameworksRefusedByEmbed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "-embed cannot carry the ios frameworks that example.com/native declares") {
 		t.Fatalf("-embed with a package's frameworks: %v", err)
 	}
-	// A package whose frameworks are for tvOS only gives an iOS host nothing to carry.
-	p = frameworkFixture(t, "tvos", frameworkMachO(3, "17.0", "@rpath/Fixture.framework/Fixture"), "ios", "ios_simulator")
-	p.Build.embed = true
+	// A package whose frameworks are for tvOS only gives an iOS host nothing to carry,
+	// while a tvOS -embed refuses them.
+	p = frameworkFixture(t, "tvos", frameworkMachO(3, "17.0", "@rpath/Fixture.framework/Fixture"), "ios", "ios_simulator", "tvos_simulator")
+	p.buildEmbed = true
 	p.packageLicenses = false
-	if _, err := p.buildOverlay(t.Context(), "ios", iosListEnv, nil, nil, nil); err != nil {
+	if _, _, err := p.buildOverlay(t.Context(), "ios", iosListEnv, nil, nil, nil); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := p.buildOverlay(t.Context(), "tvos", iosListEnv, nil, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "-embed cannot carry the tvos frameworks that example.com/native declares") {
+		t.Fatalf("tvos -embed with a package's frameworks: %v", err)
 	}
 }
 
@@ -499,15 +504,15 @@ func TestPackageFrameworksConflict(t *testing.T) {
 	}
 	other := frameworkMachO(7, "14.0", "@rpath/Fixture.framework/Fixture")
 	writeFiles(t, root, map[string]string{
-		"app/go.mod":                  "module example.com/app\ngo 1.27.3\nrequire (\n\texample.com/native v0.0.0\n\texample.com/other v0.0.0\n)\nreplace example.com/native => ../dep\nreplace example.com/other => ../other\n",
+		"app/go.mod":                  "module example.com/app\ngo 1.27.4\nrequire (\n\texample.com/native v0.0.0\n\texample.com/other v0.0.0\n)\nreplace example.com/native => ../dep\nreplace example.com/other => ../other\n",
 		"app/main.go":                 "package main\nimport (\n\t_ \"example.com/native\"\n\t_ \"example.com/other\"\n)\nfunc main() {}\n",
-		"other/go.mod":                "module example.com/other\ngo 1.27.3\n",
+		"other/go.mod":                "module example.com/other\ngo 1.27.4\n",
 		"other/other.go":              "package other\n",
 		"other/LICENSE":               string(license),
 		"other/lib/Fixture":           string(other),
 		"other/" + nativeManifestName: fmt.Sprintf("version: 2\nlibraries:\n  ios_simulator:\n    - name: fixture.framework\n      path: lib/Fixture\n      sha256: %s\n      licenses: [LICENSE]\n", nativeDigest(other)),
 	})
-	if _, err := p.licenseNoticesFile(t.Context(), "ios_simulator", iosListEnv, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "conflicts between") {
+	if _, err := p.collectLicenseNotices(t.Context(), "ios_simulator", iosListEnv, nil, nil, ""); err == nil || !strings.Contains(err.Error(), "conflicts between") {
 		t.Fatalf("two files under one name: %v", err)
 	}
 }
@@ -526,7 +531,7 @@ func TestPackageFrameworksBundleIDs(t *testing.T) {
 				"lib/Fixture":      string(data),
 				nativeManifestName: fmt.Sprintf("version: 2\nlibraries:\n  ios_simulator:\n    - name: %s.framework\n      path: lib/Fixture\n      sha256: %s\n      licenses: [legal/native.txt]\n", c.name, nativeDigest(data)),
 			})
-			if _, err := p.licenseNoticesFile(t.Context(), "ios_simulator", iosListEnv, nil, nil, ""); err != nil {
+			if _, err := p.collectLicenseNotices(t.Context(), "ios_simulator", iosListEnv, nil, nil, ""); err != nil {
 				t.Fatal(err)
 			}
 			app := filepath.Join(t.TempDir(), "Fixture.app")
@@ -711,7 +716,7 @@ func TestPackageFrameworksSimulatorE2E(t *testing.T) {
 		return nil, nil
 	})
 	run := *p
-	run.Build.Targets, run.Build.run, run.Build.Output = []string{"ios_simulator"}, true, filepath.Join(t.TempDir(), "dist")
+	run.Build.Targets, run.buildRun, run.Build.Output = []string{"ios_simulator"}, true, filepath.Join(t.TempDir(), "dist")
 	if err := buildAll(ctx, &run); err != nil {
 		t.Fatalf("nsgo build -run: %v", err)
 	}

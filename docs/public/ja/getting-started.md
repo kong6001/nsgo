@@ -7,7 +7,7 @@ order: 10
 
 ## 必要要件
 
-- [Go](https://go.dev/dl/) 1.27.3 以降。
+- [Go](https://go.dev/dl/) 1.27.4 以降。
 - iOS、tvOS、watchOS 向けにビルドする場合は、Xcode をインストールした Mac が必要です。それ以外のターゲットはすべて macOS 上で Go のみを使ってビルドできます。x86_64 Android エミュレータ向けビルドには Android NDK も必要です。
 - iPhone 実機で実行する場合は、Xcode の Accounts に Apple ID を登録し、iPhone を信頼済みにして、デベロッパモードを有効にする必要があります。
 - Android で実行する場合は、Android SDK の platform-tools に含まれる `adb` が必要です。
@@ -33,8 +33,11 @@ go tool nsgo init
 | `app.go` | アプリ本体（カウンター）：`Root` コンポーネントと、`nsgo.Run(Root)` を呼び出す `main` |
 | `app_test.go` | ボタンを押すテスト |
 | `nsgo.yaml` | アプリの名前、ID、バージョン、ターゲット |
+| `.gitignore` | `nsgo` が書き込む `.nsgo/` と `dist/` を無視する。ディレクトリにすでにある `.gitignore` はそのまま残る |
 
 代わりに `go tool nsgo init -template tsx` とすると TSX アプリが生成され、`-template mixed` とすると、TSX エントリから独自の Go コンポーネントを利用する Go アプリが生成されます。
+
+引数が 2 つのときは、テンプレートとディレクトリです。`nsgo init tsx hello` は `nsgo init -template tsx hello` と同じです。組み込みでもモジュールパスでもないテンプレート名（`platformer2d` など）は、[NSGo Game](https://github.com/nsgo-dev/game) の同名のテンプレート、つまりモジュール `github.com/nsgo-dev/game/template/<name>` を指し、`@version` を付けられます：`nsgo init platformer2d mygame`。
 
 ライブラリは `go get` ではなく `nsgo add <モジュール>` で追加します。書き込む前に `go.mod` と `go.sum` がどう変わるかを示し、プロジェクトの NSGo をリリース以外のバージョンに移すことはありません（[ライブラリの追加](building.md#ライブラリの追加)）。
 

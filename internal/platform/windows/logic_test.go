@@ -15,6 +15,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
+	"github.com/nsgo-dev/nsgo/internal/platform/videoalpha"
 )
 
 func closeTo(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
@@ -1541,13 +1542,14 @@ func TestSelectionItemsKeepTheirPatternWhenUnselected(t *testing.T) {
 	}
 }
 
-func TestScrollMoveIndicatorOnlyContinuesUserMomentum(t *testing.T) {
+func TestScrollMoveIndicatorOnlyContinuesUserScrolling(t *testing.T) {
 	for name, v := range map[string]*view{
 		"app move":      {},
 		"animated move": {scrolling: &scrollbar.OffsetAnimation{}},
 		"user momentum": {scrolling: &scrollbar.OffsetAnimation{Momentum: true}},
+		"mouse wheel":   {wheeling: &scrollbar.OffsetAnimation{}},
 	} {
-		if got := scrollMoveShowsIndicator(v); got != (name == "user momentum") {
+		if got := scrollMoveShowsIndicator(v); got != (name == "user momentum" || name == "mouse wheel") {
 			t.Errorf("%s: scrollMoveShowsIndicator = %v", name, got)
 		}
 	}
@@ -1913,6 +1915,80 @@ func TestCanvasPartsDropTheirElements(t *testing.T) {
 	}
 }
 
+func TestCanvasNodeUIASpecAndFocus(t *testing.T) {
+	w := &window{scale: 1, animator: driver.NewAnimator(func(driver.Event) {}), drops: map[*view]bool{}, hosts: map[*component]bool{}}
+	d := &driver.Drawing{Nodes: []driver.CanvasNode{
+		{
+			ID:        "vol",
+			TestID:    "vol-id",
+			Bounds:    driver.Bounds{Origin: driver.Point{X: 10, Y: 20}, Size: driver.Size{Width: 100, Height: 24}},
+			Role:      driver.RoleAdjustable,
+			Label:     "Volume",
+			Hint:      "Adjust level",
+			Value:     40,
+			Min:       0,
+			Max:       100,
+			Step:      5,
+			ValueText: "40%",
+			Live:      driver.LiveRegionPolite,
+		},
+		{
+			ID:       "cb",
+			Bounds:   driver.Bounds{Origin: driver.Point{X: 10, Y: 50}, Size: driver.Size{Width: 80, Height: 24}},
+			Role:     driver.RoleCheckbox,
+			Label:    "All",
+			Checked:  driver.CheckedMixed,
+			Expanded: driver.ExpandedTrue,
+			Busy:     true,
+		},
+		{
+			ID:       "off",
+			Bounds:   driver.Bounds{Origin: driver.Point{X: 10, Y: 80}, Size: driver.Size{Width: 80, Height: 24}},
+			Role:     driver.RoleButton,
+			Label:    "Locked",
+			Disabled: true,
+		},
+	}}
+	w.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemCreate, ID: 2, View: driver.KindCanvas},
+		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+		{Kind: driver.ItemEvents, ID: 2, Events: 1 << driver.EventAccessibilityAction},
+		{Kind: driver.ItemCanvas, ID: 2, Drawing: d},
+	}})
+	v := w.view(2)
+	vol := w.element(2, 1)
+	s := vol.spec(v)
+	if s.control != ctSlider || s.name != "Volume" || s.help != "Adjust level" || s.automationID != "vol-id" ||
+		!s.ranged || s.min != 0 || s.max != 100 || s.now != 40 || s.step != 5 || s.valueText != "40%" ||
+		!s.enabled || s.live != driver.LiveRegionPolite {
+		t.Fatalf("slider spec = %+v", s)
+	}
+	if vol.pattern(iidRangeValueProvider) == nil || vol.pattern(iidValueProvider) == nil {
+		t.Fatal("slider part missing RangeValue or Value pattern")
+	}
+
+	cb := w.element(2, 2)
+	cs := cb.spec(v)
+	if cs.control != ctCheckBox || cs.toggle != 2 || !cs.expandable || !cs.expanded || !cs.busy {
+		t.Fatalf("checkbox spec = %+v", cs)
+	}
+	if cb.pattern(iidToggleProvider) == nil || cb.pattern(iidExpandCollapseProvider) == nil {
+		t.Fatal("checkbox part missing Toggle or ExpandCollapse pattern")
+	}
+
+	off := w.element(2, 3)
+	os := off.spec(v)
+	if os.enabled || os.invoke || os.focusable {
+		t.Fatalf("disabled part spec = %+v", os)
+	}
+
+	w.focusCanvasNode(v, "vol")
+	if w.axFocusView != 2 || w.axFocusPart != 1 || !vol.spec(v).focused {
+		t.Fatalf("focusCanvasNode did not focus part 1: view=%d part=%d", w.axFocusView, w.axFocusPart)
+	}
+}
+
 func TestBackdropTransformAndTarget(t *testing.T) {
 	// A translated host with overflow maps its local points (x, y) from target DIPs to (x + ov, y + ov) in the backdrop picture's DIPs.
 	cases := []struct {
@@ -2268,5 +2344,86 @@ func TestPinnedMotionWinsOverTheMachines(t *testing.T) {
 		if animated := scroll.zooming != nil; animated == pinned {
 			t.Errorf("pinned ReduceMotion %v: animated zoom %v", pinned, animated)
 		}
+	}
+}
+
+func TestVideoAlphaRefusedNamesCodec(t *testing.T) {
+	for _, codec := range []videoalpha.Codec{videoalpha.VP8, videoalpha.VP9, videoalpha.HEVC} {
+		msg := alphaRefused(codec)
+		if msg == "" {
+			t.Errorf("alphaRefused(%v) is empty", codec)
+		}
+	}
+}
+
+// TestWindowDragAtBacktracksPastNonHittingSiblings verifies that windowDragAt
+// reaches an earlier title-bar drag handle when later siblings advertise
+// transformed descendants, use PointerEventsBoxNone, or are fully transparent,
+// while still honoring nearer controls and transformed overlays that actually
+// cover the point.
+func TestWindowDragAtBacktracksPastNonHittingSiblings(t *testing.T) {
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{id: 1, kind: driver.KindView, style: visible,
+		frame: driver.Bounds{Size: driver.Size{Width: 1000, Height: 640}}}
+	titleBar := &view{id: 2, kind: driver.KindView, parent: root, style: visible,
+		frame: driver.Bounds{Size: driver.Size{Width: 1000, Height: 40}},
+		props: driver.ViewProps{WindowDrag: driver.WindowDragOn}}
+	controls := &view{id: 3, kind: driver.KindView, parent: titleBar, style: visible,
+		frame: driver.Bounds{Origin: driver.Point{X: 6, Y: 6}, Size: driver.Size{Width: 66, Height: 28}},
+		props: driver.ViewProps{WindowDrag: driver.WindowDragOff}}
+	button := &view{id: 4, kind: driver.KindView, parent: titleBar, style: visible,
+		frame:  driver.Bounds{Origin: driver.Point{X: 80, Y: 6}, Size: driver.Size{Width: 32, Height: 28}},
+		events: 1 << driver.EventPress}
+	title := &view{id: 5, kind: driver.KindText, parent: titleBar, style: visible,
+		frame: driver.Bounds{Origin: driver.Point{X: 140, Y: 12}, Size: driver.Size{Width: 120, Height: 16}}}
+	titleBar.children = []*view{controls, button, title}
+
+	// Sibling body below the title bar whose descendant carries a Transform,
+	// setting transformedKids so ReachView searches its children for any point.
+	body := &view{id: 6, kind: driver.KindView, parent: root, style: visible,
+		frame:           driver.Bounds{Origin: driver.Point{X: 0, Y: 40}, Size: driver.Size{Width: 1000, Height: 600}},
+		transformedKids: true}
+	toolbar := &view{id: 7, kind: driver.KindView, parent: body,
+		style: driver.ViewStyle{Opacity: 0, Transform: driver.Transform{TranslateY: 6}},
+		frame: driver.Bounds{Origin: driver.Point{X: 300, Y: 540}, Size: driver.Size{Width: 400, Height: 44}}}
+	body.children = []*view{toolbar}
+
+	// Pass-through box-none and fully transparent siblings covering the window.
+	boxNone := &view{id: 8, kind: driver.KindView, parent: root, style: visible,
+		frame: driver.Bounds{Size: driver.Size{Width: 1000, Height: 640}},
+		props: driver.ViewProps{PointerEvents: driver.PointerEventsBoxNone}}
+	invisible := &view{id: 9, kind: driver.KindView, parent: root,
+		style: driver.ViewStyle{Opacity: 0},
+		frame: driver.Bounds{Size: driver.Size{Width: 1000, Height: 40}}}
+
+	root.children = []*view{titleBar, body, boxNone, invisible}
+	w := &window{root: 1, views: []*view{nil, root, titleBar, controls, button, title, body, toolbar, boxNone, invisible}}
+
+	if !w.windowDragAt(driver.Point{X: 400, Y: 20}) {
+		t.Fatal("windowDragAt(empty title bar) = false, want true")
+	}
+	if !w.windowDragAt(driver.Point{X: 180, Y: 20}) {
+		t.Fatal("windowDragAt(title text) = false, want true")
+	}
+	if w.windowDragAt(driver.Point{X: 20, Y: 20}) {
+		t.Fatal("windowDragAt(WindowDragOff controls) = true, want false")
+	}
+	if w.windowDragAt(driver.Point{X: 96, Y: 20}) {
+		t.Fatal("windowDragAt(pressable button) = true, want false")
+	}
+	if w.windowDragAt(driver.Point{X: 400, Y: 120}) {
+		t.Fatal("windowDragAt(body below title bar) = true, want false")
+	}
+
+	// A transformed interactive child that actually lands over the title bar
+	// takes the pointer ahead of the title bar.
+	floating := &view{id: 10, kind: driver.KindView, parent: body,
+		style:  driver.ViewStyle{Opacity: 1, Transform: driver.Transform{TranslateY: -40}},
+		frame:  driver.Bounds{Origin: driver.Point{X: 350, Y: 10}, Size: driver.Size{Width: 100, Height: 30}},
+		events: 1 << driver.EventPress}
+	body.children = append(body.children, floating)
+	w.views = append(w.views, floating)
+	if w.windowDragAt(driver.Point{X: 400, Y: 20}) {
+		t.Fatal("windowDragAt(transformed pressable child over title bar) = true, want false")
 	}
 }

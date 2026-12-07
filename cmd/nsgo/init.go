@@ -40,9 +40,7 @@ func moduleCollidesWithStd(path string) bool {
 	return false
 }
 
-// initApp writes a new app of template kind into dir: nsgo.yaml, a main
-// package and tests; a TSX app's entry, its tests, tsconfig.json and
-// .gitignore. Outside any module, or with -module, it writes the app's go.mod too, and completeModule then makes the module build.
+// initApp writes a new app of template kind into dir: nsgo.yaml, a main package, tests and a .gitignore for what the tool writes; a TSX app's entry, its tests and tsconfig.json. Outside any module, or with -module, it writes the app's go.mod too, and completeModule then makes the module build. A .gitignore already in dir, such as a repository's own, is kept, with a warning naming the entries it lacks.
 func initApp(ctx context.Context, dir, name, module, kind string) error {
 	if name == "" {
 		var err error
@@ -77,7 +75,7 @@ func initApp(ctx context.Context, dir, name, module, kind string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	files := map[string]*template.Template{"nsgo.yaml": initYAML, "app.go": initApp_, "app_test.go": initTest}
+	files := map[string]*template.Template{"nsgo.yaml": initYAML, "app.go": initApp_, "app_test.go": initTest, ".gitignore": initIgnore}
 	if kind != "go" {
 		files = map[string]*template.Template{"nsgo.yaml": initYAML, "main.go": initTSXMain, "App.tsx": initTSX,
 			"app.test.tsx": initTSXTest, "tsconfig.json": initTSConfig, ".gitignore": initIgnore}
@@ -87,6 +85,12 @@ func initApp(ctx context.Context, dir, name, module, kind string) error {
 	}
 	if newModule {
 		files["go.mod"] = initMod
+	}
+	ignore := filepath.Join(dir, ".gitignore")
+	if _, err := os.Stat(ignore); err == nil {
+		delete(files, ".gitignore")
+	} else {
+		ignore = ""
 	}
 	names := slices.Sorted(maps.Keys(files))
 	for _, file := range names {
@@ -106,6 +110,14 @@ func initApp(ctx context.Context, dir, name, module, kind string) error {
 			return err
 		}
 		done("create %s", rel(filepath.Join(dir, file)))
+	}
+	if ignore != "" {
+		// The check is advisory: the app is already written, so an unreadable .gitignore only warns rather than failing an init a rerun would refuse.
+		if lacks, err := gitignoreLacks(ignore); err != nil {
+			warn("%s is kept and could not be checked for .nsgo/ and dist/: %v", rel(ignore), err)
+		} else if len(lacks) > 0 {
+			warn("%s is kept and does not ignore %s, which nsgo writes", rel(ignore), strings.Join(lacks, " or "))
+		}
 	}
 	if err := completeModule(ctx, dir, enclosing, newModule); err != nil {
 		return err
@@ -263,10 +275,11 @@ var initYAML = template.Must(template.New("yaml").Parse(`name: {{.Name}}
 id: {{.ID}}
 version: 0.1.0
 
-# macOS and iOS use assets/AppIcon.icon, or assets/AppIcon.icns on macOS; the
-# other targets, and Apple ones without those, use assets/Icon.png. An Apple
-# TV's icon is a wide layered card and an Apple Watch's is drawn in circles,
-# so each takes files of its own; name them here:
+# macOS and iOS use assets/AppIcon.icon with Xcode 26 or later. macOS also
+# accepts assets/AppIcon.icns; with older Xcode it uses that .icns, then
+# assets/Icon.png. The other targets, and Apple ones without those, use the
+# PNG. An Apple TV's icon is a wide layered card and an Apple Watch's is drawn
+# in circles, so each takes files of its own; name them here:
 # icon:
 #   apple: assets/AppIcon.icon  # an Icon Composer .icon; macOS also takes .icns
 #   png: assets/Icon.png        # a square PNG, 1024 pixels wide
@@ -288,10 +301,7 @@ build:
   targets: [macos_arm64, windows_x64, ios_simulator, android_arm64, web]
 `))
 
-var initMod = template.Must(template.New("mod").Parse(`module {{.Module}}
-
-go 1.27.3
-`))
+var initMod = template.Must(template.New("mod").Parse("module {{.Module}}\n\ngo " + strings.TrimPrefix(minGo, "go") + "\n"))
 
 var initApp_ = template.Must(template.New("app").Parse(`// Command {{.Name}} is an NSGo app.
 package main
@@ -307,9 +317,15 @@ import (
 // Root is the app's first screen.
 func Root(cx *core.Scope) core.Node {
 	count := core.NewSignal(cx, 0)
-	return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: 1, Padding: core.All(24), PaddingEnv: core.EnvAll(core.EnvSafeArea), Gap: 16}, Children: []core.Node{
+	return core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(24), PaddingEnv: core.EnvAll(core.EnvSafeArea), Gap: 16}, Children: []core.Node{
 		core.Text{Content: "{{.Name}}", Style: core.Style{FontSize: 28, FontWeight: core.FontWeightBold}},
-		core.Text{ContentFunc: func() string { return fmt.Sprintf("Pressed %d times", count.Get()) }},
+		core.Text{TestID: "presses", ContentFunc: func() string {
+			n := count.Get()
+			if n == 1 {
+				return "Pressed 1 time"
+			}
+			return fmt.Sprintf("Pressed %d times", n)
+		}},
 		base.Button{OnPress: func(core.PressEvent) { count.Update(func(n int) int { return n + 1 }) }, Label: "Press me",
 			Style: core.Style{Background: core.RGB(0x0969da), CornerRadius: 8, Padding: core.Symmetric(10, 16),
 				AlignSelf: core.AlignStart, Active: &core.Style{Opacity: core.Alpha(0.8)}},
@@ -333,8 +349,11 @@ func TestMain(m *testing.M) { nsgotest.Main(m) }
 
 func TestPress(t *testing.T) {
 	app := nsgotest.Start(t, Root)
+	before := app.Find("id:presses").Text
 	app.Press("role:button Press me")
-	app.Find("text:Pressed 1 times")
+	if after := app.Find("id:presses").Text; after == before {
+		t.Fatalf("a press left the count at %q", after)
+	}
 }
 `))
 
@@ -366,7 +385,7 @@ function App() {
   return (
     <View class="flex-1 gap-4 p-6">
       <Text class="text-3xl font-bold">{{.Name}}</Text>
-      <Text>Pressed {count()} times</Text>
+      <Text testID="presses">Pressed {count()} {count() === 1 ? "time" : "times"}</Text>
       <View
         role="button"
         accessibilityLabel="Press me"
@@ -392,7 +411,7 @@ function App() {
   return (
     <View class="flex-1 gap-4 p-6">
       <Text class="text-3xl font-bold">{greet("{{.Name}}")}</Text>
-      <Badge text={` + "`" + `Pressed ${count()} times` + "`" + `} />
+      <Badge testID="presses" text={` + "`" + `Pressed ${count()} ${count() === 1 ? "time" : "times"}` + "`" + `} />
       <View
         role="button"
         accessibilityLabel="Press me"
@@ -418,11 +437,12 @@ import (
 // Badge is a Go component App.tsx renders: its fields are its props, in
 // lower camel case (Text is text).
 type Badge struct {
-	Text string
+	Text   string
+	TestID string
 }
 
 func (b Badge) Render(*core.Scope) core.Node {
-	return core.Text{Content: b.Text, Class: "self-start rounded-full bg-zinc-100 px-3 py-1 text-sm"}
+	return core.Text{Content: b.Text, TestID: b.TestID, Class: "self-start rounded-full bg-zinc-100 px-3 py-1 text-sm"}
 }
 
 // Tally is a Go class App.tsx makes with new: its methods are the
@@ -450,8 +470,9 @@ import { expect, open, test } from "nsgo/test";
 
 test("counts presses", async () => {
   const app = await open("App.tsx");
+  const before = app.value("id:presses");
   await app.press("role:button[Press me]");
-  expect(app.shows("Pressed 1 times")).toBe(true);
+  expect(app.value("id:presses")).not.toBe(before);
 });
 `))
 
@@ -461,6 +482,29 @@ var initTSConfig = template.Must(template.New("tsconfig").Parse(`{
 }
 `))
 
-var initIgnore = template.Must(template.New("ignore").Parse(`.nsgo/
-dist/
-`))
+// ignoredDirs are the directories nsgo writes into an app, the tool's own files and build's packages, which the .gitignore init writes lists.
+var ignoredDirs = []string{".nsgo/", "dist/"}
+
+var initIgnore = template.Must(template.New("ignore").Parse(strings.Join(ignoredDirs, "\n") + "\n"))
+
+// gitignoreLacks is the ignoredDirs the .gitignore at path has no line for, written as dir with an optional leading / or **/ and an optional trailing /, /* or /**.
+func gitignoreLacks(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	have := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(strings.TrimPrefix(line, "**/"), "/")
+		line = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(line, "/**"), "/*"), "/")
+		have[line] = true
+	}
+	var lacks []string
+	for _, d := range ignoredDirs {
+		if !have[strings.TrimSuffix(d, "/")] {
+			lacks = append(lacks, d)
+		}
+	}
+	return lacks, nil
+}

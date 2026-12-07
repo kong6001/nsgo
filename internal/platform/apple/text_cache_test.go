@@ -8,6 +8,16 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
+// measuredCount is how many widths p's Measure cache holds: its first
+// slot and its map.
+func (p *prepared) measuredCount() int {
+	n := len(p.measured)
+	if p.m0Set {
+		n++
+	}
+	return n
+}
+
 // A font request that names the same face must hand back the same font
 // object. Without that, every cell of every frame rebuilds it, which is
 // what this cost before: a frame of the quotes case asked forty times.
@@ -128,14 +138,14 @@ func TestMeasureIsCachedPerWidth(t *testing.T) {
 	defer p.Release()
 
 	a := p.Measure(driver.Points(90))
-	if n := len(p.(*prepared).measured); n != 1 {
+	if n := p.(*prepared).measuredCount(); n != 1 {
 		t.Fatalf("after one measure the cache holds %d entries, want 1", n)
 	}
 	b := p.Measure(driver.Points(90))
 	if a != b {
 		t.Fatalf("the same width measured twice gave %v then %v", a, b)
 	}
-	if n := len(p.(*prepared).measured); n != 1 {
+	if n := p.(*prepared).measuredCount(); n != 1 {
 		t.Fatalf("measuring the same width again left %d entries, want 1", n)
 	}
 }
@@ -152,8 +162,8 @@ func TestMeasureCacheKeysOnWidth(t *testing.T) {
 
 	wide := p.Measure(driver.Auto)
 	narrow := p.Measure(driver.Points(20))
-	if len(p.(*prepared).measured) != 2 {
-		t.Fatalf("two widths left %d entries, want 2", len(p.(*prepared).measured))
+	if p.(*prepared).measuredCount() != 2 {
+		t.Fatalf("two widths left %d entries, want 2", p.(*prepared).measuredCount())
 	}
 	if wide.Width <= narrow.Width {
 		t.Fatalf("a 20pt wrap should be no wider than unwrapped: %v vs %v", narrow, wide)

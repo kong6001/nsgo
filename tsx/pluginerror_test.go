@@ -10,6 +10,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 	"github.com/nsgo-dev/nsgo/tsx"
+	"github.com/nsgo-dev/nsgo/tsx/internal/js"
 	"github.com/nsgo-dev/nsgo/tsx/pkg"
 )
 
@@ -219,7 +220,7 @@ func TestPluginErrorHandlerDoesNotReplaceAViewsBoundary(t *testing.T) {
 mount(() => <Text testID="fail" onPress={() => { throw new Error("view failed"); }}>Fail</Text>);`, pkg.Capabilities{})
 	var attributed, caught, appErrors []error
 	app := nsgotest.Start(t, func(*core.Scope) core.Node {
-		return core.Catch{Try: tsx.View{Package: p, Sandbox: tsx.Sandbox{WebUnisolated: true, OnError: func(err error) { attributed = append(attributed, err) }}}.Render,
+		return core.Catch{Try: tsx.View{Package: p, WebUnisolated: true, OnError: func(err error) { attributed = append(attributed, err) }}.Render,
 			Fallback: func(_ *core.Scope, err error, _ func()) core.Node {
 				caught = append(caught, err)
 				return core.Text{Content: "View failed", TestID: "fallback"}
@@ -261,6 +262,9 @@ export function status() { return caught; }`, pkg.Capabilities{})
 }
 
 func TestPluginCallbackSliceDoesNotFailAnotherCallsResult(t *testing.T) {
+	if !js.Properties().TracksReactions {
+		t.Skip("the engine runs a promise reaction under the call that drains it, not the one that registered it")
+	}
 	if runtime.GOOS == "js" {
 		t.Skip("the browser cannot interrupt JavaScript slices")
 	}

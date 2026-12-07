@@ -53,14 +53,16 @@ type surface struct {
 	display  driver.DisplayClock
 	lastPerf time.Time
 	dirty    bool
+	// dispatchFn overrides engine.Dispatch in unit tests that exercise surface without a running engine.
+	dispatchFn func(driver.Event)
 }
 
 // Run runs app in ArkWeb. Call it from main; it does not return.
 func Run(app engine.App, opts Options) {
 	s := newSurface(opts)
 	engineOpts := engine.Options{
-		ReadAsset: readAsset,
-		Size:      s.size0, Environment: s.env, Appearance: opts.Appearance, Perf: s.perf,
+		ReadAsset: readAsset, NetworkWatcher: networkWatcher{},
+		Size: s.size0, Environment: s.env, Appearance: opts.Appearance, Perf: s.perf,
 	}
 	if paths := js.Global().Get("nsgoSandboxPaths"); paths.Type() == js.TypeObject {
 		engineOpts.DataDir = paths.Get("data").String()
@@ -196,7 +198,21 @@ func (s *surface) frame(at time.Time) {
 func (s *surface) submit(ops []byte) { s.bridge.Call("submit", string(ops)) }
 
 // dispatch hands an event to the engine.
-func (s *surface) dispatch(ev driver.Event) { s.engine.Dispatch(ev) }
+func (s *surface) dispatch(ev driver.Event) {
+	if s.dispatchFn != nil {
+		s.dispatchFn(ev)
+		return
+	}
+	s.engine.Dispatch(ev)
+}
+
+func (s *surface) canDispatch() bool {
+	return s != nil && (s.dispatchFn != nil || s.engine != nil)
+}
+
+func (s *surface) hasBridge(name string) bool {
+	return s != nil && !s.bridge.IsUndefined() && !s.bridge.IsNull() && s.bridge.Get(name).Type() == js.TypeFunction
+}
 
 func (s *surface) device() deviceData {
 	var d deviceData
@@ -232,6 +248,7 @@ func (s *surface) changed() {
 		s.engine.SetEnvironment(env)
 		if s.m != nil {
 			s.m.reportScreenInsets()
+			s.m.reportTabBarSizes()
 		}
 	}
 	size := s.size()
@@ -240,6 +257,7 @@ func (s *surface) changed() {
 		s.engine.Resize(size, driver.Geometry{})
 		if s.m != nil {
 			s.m.reportScreenInsets()
+			s.m.reportTabBarSizes()
 		}
 	}
 }
@@ -383,6 +401,8 @@ func (s *surface) event(args []js.Value) {
 		s.m.scrollPhase(id, driver.EventScrollEnd)
 	case "back":
 		s.dispatch(driver.Event{Kind: driver.EventBack, ID: id})
+	case "tabselect":
+		s.m.tabSelected(id, int(num(2)))
 	case "imageinfo":
 		s.dispatch(driver.Event{Kind: driver.EventImageInfo, Count: uint32(id),
 			Size: driver.Size{Width: driver.Points(num(2)), Height: driver.Points(num(3))}, Text: str(4)})
@@ -396,11 +416,66 @@ func (s *surface) event(args []js.Value) {
 	case "videoerror":
 		s.dispatch(driver.Event{Kind: driver.EventError, ID: id, Text: str(4)})
 	case "webloadstart":
-		s.dispatch(driver.Event{Kind: driver.EventLoadStart, ID: id, Navigation: &driver.WebNavigation{URL: str(4), Loading: true}})
+		nav := decodeWebNavigation(str(4), str(5), int(num(2)), true)
+		s.dispatch(driver.Event{Kind: driver.EventLoadStart, ID: id, Navigation: nav})
+		navCopy := *nav
+		s.dispatch(driver.Event{Kind: driver.EventNavigationStateChange, ID: id, Navigation: &navCopy})
 	case "webload":
-		s.dispatch(driver.Event{Kind: driver.EventLoad, ID: id, Navigation: &driver.WebNavigation{URL: str(4), Title: str(5)}})
+		nav := decodeWebNavigation(str(4), str(5), int(num(2)), false)
+		s.dispatch(driver.Event{Kind: driver.EventLoad, ID: id, Navigation: nav})
+		navCopy := *nav
+		s.dispatch(driver.Event{Kind: driver.EventNavigationStateChange, ID: id, Navigation: &navCopy})
+	case "webnav":
+		flags := int(num(2))
+		nav := decodeWebNavigation(str(4), str(5), flags, flags&4 != 0)
+		s.dispatch(driver.Event{Kind: driver.EventNavigationStateChange, ID: id, Navigation: nav})
 	case "weberror":
-		s.dispatch(driver.Event{Kind: driver.EventError, ID: id, Navigation: &driver.WebNavigation{URL: str(4)}})
+		ev := driver.Event{
+			Kind:       driver.EventError,
+			ID:         id,
+			Text:       str(5),
+			Navigation: &driver.WebNavigation{URL: str(4)},
+		}
+		if code, hasDomain := int(num(2)), int(num(3)) != 0; hasDomain || code != 0 {
+			domain := ""
+			if hasDomain {
+				domain = "ohos.web.webview"
+			}
+			ev.Data = driver.WebFailure{Domain: domain, Code: code}
+		}
+		s.dispatch(ev)
+	case "webmessage":
+		pageURL := str(5)
+		s.dispatch(driver.Event{
+			Kind:      driver.EventMessage,
+			ID:        id,
+			Text:      str(4),
+			URL:       pageURL,
+			Origin:    driver.WebOrigin(pageURL),
+			MainFrame: true,
+		})
+	case "webdownload":
+		if dl, ok := decodeWebDownload(str(4)); ok {
+			s.dispatch(driver.Event{Kind: driver.EventDownload, ID: id, Data: dl})
+		}
+	case "webopenwindow":
+		req := driver.WebWindowRequest{URL: str(4), UserInitiated: int(num(2)) != 0}
+		var ev driver.Event
+		if v := s.m.views[id]; v != nil && v.web != nil {
+			ev = v.web.OpenWindowEvent(req)
+		} else {
+			ev = driver.Event{Kind: driver.EventWebOpenWindow, Data: req}
+		}
+		ev.ID = id
+		s.dispatch(ev)
+	case "webcookies":
+		count := uint32(id)
+		var filter driver.WebCookieFilter
+		if s.m != nil && s.m.cookieFilters != nil {
+			filter = s.m.cookieFilters[count]
+			delete(s.m.cookieFilters, count)
+		}
+		s.dispatch(decodeWebCookiesEvent(count, int(num(2)), str(4), str(5), filter, time.Now()))
 	case "selection":
 		s.m.selectionChanged(id, driver.TextRange{Start: int(num(2)), End: int(num(3))})
 	case "alert":

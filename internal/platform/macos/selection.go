@@ -422,8 +422,12 @@ func surfaceCopy(self objc.ID, _ objc.SEL, _ objc.ID) {
 	}
 	s.selecting.list()
 	pb := objc.ID(apple.Class("NSPasteboard")).Send(sel("generalPasteboard"))
-	pb.Send(sel("clearContents"))
-	pb.Send(sel("setString:forType:"), apple.NSString(s.selecting.model.Text(s.selecting)), apple.NSString(pasteboardText))
+	if item, ok := s.selecting.model.ClipboardItem(s.selecting); ok {
+		if err := writeClipboardItems(pb, []driver.ClipboardItem{item}); err == nil {
+			return
+		}
+	}
+	setClipboardText(pb, s.selecting.model.Text(s.selecting))
 }
 
 // surfaceSelectAll is the surface's selectAll:, which selects the area.
@@ -726,7 +730,7 @@ func isSpeechSubmenu(sub objc.ID) bool {
 		return false
 	}
 	n := objc.Send[int](sub, sel("numberOfItems"))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if objc.Send[objc.SEL](sub.Send(sel("itemAtIndex:"), i), sel("action")) == sel("startSpeaking:") {
 			return true
 		}
@@ -739,7 +743,7 @@ func retargetSubmenu(sub, target objc.ID) {
 		return
 	}
 	n := objc.Send[int](sub, sel("numberOfItems"))
-	for i := 0; i < n; i++ {
+	for i := range n {
 		item := sub.Send(sel("itemAtIndex:"), i)
 		if !objc.Send[bool](item, sel("isSeparatorItem")) {
 			item.Send(selSetTarget, target)
