@@ -1142,7 +1142,7 @@ func TestFieldSelectAllKeyYieldsToApplicationMenu(t *testing.T) {
 			if chosen != 1 {
 				t.Fatalf("the menu item ran %d times, want once", chosen)
 			}
-			if s := app.Find("id:field").Selection; s.Start != 0 || s.End != 0 {
+			if s := app.Find("id:field").Selection; s.Start != 5 || s.End != 5 {
 				t.Fatalf("the menu item left field selection %+v", s)
 			}
 		})
@@ -1281,6 +1281,47 @@ func TestStartAppKeepsTheAppsScope(t *testing.T) {
 	app.Find("id:main")
 }
 
+// Keys provided on the app scope in StartApp are visible via Key.Use inside
+// the main window opened by SetMainView on desktop platforms, both on initial
+// open and after closing and reopening via desktop.OnReopen (#3450).
+func TestStartAppMainViewInheritsProvidedKeys(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless desktop environments")
+	}
+	appKey := core.NewKey("startapp-key", "")
+	for _, os := range []core.OS{core.OSMacOS, core.OSWindows, core.OSLinux} {
+		var seen []string
+		view := func(cx *core.Scope) core.Node {
+			val := appKey.Use(cx)
+			seen = append(seen, val)
+			return core.Text{Content: val, TestID: "provided"}
+		}
+		app := StartApp(t, func(cx *core.Scope) {
+			desktop.SetShutdownMode(cx, desktop.ShutdownOnExplicit)
+			appKey.Provide(cx, "hello-"+string(os))
+			cx.SetMainView(view)
+			desktop.OnReopen(cx, func() {
+				cx.SetMainView(view)
+			})
+		}, Environment(core.Environment{OS: os, Idiom: core.IdiomDesktop}))
+
+		want := "hello-" + string(os)
+		if got := app.Find("id:provided").Text; got != want {
+			t.Fatalf("%v: initial main window read %q, want %q", os, got, want)
+		}
+		if !app.CloseWindow() {
+			t.Fatalf("%v: main window did not close", os)
+		}
+		app.Report(Event{Kind: driver.EventReopen})
+		if got := app.Find("id:provided").Text; got != want {
+			t.Fatalf("%v: reopened main window read %q, want %q", os, got, want)
+		}
+		if !slices.Equal(seen, []string{want, want}) {
+			t.Fatalf("%v: main view reads = %q, want [%q %q]", os, seen, want, want)
+		}
+	}
+}
+
 // A key nothing else takes chooses the enabled application-menu item it is the shortcut of, in a submenu too and a role's own on a Mac; a disabled item takes nothing, and on a Mac, as AppKit stops at the first item with the key, leaves nothing to a later item with it, which Windows chooses; a NotInText one leaves the key to a focused field and keeps it from a later item with it on every desktop, and Linux offers the menu no key pressed without Control, Alt or the logo key while a field has the focus (#710).
 func TestApplicationMenuShortcuts(t *testing.T) {
 	if Target() != "" {
@@ -1326,12 +1367,12 @@ func TestApplicationMenuShortcuts(t *testing.T) {
 		t.Errorf("with the field focused: chose %q, want %q", chosen, want)
 	}
 
-	// Elsewhere the focused field handles the editing roles' keys, which the menu leaves alone, and a disabled item leaves its key to a later one.
+	// Elsewhere the focused field handles the editing roles' keys, and an item with OnSelect takes one when no field does; a disabled item leaves its key to a later one.
 	app = start(core.OSWindows)
 	app.Key("ctrl+c")
 	app.Key("ctrl+r")
 	app.Key("ctrl+e")
-	if want := []string{"reload", "again"}; !slices.Equal(chosen, want) {
+	if want := []string{"copy", "reload", "again"}; !slices.Equal(chosen, want) {
 		t.Errorf("on Windows: chose %q, want %q", chosen, want)
 	}
 	for _, os := range []core.OS{core.OSWindows, core.OSLinux} {
@@ -1545,6 +1586,25 @@ func TestNativeWindowHandleIsEachWindowsOwn(t *testing.T) {
 	if h, ok := desktop.NativeWindow(main); ok {
 		t.Errorf("the main window reports Settings' handle %+v", h)
 	}
+
+	a.SetEnvironment(core.Environment{OS: core.OSLinux, PortalParent: "wayland:app-only"})
+	for name, cx := range map[string]*core.Scope{"the app's own scope": app, "the main window": main, "Settings": settings} {
+		if got := desktop.PortalParent(cx); got != "" {
+			t.Errorf("%s reports portal parent %q from the app's environment", name, got)
+		}
+	}
+
+	const parent = "wayland:settings-handle"
+	a.SetWindowEnvironment("Settings", func(env *core.Environment) { env.PortalParent = parent })
+	if got := desktop.PortalParent(settings); got != parent {
+		t.Errorf("Settings reports portal parent %q, want %q", got, parent)
+	}
+	if got := desktop.CurrentWindow(settings).PortalParent(); got != parent {
+		t.Errorf("Settings Window.PortalParent() = %q, want %q", got, parent)
+	}
+	if got := desktop.PortalParent(main); got != "" {
+		t.Errorf("the main window reports Settings' portal parent %q", got)
+	}
 }
 
 // A window the app opens transparent, shadowless and off the taskbar is recorded so, and the main window's changes to them reach Window.
@@ -1602,6 +1662,45 @@ func TestTransparentWindowCapabilities(t *testing.T) {
 	app.SetEnvironment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, CanMakeWindowsTransparent: true, CanSkipTaskbar: true})
 	app.Find("text:see-through")
 	app.Find("text:off the taskbar")
+}
+
+func TestLiteralPlusShortcutAndHeldKey(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var zooms int
+	app := Start(t, func(cx *core.Scope) core.Node {
+		cx.OnKey("Mod + +", func() { zooms++ })
+		return core.Text{ContentFunc: func() string {
+			switch {
+			case core.KeyHeld(cx, "mod++"):
+				return "zoom chord held"
+			case core.KeyHeld(cx, "+"):
+				return "plus held"
+			default:
+				return "no plus held"
+			}
+		}}
+	}, Environment(core.Environment{OS: core.OSWindows}))
+	app.KeyDown("+")
+	app.Find("text:plus held")
+	app.KeyUp("+")
+	app.Find("text:no plus held")
+	app.KeyDown("ctrl")
+	app.Find("text:no plus held")
+	if zooms != 0 {
+		t.Fatalf("plus and Control pressed separately ran the shortcut %d times", zooms)
+	}
+	app.KeyDown("+")
+	app.Find("text:zoom chord held")
+	app.KeyUp("+")
+	app.Find("text:no plus held")
+	app.KeyUp("ctrl")
+	app.Key("ctrl++")
+	app.Find("text:no plus held")
+	if zooms != 2 {
+		t.Fatalf("two presses of Control+Plus ran the shortcut %d times", zooms)
+	}
 }
 
 func TestMenuShortcutSpellingMatchesDesktop(t *testing.T) {
@@ -1926,6 +2025,39 @@ func TestVerticalBarEdgeOptionAndSetter(t *testing.T) {
 	}
 }
 
+func TestInterfaceOrientationOptionAndSetter(t *testing.T) {
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.Text{ContentFunc: func() string {
+			return cx.Env().InterfaceOrientation().String() + ":" + string(cx.Env().OS())
+		}, TestID: "orient"}
+	}, InterfaceOrientation(core.OrientationLandscapeLeft), Environment(core.Environment{OS: core.OSIOS, Dark: true, InterfaceOrientation: core.OrientationPortrait}))
+
+	if got := app.InterfaceOrientation(); got != core.OrientationLandscapeLeft {
+		t.Fatalf("app.InterfaceOrientation() = %v, want landscape-left", got)
+	}
+	if got := app.Find("id:orient").Text; got != "landscape-left:ios" {
+		t.Fatalf("initial text = %q, want landscape-left:ios", got)
+	}
+	app.SetInterfaceOrientation(core.OrientationLandscapeRight)
+	if got := app.InterfaceOrientation(); got != core.OrientationLandscapeRight {
+		t.Fatalf("after SetInterfaceOrientation(landscape-right): %v", got)
+	}
+	if got := app.Find("id:orient").Text; got != "landscape-right:ios" {
+		t.Fatalf("updated text = %q, want landscape-right:ios (preserving OS)", got)
+	}
+	app.SetInterfaceOrientation(core.OrientationPortraitUpsideDown)
+	if got := app.Find("id:orient").Text; got != "portrait-upside-down:ios" {
+		t.Fatalf("upside-down text = %q, want portrait-upside-down:ios", got)
+	}
+	app.SetInterfaceOrientation(0)
+	if got := app.InterfaceOrientation(); got != 0 {
+		t.Fatalf("after SetInterfaceOrientation(0): %v", got)
+	}
+	if got := app.Find("id:orient").Text; got != "unknown:ios" {
+		t.Fatalf("reset text = %q, want unknown:ios", got)
+	}
+}
+
 func TestAdvanceRespectsPreferredFrameRate(t *testing.T) {
 	var frames []time.Time
 	app := Start(t, func(cx *core.Scope) core.Node {
@@ -2245,7 +2377,7 @@ func TestLocaleOptionChangesOnlyTheLocale(t *testing.T) {
 	if got, want := read(Locale("zh-CN")), fmt.Sprintf(`locale="zh-CN" dark=false drawings=%v`, drawings); got != want {
 		t.Errorf("with Locale = %s, want %s", got, want)
 	}
-	for _, opt := range []Option{Idiom(core.IdiomDesktop), VerticalBarEdge(core.VerticalBarTrailing)} {
+	for _, opt := range []Option{Idiom(core.IdiomDesktop), VerticalBarEdge(core.VerticalBarTrailing), InterfaceOrientation(core.OrientationPortrait)} {
 		if got, want := read(opt), fmt.Sprintf(`locale="" dark=false drawings=%v`, drawings); got != want {
 			t.Errorf("with another part's option = %s, want %s", got, want)
 		}

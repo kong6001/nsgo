@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/shader/wgsl"
@@ -37,6 +39,7 @@ type mockDrawCall struct {
 	baseVertex    int32
 	vao           uint32
 	ibo           uint32
+	indirectBuf   uint32
 	prog          uint32
 	fbo           uint32
 }
@@ -113,19 +116,22 @@ type mockGL struct {
 	drawBufs       []uint32
 	fboAttachments map[[2]uint32]uint32 // (fbo, attach) -> texID
 
-	shaderSources    []string
-	ubBlockBindings  map[string]uint32
-	samplerUniforms  map[string]int32
-	attribCalls      []mockAttribCall
-	uboBinds         []mockUBOBind
-	samplerBinds     []mockSamplerBind
-	texUploads       []mockTexUpload
-	drawCalls        []mockDrawCall
-	copyBufCalls     int
-	blitCalls        int
-	readPixelsCalls  [][4]int32
-	readPixelsSource []byte
-	eglImageTargets  []uintptr
+	shaderSources      []string
+	ubBlockBindings    map[string]uint32
+	samplerUniforms    map[string]int32
+	attribCalls        []mockAttribCall
+	uboBinds           []mockUBOBind
+	samplerBinds       []mockSamplerBind
+	texUploads         []mockTexUpload
+	drawCalls          []mockDrawCall
+	copyBufCalls       int
+	blitCalls          int
+	blitScissorEnabled []bool
+	execLog            []string
+	readPixelsCalls    [][4]int32
+	readPixelsTypes    [][2]uint32 // each ReadPixels call's format and type
+	readPixelsSource   []byte
+	eglImageTargets    []uintptr
 }
 
 func newMockGL() *mockGL {
@@ -246,6 +252,7 @@ func (m *mockGL) CopyBufferSubData(readTarget, writeTarget uint32, readOffset, w
 	dst := m.liveBuffers[m.boundBuffers[writeTarget]]
 	copy(dst[writeOffset:writeOffset+size], src[readOffset:readOffset+size])
 	m.copyBufCalls++
+	m.execLog = append(m.execLog, "copyBuf")
 }
 
 func (m *mockGL) GenVertexArray() uint32 {
@@ -326,6 +333,22 @@ func (m *mockGL) TexSubImage3DOffset(target uint32, level, x, y, z, width, heigh
 		pboOff: offset, isPBO: true,
 	})
 }
+func (m *mockGL) CompressedTexImage2D(target uint32, level int32, internalFormat uint32, width, height, border, imageSize int32, data []byte) {
+}
+func (m *mockGL) CompressedTexSubImage2D(target uint32, level, x, y, width, height int32, format uint32, imageSize int32, data []byte) {
+	m.texUploads = append(m.texUploads, mockTexUpload{
+		target: target, level: level, x: x, y: y, w: width, h: height,
+		data: append([]byte(nil), data...),
+	})
+}
+func (m *mockGL) CompressedTexImage3D(target uint32, level int32, internalFormat uint32, width, height, depth, border, imageSize int32, data []byte) {
+}
+func (m *mockGL) CompressedTexSubImage3D(target uint32, level, x, y, z, width, height, depth int32, format uint32, imageSize int32, data []byte) {
+	m.texUploads = append(m.texUploads, mockTexUpload{
+		target: target, level: level, x: x, y: y, z: z, w: width, h: height, d: depth,
+		data: append([]byte(nil), data...),
+	})
+}
 func (m *mockGL) TexParameteri(target, pname uint32, param int32) {}
 func (m *mockGL) EGLImageTargetTexture2D(target uint32, image uintptr) {
 	m.eglImageTargets = append(m.eglImageTargets, image)
@@ -387,10 +410,13 @@ func (m *mockGL) DrawBuffers(bufs []uint32)            { m.drawBufs = append([]u
 func (m *mockGL) CheckFramebufferStatus(uint32) uint32 { return m.fboStatus }
 func (m *mockGL) BlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1 int32, mask, filter uint32) {
 	m.blitCalls++
+	m.blitScissorEnabled = append(m.blitScissorEnabled, m.enabledCaps[gpuGLScissorTest])
+	m.execLog = append(m.execLog, "blit")
 }
 func (m *mockGL) ReadBuffer(uint32) {}
 func (m *mockGL) ReadPixels(x, y, width, height int32, format, typ uint32, dst []byte) {
 	m.readPixelsCalls = append(m.readPixelsCalls, [4]int32{x, y, width, height})
+	m.readPixelsTypes = append(m.readPixelsTypes, [2]uint32{format, typ})
 	if len(m.readPixelsSource) >= len(dst) {
 		copy(dst, m.readPixelsSource[:len(dst)])
 	}
@@ -419,7 +445,10 @@ func (m *mockGL) BlendColor(r, g, b, a float32) { m.blendColor = [4]float32{r, g
 func (m *mockGL) ClearColor(r, g, b, a float32) { m.clearColor = [4]float32{r, g, b, a} }
 func (m *mockGL) ClearDepthf(d float32)         { m.clearDepth = d }
 func (m *mockGL) ClearStencil(int32)            {}
-func (m *mockGL) Clear(mask uint32)             { m.clearMasks = append(m.clearMasks, mask) }
+func (m *mockGL) Clear(mask uint32) {
+	m.clearMasks = append(m.clearMasks, mask)
+	m.execLog = append(m.execLog, "clear")
+}
 
 func (m *mockGL) DrawArrays(mode uint32, first, count int32) {
 	m.drawCalls = append(m.drawCalls, mockDrawCall{
@@ -455,6 +484,18 @@ func (m *mockGL) DrawElementsInstancedBaseVertex(mode uint32, count int32, typ u
 	m.drawCalls = append(m.drawCalls, mockDrawCall{
 		kind: "elementsInstancedBaseVertex", mode: mode, count: count, typ: typ, offset: offset, instanceCount: instanceCount, baseVertex: baseVertex,
 		vao: m.boundVAO, ibo: m.boundBuffers[gpuGLElementArrayBuffer], prog: m.boundProg, fbo: m.boundFBO,
+	})
+}
+func (m *mockGL) DrawArraysIndirect(mode uint32, offset uintptr) {
+	m.drawCalls = append(m.drawCalls, mockDrawCall{
+		kind: "arraysIndirect", mode: mode, offset: offset,
+		vao: m.boundVAO, indirectBuf: m.boundBuffers[gpuGLDrawIndirectBuffer], prog: m.boundProg, fbo: m.boundFBO,
+	})
+}
+func (m *mockGL) DrawElementsIndirect(mode uint32, typ uint32, offset uintptr) {
+	m.drawCalls = append(m.drawCalls, mockDrawCall{
+		kind: "elementsIndirect", mode: mode, typ: typ, offset: offset,
+		vao: m.boundVAO, ibo: m.boundBuffers[gpuGLElementArrayBuffer], indirectBuf: m.boundBuffers[gpuGLDrawIndirectBuffer], prog: m.boundProg, fbo: m.boundFBO,
 	})
 }
 
@@ -1129,4 +1170,360 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 			t.Errorf("version %v fragment shader missing expected texture/lighting ops:\n%s", ver, src.FragmentSource)
 		}
 	}
+}
+
+func TestGLGPUContextDrawIndirect(t *testing.T) {
+	gl := newMockGL()
+	ctx := newGLGPUContext(gl, false, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+	ir := compileTestWGSL(t, testTexturedLitWGSL)
+
+	_, errs := ctx.executeFrame(driver.GPUFrame{
+		Ops: []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateBuffer, ID: 1, Buffer: &driver.GPUBufferDesc{Size: 64, Usage: driver.GPUBufferVertex}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 2, Buffer: &driver.GPUBufferDesc{Size: 32, Usage: driver.GPUBufferIndex}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 3, Buffer: &driver.GPUBufferDesc{Size: 64, Usage: driver.GPUBufferIndirect}},
+			{Kind: driver.GPUOpCreatePipeline, ID: 4, Pipeline: &driver.GPUPipelineDesc{
+				Vertex:   driver.GPUShaderStage{IR: ir, EntryPoint: "vs_main"},
+				Fragment: driver.GPUShaderStage{IR: ir, EntryPoint: "fs_main"},
+				VertexBuffers: []driver.GPUVertexBufferLayout{{
+					Stride: 12,
+					Attributes: []driver.GPUVertexAttribute{
+						{Location: 0, Offset: 0, Format: driver.GPUVertexFloat32x3},
+					},
+				}},
+			}},
+		},
+		Passes: []driver.GPUPass{{
+			Commands: []driver.GPUCommand{
+				{Kind: driver.GPUCmdSetPipeline, ID: 4},
+				{Kind: driver.GPUCmdSetVertexBuffer, Slot: 0, ID: 1},
+				{Kind: driver.GPUCmdDrawIndirect, ID: 3, Offset: 16},
+				{Kind: driver.GPUCmdSetIndexBuffer, ID: 2, IndexFormat: driver.GPUIndexUint32},
+				{Kind: driver.GPUCmdDrawIndexedIndirect, ID: 3, Offset: 32},
+			},
+		}},
+	}, 7, 64, 64)
+	if len(errs) != 0 {
+		t.Fatalf("indirect draw errs: %+v", errs)
+	}
+	if len(gl.drawCalls) != 2 {
+		t.Fatalf("got %d draw calls, want 2", len(gl.drawCalls))
+	}
+	indGLID := ctx.buffers[3].glID
+	if dc := gl.drawCalls[0]; dc.kind != "arraysIndirect" || dc.mode != gpuGLTriangles || dc.offset != 16 || dc.indirectBuf != indGLID {
+		t.Errorf("draw 0 = %+v, want arraysIndirect offset=16 indirectBuf=%d", dc, indGLID)
+	}
+	if dc := gl.drawCalls[1]; dc.kind != "elementsIndirect" || dc.mode != gpuGLTriangles || dc.typ != gpuGLUnsignedInt || dc.offset != 32 || dc.indirectBuf != indGLID || dc.ibo != ctx.buffers[2].glID {
+		t.Errorf("draw 1 = %+v, want elementsIndirect offset=32 indirectBuf=%d ibo=%d", dc, indGLID, ctx.buffers[2].glID)
+	}
+	if gl.boundBuffers[gpuGLDrawIndirectBuffer] != 0 {
+		t.Errorf("GL_DRAW_INDIRECT_BUFFER left bound to %d, want 0", gl.boundBuffers[gpuGLDrawIndirectBuffer])
+	}
+
+	// Unsupported GL context (GL < 4.0 / ES < 3.1) reports GPUErrorUnsupported without calling indirect draw.
+	ctx.hasDrawIndirect = false
+	gl.drawCalls = nil
+	_, errs = ctx.executeFrame(driver.GPUFrame{
+		Passes: []driver.GPUPass{{
+			Commands: []driver.GPUCommand{
+				{Kind: driver.GPUCmdSetPipeline, ID: 4},
+				{Kind: driver.GPUCmdDrawIndirect, ID: 3, Offset: 0},
+			},
+		}},
+	}, 7, 64, 64)
+	if len(errs) != 1 || errs[0].code != driver.GPUErrorUnsupported {
+		t.Fatalf("unsupported indirect draw errs = %+v, want GPUErrorUnsupported", errs)
+	}
+	if len(gl.drawCalls) != 0 {
+		t.Errorf("unsupported context issued %d draw calls, want 0", len(gl.drawCalls))
+	}
+}
+
+func TestGLGPUCopyPassInterleavedOrder(t *testing.T) {
+	gl := newMockGL()
+	ctx := newGLGPUContext(gl, false, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+
+	frame := driver.GPUFrame{
+		Ops: []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateBuffer, ID: 1, Buffer: &driver.GPUBufferDesc{Size: 16, Usage: driver.GPUBufferCopySrc, Data: make([]byte, 16)}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 2, Buffer: &driver.GPUBufferDesc{Size: 16, Usage: driver.GPUBufferCopyDst}},
+			{Kind: driver.GPUOpCreateTexture, ID: 3, Texture: &driver.GPUTextureDesc{Width: 8, Height: 8, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureRenderAttachment | driver.GPUTextureCopySrc}},
+			{Kind: driver.GPUOpCreateTexture, ID: 4, Texture: &driver.GPUTextureDesc{Width: 8, Height: 8, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureCopyDst | driver.GPUTextureSampled}},
+			{Kind: driver.GPUOpCreateTexture, ID: 5, Texture: &driver.GPUTextureDesc{Width: 8, Height: 8, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureRenderAttachment | driver.GPUTextureCopySrc}},
+			{Kind: driver.GPUOpCreateTexture, ID: 6, Texture: &driver.GPUTextureDesc{Width: 8, Height: 8, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureCopyDst}},
+		},
+		Copies: []driver.GPUCopyOp{
+			{Kind: driver.GPUCopyBufferToBuffer, PassIndex: 0, SrcID: 1, DstID: 2, Size: 16},
+			{Kind: driver.GPUCopyTextureToTexture, PassIndex: 1, SrcID: 3, DstID: 4, Width: 8, Height: 8, Layers: 1},
+			{Kind: driver.GPUCopyTextureToTexture, PassIndex: 2, SrcID: 5, DstID: 6, Width: 8, Height: 8, Layers: 1},
+		},
+		Passes: []driver.GPUPass{
+			{
+				ColorAttachments: []driver.GPUColorAttachment{{Texture: 3, LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore, ClearColor: driver.RGB(0xff0000)}},
+				Commands:         []driver.GPUCommand{{Kind: driver.GPUCmdSetScissor, I0: 0, I1: 0, I2: 2, I3: 2}},
+			},
+			{
+				ColorAttachments: []driver.GPUColorAttachment{{Texture: 5, LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore, ClearColor: driver.RGB(0x00ff00)}},
+			},
+		},
+	}
+
+	_, errs := ctx.executeFrame(frame, 1, 8, 8)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errs: %+v", errs)
+	}
+	wantLog := []string{"copyBuf", "clear", "blit", "clear", "blit"}
+	if !slices.Equal(gl.execLog, wantLog) {
+		t.Fatalf("execLog = %v, want %v", gl.execLog, wantLog)
+	}
+	for i, sc := range gl.blitScissorEnabled {
+		if sc {
+			t.Errorf("blit %d ran with GL_SCISSOR_TEST enabled", i)
+		}
+	}
+	if !ctx.textures[4].rendered || !ctx.textures[6].rendered {
+		t.Errorf("copied render-target textures should inherit rendered=true, got dst4=%v dst6=%v", ctx.textures[4].rendered, ctx.textures[6].rendered)
+	}
+}
+
+type mockTimerGL struct {
+	*mockGL
+	supported  bool
+	hasDisj    bool
+	disjoint   bool
+	available  bool
+	nextNS     uint64
+	stepNS     uint64
+	liveQuery  map[uint32]uint64
+	activeQ    uint32
+	beginCount int
+	endCount   int
+}
+
+func newMockTimerGL(supported, hasDisjoint bool) *mockTimerGL {
+	return &mockTimerGL{
+		mockGL:    newMockGL(),
+		supported: supported,
+		hasDisj:   hasDisjoint,
+		stepNS:    500_000,
+		liveQuery: map[uint32]uint64{},
+	}
+}
+
+func (m *mockTimerGL) GetIntegerv(pname uint32) int32 {
+	if pname == gpuGLGPUDisjoint {
+		if m.disjoint {
+			m.disjoint = false
+			return 1
+		}
+		return 0
+	}
+	return m.mockGL.GetIntegerv(pname)
+}
+
+func (m *mockTimerGL) SupportsTimerQueries() (bool, bool) { return m.supported, m.hasDisj }
+
+func (m *mockTimerGL) GenQuery() uint32 {
+	id := m.alloc()
+	m.nextNS += m.stepNS
+	m.liveQuery[id] = m.nextNS
+	return id
+}
+
+func (m *mockTimerGL) DeleteQuery(id uint32) { delete(m.liveQuery, id) }
+
+func (m *mockTimerGL) BeginQuery(target, id uint32) {
+	if target == gpuGLTimeElapsed {
+		m.activeQ = id
+		m.beginCount++
+	}
+}
+
+func (m *mockTimerGL) EndQuery(target uint32) {
+	if target == gpuGLTimeElapsed {
+		m.activeQ = 0
+		m.endCount++
+	}
+}
+
+func (m *mockTimerGL) QueryResultAvailable(uint32) bool { return m.available }
+func (m *mockTimerGL) QueryResultUI64(id uint32) uint64 { return m.liveQuery[id] }
+
+func TestGLGPUTimestampQueries(t *testing.T) {
+	// Unsupported GL driver leaves TimestampQueries false.
+	unGL := newMockTimerGL(false, false)
+	unCtx := newGLGPUContext(unGL, false, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+	if unCtx.features.TimestampQueries {
+		t.Fatal("expected TimestampQueries=false when timer queries unsupported")
+	}
+
+	// Supported GL driver with EXT_disjoint_timer_query.
+	gl := newMockTimerGL(true, true)
+	ctx := newGLGPUContext(gl, true, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+	if !ctx.features.TimestampQueries {
+		t.Fatal("expected TimestampQueries=true when timer queries supported")
+	}
+
+	// Frame 1: two timed passes around one untimed pass; results not available yet.
+	_, errs := ctx.executeFrame(driver.GPUFrame{
+		Passes: []driver.GPUPass{
+			{TimingLabel: "light", ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}}},
+			{ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadLoad, StoreOp: driver.GPUStoreStore}}},
+			{TimingLabel: "heavy", TimestampQueryID: 12, ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}}},
+		},
+	}, 1, 16, 16)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errs: %+v", errs)
+	}
+	if gl.beginCount != 2 || gl.endCount != 2 || len(gl.liveQuery) != 2 {
+		t.Fatalf("queries begin=%d end=%d live=%d, want 2/2/2", gl.beginCount, gl.endCount, len(gl.liveQuery))
+	}
+	if batches := ctx.drainTimings(false); len(batches) != 0 {
+		t.Fatalf("expected 0 batches before available, got %+v", batches)
+	}
+
+	// Make results available and drain without blocking.
+	gl.available = true
+	batches := ctx.drainTimings(false)
+	if len(batches) != 1 || len(batches[0]) != 2 {
+		t.Fatalf("drainTimings = %+v, want 1 batch of 2 passes", batches)
+	}
+	if batches[0][0].Label != "light" || batches[0][0].PassIndex != 0 || batches[0][0].Duration != 500*time.Microsecond {
+		t.Errorf("batch[0] = %+v, want light@0 500us", batches[0][0])
+	}
+	if batches[0][1].Label != "heavy" || batches[0][1].PassIndex != 2 || batches[0][1].QueryID != 12 || batches[0][1].Duration != time.Millisecond {
+		t.Errorf("batch[1] = %+v, want heavy@2 q=12 1ms", batches[0][1])
+	}
+	if len(gl.liveQuery) != 0 {
+		t.Fatalf("leaked %d GL queries after drain", len(gl.liveQuery))
+	}
+
+	// Disjoint frame discards timings and deletes queries.
+	gl.available = false
+	ctx.executeFrame(driver.GPUFrame{
+		Passes: []driver.GPUPass{{TimingLabel: "disjoint-pass", ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}}}},
+	}, 1, 16, 16)
+	gl.disjoint = true
+	gl.available = true
+	if batches := ctx.drainTimings(false); len(batches) != 0 {
+		t.Fatalf("disjoint frame returned timings %+v, want empty", batches)
+	}
+	if len(gl.liveQuery) != 0 {
+		t.Fatalf("disjoint frame leaked %d GL queries", len(gl.liveQuery))
+	}
+
+	// destroyAll deletes pending uncollected GL queries.
+	gl.available = false
+	ctx.executeFrame(driver.GPUFrame{
+		Passes: []driver.GPUPass{{TimingLabel: "pending", ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}}}},
+	}, 1, 16, 16)
+	if len(gl.liveQuery) != 1 {
+		t.Fatalf("expected 1 live query before destroyAll, got %d", len(gl.liveQuery))
+	}
+	ctx.destroyAll()
+	if len(gl.liveQuery) != 0 {
+		t.Fatalf("destroyAll leaked %d GL queries", len(gl.liveQuery))
+	}
+}
+
+func TestGLGPUCompressedTextureFormatsAndUpload(t *testing.T) {
+	gl := newMockGL()
+	ctx := newGLGPUContext(gl, true, 1, driver.DefaultGPULimits(), driver.GPUFeatures{
+		TextureCompressionBC:   true,
+		TextureCompressionETC2: true,
+		TextureCompressionASTC: true,
+	})
+	for _, tc := range []struct {
+		fm   driver.GPUTextureFormat
+		want uint32
+	}{
+		{driver.GPUFormatBC1RGBAUnorm, gpuGLCompressedDXT1},
+		{driver.GPUFormatBC1RGBAUnormSRGB, gpuGLCompressedSDXT1},
+		{driver.GPUFormatBC3RGBAUnorm, gpuGLCompressedDXT5},
+		{driver.GPUFormatBC3RGBAUnormSRGB, gpuGLCompressedSDXT5},
+		{driver.GPUFormatBC7RGBAUnorm, gpuGLCompressedBPTC},
+		{driver.GPUFormatBC7RGBAUnormSRGB, gpuGLCompressedSBPTC},
+		{driver.GPUFormatETC2RGB8Unorm, gpuGLCompressedETC2RGB},
+		{driver.GPUFormatETC2RGB8UnormSRGB, gpuGLCompressedSETC2R},
+		{driver.GPUFormatETC2RGBA8Unorm, gpuGLCompressedETC2A},
+		{driver.GPUFormatETC2RGBA8UnormSRGB, gpuGLCompressedSETC2A},
+		{driver.GPUFormatASTC4x4Unorm, gpuGLCompressedASTC4},
+		{driver.GPUFormatASTC4x4UnormSRGB, gpuGLCompressedSASTC4},
+	} {
+		internalFmt, _, _, _, ok := glTextureFormatInfo(tc.fm)
+		if !ok || uint32(internalFmt) != tc.want {
+			t.Errorf("glTextureFormatInfo(%s) = (0x%x, %v), want (0x%x, true)", tc.fm, internalFmt, ok, tc.want)
+		}
+	}
+
+	blocks := make([]byte, 32) // 8x4 ETC2 RGBA8 sRGB = 2 blocks * 16 bytes
+	frame := driver.GPUFrame{
+		Ops: []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateTexture, ID: 1, Texture: &driver.GPUTextureDesc{
+				Width: 8, Height: 4, Format: driver.GPUFormatETC2RGBA8UnormSRGB, Usage: driver.GPUTextureSampled | driver.GPUTextureCopyDst,
+			}},
+			{Kind: driver.GPUOpWriteTexture, ID: 1, TextureDst: driver.GPUTextureCopy{Texture: 1}, Data: blocks},
+		},
+	}
+	_, errs := ctx.executeFrame(frame, 1, 16, 16)
+	if len(errs) != 0 {
+		t.Fatalf("compressed upload errs: %+v", errs)
+	}
+	if len(gl.texUploads) != 1 || len(gl.texUploads[0].data) != 32 {
+		t.Fatalf("expected 1 compressed texUpload of 32 bytes, got %+v", gl.texUploads)
+	}
+}
+
+// A rendered float or packed texture reads back in the software GPU's layout: RGBA16Float as little-endian half floats, RGB10A2Unorm packed, both top row first (#3606).
+func TestGLGPUReadbackFloatAndPackedFormats(t *testing.T) {
+	for _, es := range []bool{false, true} {
+		gl := newMockGL()
+		ctx := newGLGPUContext(gl, es, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+		rendered := func(id driver.GPUID, format driver.GPUTextureFormat) []driver.GPUResourceOp {
+			return []driver.GPUResourceOp{{Kind: driver.GPUOpCreateTexture, ID: id, Texture: &driver.GPUTextureDesc{Width: 1, Height: 2, Format: format, Usage: driver.GPUTextureRenderAttachment | driver.GPUTextureCopySrc}}}
+		}
+		pass := func(id driver.GPUID) driver.GPUPass {
+			return driver.GPUPass{ColorAttachments: []driver.GPUColorAttachment{{Texture: id, LoadOp: driver.GPULoadClear}}}
+		}
+
+		// glReadPixels returns rows bottom first: the bottom pixel (0.5, 1, 2.5, 1), the top (-2, 0.25, 0, 0.5).
+		gl.readPixelsSource = packFloats(0.5, 1, 2.5, 1, -2, 0.25, 0, 0.5)
+		frame := driver.GPUFrame{Generation: 1, Ops: append(rendered(1, driver.GPUFormatRGBA16Float),
+			driver.GPUResourceOp{Kind: driver.GPUOpReadTexture, ID: 1, ReadbackID: 1}), Passes: []driver.GPUPass{pass(1)}}
+		rbs, errs := ctx.executeFrame(frame, 0, 1, 2)
+		if len(errs) != 0 || len(rbs) != 1 {
+			t.Fatalf("es=%v RGBA16Float: readbacks %+v, errs %+v", es, rbs, errs)
+		}
+		want := []byte{0x00, 0xc0, 0x00, 0x34, 0x00, 0x00, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c, 0x00, 0x41, 0x00, 0x3c}
+		if !bytes.Equal(rbs[0].pixels, want) {
+			t.Errorf("es=%v RGBA16Float readback = % x, want % x", es, rbs[0].pixels, want)
+		}
+		if got := gl.readPixelsTypes[len(gl.readPixelsTypes)-1]; got != [2]uint32{gpuGLRGBA, gpuGLFloat} {
+			t.Errorf("es=%v RGBA16Float read as %#x, want RGBA FLOAT", es, got)
+		}
+
+		// RGB10A2Unorm reads packed, as GL_UNSIGNED_INT_2_10_10_10_REV stores it.
+		gl.readPixelsSource = []byte{1, 2, 3, 4, 5, 6, 7, 8}
+		frame = driver.GPUFrame{Generation: 1, Ops: append(rendered(2, driver.GPUFormatRGB10A2Unorm),
+			driver.GPUResourceOp{Kind: driver.GPUOpReadTexture, ID: 2, ReadbackID: 2}), Passes: []driver.GPUPass{pass(2)}}
+		rbs, errs = ctx.executeFrame(frame, 0, 1, 2)
+		if len(errs) != 0 || len(rbs) != 1 {
+			t.Fatalf("es=%v RGB10A2Unorm: readbacks %+v, errs %+v", es, rbs, errs)
+		}
+		if want := []byte{5, 6, 7, 8, 1, 2, 3, 4}; !bytes.Equal(rbs[0].pixels, want) {
+			t.Errorf("es=%v RGB10A2Unorm readback = %v, want %v", es, rbs[0].pixels, want)
+		}
+		if got := gl.readPixelsTypes[len(gl.readPixelsTypes)-1]; got != [2]uint32{gpuGLRGBA, gpuGLUnsignedInt2101010R} {
+			t.Errorf("es=%v RGB10A2Unorm read as %#x, want RGBA UNSIGNED_INT_2_10_10_10_REV", es, got)
+		}
+	}
+}
+
+// packFloats is vals as little-endian float32s.
+func packFloats(vals ...float32) []byte {
+	out := make([]byte, 0, len(vals)*4)
+	for _, v := range vals {
+		out = binary.LittleEndian.AppendUint32(out, math.Float32bits(v))
+	}
+	return out
 }

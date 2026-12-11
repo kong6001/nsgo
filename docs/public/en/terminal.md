@@ -1,11 +1,13 @@
 ---
 title: Terminal
-description: Run a program or show a remote session in a terminal grid.
+description: Run a program or show a remote session in a terminal.
 group: Core concepts
-order: 63
+order: 35
 ---
 
-`base/terminal` provides a session (`Terminal`) and its unstyled `View`; `ui/terminal` wraps `View` in `ui`'s look for the default context menu and touch key bar. Desktops run local programs; iOS, tvOS, Android arm64 (Android 10 / API 29 and later) and browsers use `Options.Conn`, an `io.ReadWriteCloser` connected to a remote program (Android x86_64 is not supported). The app owns the session and closes it when finished.
+## A session
+
+`base/terminal` runs a terminal session and shows it; `ui/terminal` adds `ui`'s look, a context menu and a touch key bar. The app creates the session and closes it.
 
 ```go
 t, err := terminal.New(terminal.Options{CursorBlink: true})
@@ -20,40 +22,39 @@ return terminal.View{
 }
 ```
 
-`Options.Cursor` chooses the default block, bar or underline. `CursorBlink` enables its default blinking; zero remains steady. Programs override shape and blinking through DECSCUSR or DEC mode 12. An unfocused cursor is hollow and steady; composition and reduced motion also keep it steady. The platform's animation clock drives blinking without engine redraws of the terminal text.
+- Desktops run a local program; set `Command` to choose it.
+- Phones and browsers connect to a remote program through `Options.Conn`, an `io.ReadWriteCloser` such as a WebSocket adapter.
+- The browser build embeds libghostty-vt as WebAssembly, with nothing to install.
+- `Options.OnOutput` receives a copy of each raw output chunk (for observing custom OSC sequences) outside the terminal's lock, and `Options.OnDir` fires when the shell reports a changed working directory (OSC 7).
+- `Terminal.Pid` returns the spawned PTY child's OS process ID (or `0` for `Options.Conn`, before launch, or on platforms without local PTYs).
+- `Terminal.AltScreen`, `Terminal.Modes` (active screen, bracketed paste, cursor/keypad modes, mouse tracking, synchronized output, focus events, modifyOtherKeys and Kitty keyboard flags), `Terminal.VT` (VT/ANSI snapshot of screen, scrollback and modes) and `Terminal.Reset` inspect and reset a live session without stopping its program.
 
-`View.Font`, `Theme` and `DarkTheme` set the font and palette. The grid draws Unicode box-drawing and block characters and Powerline separators U+E0B0–U+E0B7 itself, aligning adjoining cells to device pixels. Other text uses platform fonts and their fallbacks.
+## Look and grid size
 
-`MinimumContrast` raises ordinary text's contrast against its actual cell background, including inverse colors, faint text and selection. Values 1–21 use WCAG's contrast ratio; zero preserves colors. Graphics and emoji keep their colors. With `Transparent`, contrast still uses the terminal's configured background.
+- `Font`, `Theme` and `DarkTheme` set the font and colors.
+- `MinimumContrast: 4.5` keeps text readable on any background.
+- `Padding` and `PaddingColor` set the space around the grid.
+- `Options.Cursor` and `CursorBlink` set the initial cursor; `Terminal.SetCursor` and `Terminal.SetCursorBlink` update them on a running terminal.
+- By default, a mounted `View` derives its columns and rows from its pixel size. Set `Cols` or `Rows` on `View`, or call `Ref.SetGridSize(cols, rows)`, to apply an explicit grid size to the view and its backing PTY; zero returns that axis to automatic sizing.
 
-`Padding` leaves room outside the grid, in points. `PaddingColor` chooses its background:
+## Search and command marks
 
-| Value | Behavior |
-| --- | --- |
-| `PaddingBackground` | Terminal background, including OSC 11 changes |
-| `PaddingExtend` | Nearest cell background; on the primary screen, suppress top/bottom extension beside prompt rows, Powerline rows or rows containing a default-background cell |
-| `PaddingExtendAlways` | Extend every edge without those exceptions |
+- `Search(text)` highlights ASCII case-insensitive literal matches, and `SearchWith(query, opts)` adds `SearchOptions` (`CaseSensitive`, `Regex`, `WholeWord`), returning any regex compile error without altering existing search state. `SearchNext` and `SearchPrevious` step through matches, `SearchStatus` reads progress and counts, and `EndSearch` clears them.
+- When the shell emits OSC 133 shell integration markers, `Options.OnCommandMark` reports prompt start (`A`), input start (`B`), output start (`C`) and command end (`D`) as structured `CommandMark` events with command text and exit status when available.
+- `Terminal.CommandMarks` lists the marks currently in the scrollback and screen; `Terminal.PreviousCommandMark` and `Terminal.NextCommandMark` (and the `PreviousCommandMark` / `NextCommandMark` actions in `Keybinds` or `Ref.Perform`) jump between command prompts in the scrollback.
 
-TSX apps import `tsx/terminal` for its effect to register `Terminal` in `nsgo/base`. The props are `cursorBlink`, `minimumContrast` and `paddingColor`; the latter accepts `background`, `extend` and `extend-always`. Appearance props can change while the session continues.
+## Keys and zoom
 
-## In a browser
+`Keybinds` changes shortcuts. By default `mod+=` and `mod+-` zoom and `mod+0` resets. Set `OptionAsMeta: true` on `View` to send Meta/ESC-prefixed keystrokes for Option-modified keys on macOS instead of typing composed or accented characters (the default when false).
 
-The app embeds the pinned libghostty-vt WebAssembly module and runs the same terminal view and input path. Building the app needs no Zig, native library installation or runtime download.
-
-Adapt the browser's WebSocket to `io.ReadWriteCloser`: send binary bytes and join or split incoming messages as a stream. The app and its server own authentication, reconnecting and any resize/control messages; NSGo consumes terminal bytes. The [browser acceptance fixture](https://github.com/nsgo-dev/nsgo/blob/main/internal/testhost/testdata/terminalweb/socket_js_test.go) shows a complete byte-stream adapter with close handling.
-
-## Actions and zoom
-
-`View.Keybinds` overrides defaults with `Keybind{Key, Action, Amount}`. Keys use the same names as `Scope.OnKey`, such as `mod+=` or `ctrl+shift+c`. Later entries win. Bindings run while this terminal's input has the focus and no input method is composing.
-
-The actions are `CopyToClipboard`, `PasteFromClipboard`, `SelectAll`, `ClearScreen`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`, `SetFontSize` and `Ignore`. Window and tab actions belong in the app's keymap. `Ignore` consumes a key without sending it to the program.
-
-By default, `mod+=` and `mod+shift+=` increase the font by one point, `mod+-` decreases it, and `mod+0` resets to `View.Font.Size` (13 when unset). `Amount` sets the step for increase/decrease, one when zero, or the size for `SetFontSize`. Sizes clamp to 1–255 points; nonfinite requests are ignored. Zoom keeps the session and outer view, updates the grid's rows and columns, and resizes the program.
+While the terminal input has focus, its bindings win over ordinary app shortcuts, even if the app rebinds them later. For example, Control+D still reaches the shell on Linux. To keep a shortcut for the app, bind it in the app and list it in `PassKeys` on either the base or styled terminal. Entries are single strokes, use the same aliases as `OnKey`, and take precedence over `Keybinds`.
 
 ```go
+cx.OnKey("ctrl+shift+p", openPalette)
 ref := &terminal.Ref{}
 view := terminal.View{
 	Terminal: session, Ref: ref,
+	PassKeys: []string{"ctrl+shift+p"},
 	Keybinds: []terminal.Keybind{
 		{Key: "ctrl+shift+k", Action: terminal.ClearScreen},
 		{Key: "mod+=", Action: terminal.IncreaseFontSize, Amount: 2},
@@ -61,21 +62,17 @@ view := terminal.View{
 }
 ```
 
-`Ref.FontSize()` is tracked for controls that display it; `Ref.SetFontSize(size)` and `Ref.Perform(action, amount)` run on the app's engine, as event handlers do. `Perform` reports whether an action is available. An unmounted ref returns zero size and refuses actions.
+`Ref.SetFontSize` and `Ref.Perform` run actions from the app's own controls. `Ref.ScrollToTop`, `Ref.ScrollToBottom`, `Ref.ScrollLines` and `Ref.ScrollPages` (plus the `ScrollToTop`, `ScrollToBottom`, `ScrollPageUp` and `ScrollPageDown` actions) scroll the viewport on the primary screen.
 
-## Context menu
+To encode or send named keystrokes programmatically (such as `"ctrl+shift+left"`, `"alt+b"` or `"enter"`), call `terminal.EncodeKey(name, modes)` with explicit `KeyModes` (or `term.Modes().KeyModes()`), or `term.EncodeKey(name)` and `term.SendKey(name)` to use a running terminal's live modes.
 
-A secondary click opens an unstyled `base.ContextMenu` on `base/terminal.View` with localized Copy, Paste, Select All and Clear items. `ui/terminal.View` styles both that menu and the touch key bar in `ui`'s theme colors, with the app's styles and style functions merged on top; the app's classes apply under that look. Copy requires a selection. Clear removes content above the prompt and is disabled on the alternate screen. Touch screens use the context menu's long-press presentation. Style the surface with `MenuClass`/`MenuStyle`/`MenuStyleFunc`, the items with `MenuItemClass`/`MenuItemStyle`/`MenuItemStyleFunc`, and an optional leading node per item, such as an icon, with `MenuItemLeading`.
+## Mouse and menus
 
-Set `RightClickAction` to `RightClickPaste`, `RightClickCopy`, `RightClickCopyOrPaste` (copy a selection, otherwise paste), or `RightClickIgnore`. Ignore leaves the event for an enclosing app menu; use it when supplying a styled `ui.ContextMenu` that calls the ref's actions.
+- Programs that ask for the mouse get clicks and drags; Shift still selects. `MouseReporting` returning false keeps the mouse for selection.
+- Right-click opens Copy, Paste, Select All and Clear. `RightClickAction` changes it.
+- Programs can show images with the Kitty protocol; `Options.ImageLimit` caps their memory.
 
-Import `tsx/terminal` to register `<Terminal>` in `nsgo/base`. Its reactive `keybinds` and `rightClickAction` props update the view while keeping the session. Action values use Ghostty names such as `increase_font_size` and `copy_to_clipboard`; right-click values are `context-menu`, `paste`, `copy`, `copy-or-paste` and `ignore`. The `menuClass`, `menuStyle`, `menuItemClass` and `menuItemStyle` props style the menu under the Go names in lower camel case; the style functions, `MenuItemLeading` and `ui/terminal` are Go only.
+## Links and the clipboard
 
-## Mouse reports
-
-Programs that enable mouse tracking receive the requested presses, releases, drags and hover, encoded by libghostty-vt in their selected protocol. Shift bypasses click and drag capture for selection. `View.MouseReporting` is an optional reactive `func() bool`, true when nil; return false to keep mouse selection and native scrollback scrolling even while a program asks for capture. A program's right click takes priority over an enclosing context menu while reporting is enabled.
-
-On the alternate screen, with alternate scroll mode enabled and no mouse tracking requested, vertical wheel input becomes cursor keys, following normal or application cursor-key mode. `MouseScrollMultiplier{Precision: 1, Discrete: 3}` sets the default report counts for touchpads and wheels; zero uses those defaults, and positive values are clamped to 0.01–10,000. Fractional input accumulates until a complete step is available. The normal scrollback keeps the platform's native scrolling and inertia.
-
-Import `tsx/terminal` to register `<Terminal>` in `nsgo/base`. Its `mouseReporting` prop defaults to true; `mouseScrollPrecision` and `mouseScrollDiscrete` set the multipliers.
-
+- Command-click (Control-click on Windows and Linux) activates OSC 8 hyperlinks, detected URLs and existing local paths, opening URLs with `Scope.OpenURL` and local paths with `Scope.OpenFile` by default. Set `OnOpenLink` on `View` to intercept activation with a `Link` (`URL`, resolved absolute `Path`, and 1-based `Line` and `Column` from a trailing `:line[:col]` suffix when present); return true to handle or suppress the link, or false to fall back to the default. Set `NoLinkHighlight: true` on `View` to turn off the hover underline without disabling modifier-click activation.
+- Programs cannot read or write the clipboard unless `AllowClipboardRead` and `AllowClipboardWrite` allow it.

@@ -76,7 +76,7 @@ func TestAllSurfaceBindingsFollowEveryWindow(t *testing.T) {
 		if len(items) == 0 {
 			t.Fatalf("surface %d was sent no keymap", id)
 		}
-		return items[len(items)-1].Keys
+		return items[len(items)-1].Keys()
 	}
 	press := func(id uint32) {
 		t.Helper()
@@ -201,7 +201,7 @@ func TestAllSurfaceBindingsFollowTheirHomeVisibility(t *testing.T) {
 		if len(items) == 0 {
 			t.Fatalf("surface %d was sent no keymap", s.ID())
 		}
-		id, _ := driver.FindKey(items[len(items)-1].Keys, []string{key}, 0, false)
+		id, _ := driver.FindKey(items[len(items)-1].Keys(), []string{key}, 0, false)
 		w.items[s.ID()] = append(w.items[s.ID()], items[len(items)-1])
 		return id
 	}
@@ -295,18 +295,18 @@ func TestYieldingBindingsFollowTheMenuBarShown(t *testing.T) {
 		w.commit()
 		items := w.take(1, driver.ItemKeymap)
 		if os != OSMacOS {
-			if len(items) > 0 && len(items[len(items)-1].Keys) != 1 {
+			if len(items) > 0 && len(items[len(items)-1].Keys()) != 1 {
 				t.Fatalf("%s: with the app's menu item enabled, the main window was sent %+v, want mod+r kept", os, items)
 			}
 			continue
 		}
-		if len(items) == 0 || len(items[len(items)-1].Keys) != 0 {
+		if len(items) == 0 || len(items[len(items)-1].Keys()) != 0 {
 			t.Fatalf("%s: with the app's menu item enabled, the main window was sent %+v, want mod+r left to the menu", os, items)
 		}
 		enabled.Set(false)
 		w.commit()
 		items = w.take(1, driver.ItemKeymap)
-		if len(items) == 0 || len(items[len(items)-1].Keys) != 1 {
+		if len(items) == 0 || len(items[len(items)-1].Keys()) != 1 {
 			t.Fatalf("%s: with the app's menu item disabled, the main window was sent %+v, want mod+r back", os, items)
 		}
 	}
@@ -327,7 +327,7 @@ func TestBindingsYieldToTheFocusedControl(t *testing.T) {
 	})
 	for _, it := range h.commit().Items {
 		if it.Kind == driver.ItemKeymap {
-			keymap = it.Keys
+			keymap = it.Keys()
 		}
 	}
 	if len(keymap) != 7 {
@@ -384,6 +384,61 @@ func TestAKeyRunsTheBindingThePlatformChose(t *testing.T) {
 		if !slices.Equal(log, []string{c.want}) {
 			t.Errorf("right over focus %b ran %q, want %q", c.focus, log, c.want)
 		}
+	}
+}
+
+func TestFocusWithinBindingsFollowTheFocusedSubtree(t *testing.T) {
+	var ran []string
+	area := &Ref{}
+	h := newHost(t, Size{Width: 200, Height: 100}, func(cx *Scope) Node {
+		record := func(name string) func() { return func() { ran = append(ran, name) } }
+		cx.OnKey("f2", record("old global"))
+		cx.OnKeyWith("f2", KeyOptions{FocusWithin: area}, record("old local"))
+		cx.OnKeyWith("f2", KeyOptions{FocusWithin: area}, record("local"))
+		cx.OnKey("f2", record("global"))
+		cx.OnKeySequenceWith([]string{"f3", "f4"}, KeyOptions{FocusWithin: area}, record("local sequence"))
+		cx.OnKey("f3", record("global f3"))
+		cx.OnKeyWith("enter", KeyOptions{FocusWithin: area}, record("local enter"))
+		cx.OnKeyWith("enter", KeyOptions{When: KeyAlways}, record("global enter"))
+		return View{Children: []Node{
+			View{Ref: area, Children: []Node{Input{TestID: "inside"}}},
+			Input{TestID: "outside"},
+		}}
+	})
+	var matcher driver.KeyMatcher
+	sync := func() {
+		for _, item := range h.commit().Items {
+			if item.Kind == driver.ItemKeymap {
+				matcher.SetKeymap(item.Keys())
+			}
+		}
+	}
+	focus := func(id string) {
+		h.tree.Dispatch(driver.Event{Kind: driver.EventFocus, ID: h.find(id).id})
+		sync()
+	}
+	dispatch := func(id uint32) {
+		h.tree.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
+	}
+	press := func(key string, use driver.KeyUse) {
+		id, _ := matcher.Match([]string{key}, use, false, time.Time{})
+		dispatch(id)
+	}
+
+	sync()
+	press("f2", 0)
+	focus("inside")
+	press("f2", driver.KeyUseText)
+	press("f3", driver.KeyUseText)
+	press("f4", driver.KeyUseText)
+	press("enter", driver.KeyUseText)
+	stale, _ := matcher.Match([]string{"f2"}, driver.KeyUseText, false, time.Time{})
+	focus("outside")
+	dispatch(stale)
+	press("f2", driver.KeyUseText)
+	press("f3", driver.KeyUseText)
+	if want := []string{"global", "local", "local sequence", "global enter", "global", "global f3"}; !slices.Equal(ran, want) {
+		t.Fatalf("shortcuts ran %q, want %q", ran, want)
 	}
 }
 
@@ -510,10 +565,131 @@ func TestKeyLabelsFollowThePlatform(t *testing.T) {
 		{"meta+k", OSLinux, false, "Super+K"},
 		{"f5", OSWeb, false, "F5"},
 		{"mod+enter", OSWeb, true, "⌘↩"},
+		{"mod++", OSMacOS, true, "⌘+"},
+		{"mod++", OSWindows, false, "Ctrl++"},
+		{"Mod + +", OSLinux, false, "Ctrl++"},
+		{"shift++", OSMacOS, true, "⇧+"},
+		{"shift++", OSWindows, false, "Shift++"},
+		{"+", OSLinux, false, "+"},
+		{"mod++ shift++", OSMacOS, true, "⌘+ ⇧+"},
 	} {
-		if got := KeyLabel(c.key, c.os, c.apple); got != c.want {
+		if got := KeyLabel(c.key, c.os, c.apple, ""); got != c.want {
 			t.Errorf("KeyLabel(%q, %s) = %q, want %q", c.key, c.os, got, c.want)
 		}
+	}
+}
+
+func TestKeyLabelLookupAndScopeTracking(t *testing.T) {
+	prev := keyLabelLookup.Load()
+	t.Cleanup(func() {
+		if prev == nil {
+			SetKeyLabelLookup(nil)
+		} else {
+			SetKeyLabelLookup(*prev)
+		}
+		SetLanguageMatch(nil)
+	})
+
+	de := map[string]string{
+		"enter":     "Eingabe",
+		"escape":    "Esc",
+		"tab":       "Tab",
+		"backspace": "Rücktaste",
+		"delete":    "Entf",
+		"home":      "Pos1",
+		"end":       "Ende",
+		"pageup":    "Bild↑",
+		"pagedown":  "Bild↓",
+		"space":     "Leertaste",
+	}
+	SetKeyLabelLookup(func(key, lang string) string {
+		if lang == "de" {
+			return de[key]
+		}
+		return ""
+	})
+
+	for _, c := range []struct {
+		key   string
+		os    OS
+		apple bool
+		lang  string
+		want  string
+	}{
+		// Space uses the localized word on both Apple and non-Apple platforms.
+		{"space", OSMacOS, true, "de", "Leertaste"},
+		{"mod+space", OSMacOS, true, "de", "⌘Leertaste"},
+		{"space", OSWindows, false, "de", "Leertaste"},
+		{"mod+space", OSWindows, false, "de", "Ctrl+Leertaste"},
+		// Apple glyph forms stay unchanged in every language.
+		{"enter", OSMacOS, true, "de", "↩"},
+		{"escape", OSMacOS, true, "de", "⎋"},
+		{"tab", OSMacOS, true, "de", "⇥"},
+		{"backspace", OSMacOS, true, "de", "⌫"},
+		{"delete", OSMacOS, true, "de", "⌦"},
+		{"home", OSMacOS, true, "de", "↖"},
+		{"end", OSMacOS, true, "de", "↘"},
+		{"pageup", OSMacOS, true, "de", "⇞"},
+		{"pagedown", OSMacOS, true, "de", "⇟"},
+		// Non-Apple platforms localize word keys.
+		{"enter", OSWindows, false, "de", "Eingabe"},
+		{"mod+enter", OSWindows, false, "de", "Ctrl+Eingabe"},
+		{"escape", OSLinux, false, "de", "Esc"},
+		{"tab", OSLinux, false, "de", "Tab"},
+		{"backspace", OSWindows, false, "de", "Rücktaste"},
+		{"delete", OSWindows, false, "de", "Entf"},
+		{"home", OSWindows, false, "de", "Pos1"},
+		{"end", OSWindows, false, "de", "Ende"},
+		{"pageup", OSWindows, false, "de", "Bild↑"},
+		{"pagedown", OSWindows, false, "de", "Bild↓"},
+		// Arrows stay glyphs everywhere.
+		{"up", OSWindows, false, "de", "↑"},
+		{"down", OSMacOS, true, "de", "↓"},
+		{"left", OSLinux, false, "de", "←"},
+		{"right", OSWeb, false, "de", "→"},
+		// Multi-stroke sequences localize each stroke.
+		{"mod+k mod+space", OSWindows, false, "de", "Ctrl+K Ctrl+Leertaste"},
+		{"mod+k mod+enter", OSMacOS, true, "de", "⌘K ⌘↩"},
+		// Empty lookup result falls back to built-in English.
+		{"space", OSMacOS, true, "en", "Space"},
+		{"backspace", OSWindows, false, "en", "Backspace"},
+	} {
+		if got := KeyLabel(c.key, c.os, c.apple, c.lang); got != c.want {
+			t.Errorf("KeyLabel(%q, %s, apple=%v, %q) = %q, want %q", c.key, c.os, c.apple, c.lang, got, c.want)
+		}
+	}
+
+	// Scope.KeyLabel tracks Env.Language so bindings follow SetLocale.
+	SetLanguageMatch(func(locale string) string {
+		if locale == "de" || strings.HasPrefix(locale, "de-") {
+			return "de"
+		}
+		return "en"
+	})
+	var root *Scope
+	var observed []string
+	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node {
+		root = cx
+		return Text{ContentFunc: func() string {
+			s := cx.KeyLabel("space")
+			observed = append(observed, s)
+			return s
+		}}
+	})
+	h.tree.SetEnvironment(Environment{OS: OSMacOS, AppleKeyboard: true, Locale: "en-US"})
+	h.commit()
+	if got := observed[len(observed)-1]; got != "Space" {
+		t.Fatalf("initial Scope.KeyLabel = %q, want Space", got)
+	}
+	root.SetLocale("de-DE")
+	h.commit()
+	if got := observed[len(observed)-1]; got != "Leertaste" {
+		t.Fatalf("after SetLocale(de-DE), Scope.KeyLabel = %q, want Leertaste", got)
+	}
+	root.SetLocale("en-US")
+	h.commit()
+	if got := observed[len(observed)-1]; got != "Space" {
+		t.Fatalf("after SetLocale(en-US), Scope.KeyLabel = %q, want Space", got)
 	}
 }
 
@@ -563,7 +739,7 @@ func sentKeys(b *driver.MountBatch) ([]string, bool) {
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemKeymap {
 			sent, keys = true, nil
-			for _, k := range it.Keys {
+			for _, k := range it.Keys() {
 				keys = append(keys, k.Key)
 			}
 		}
@@ -935,7 +1111,7 @@ func TestMenuYieldFollowsTextFocus(t *testing.T) {
 						batch := h.commit()
 						for _, it := range batch.Items {
 							if it.Kind == driver.ItemKeymap {
-								keys = it.Keys
+								keys = it.Keys()
 							}
 						}
 						if got := slices.ContainsFunc(keys, func(k driver.KeyBinding) bool { return k.Key == c.key }); got != want {
@@ -1031,7 +1207,7 @@ func TestAKeyDownReachesTheFocusedViewInItsOwner(t *testing.T) {
 		case driver.ItemEvents:
 			masks[it.ID] = it.Events
 		case driver.ItemKeymap:
-			keymap = it.Keys
+			keymap = it.Keys()
 		}
 	}
 	if !masks[recorder.id].Has(driver.EventKeyDown) || masks[plain.id].Has(driver.EventKeyDown) {
@@ -1142,7 +1318,7 @@ func TestKeysDownFollowsTheKeysHeld(t *testing.T) {
 	held := false
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemKeymap {
-			keymap, held = it.Keys, it.HeldKeys
+			keymap, held = it.Keys(), it.HeldKeys
 		}
 	}
 	if !held || len(keymap) != 1 {
@@ -1194,6 +1370,30 @@ func TestKeysDownFollowsTheKeysHeld(t *testing.T) {
 	h.tree.Dispatch(driver.Event{Kind: driver.EventKey, Count: keymap[0].ID})
 	if bound != 1 {
 		t.Fatalf("a binding's press ran %d bindings", bound)
+	}
+}
+
+func TestKeyNamesAndPositionsChangeTogether(t *testing.T) {
+	var snapshots []string
+	h := newHost(t, Size{Width: 200, Height: 100}, func(cx *Scope) Node {
+		cx.Effect(func() {
+			snapshots = append(snapshots, fmt.Sprint(KeysDown(cx), "/", KeyCodesDown(cx)))
+		})
+		return View{}
+	})
+	h.commit()
+	snapshots = nil
+
+	for _, ev := range []driver.Event{
+		{Kind: driver.EventKeyDown, Text: "z", KeyCode: "KeyW"},
+		{Kind: driver.EventKeyDown, Text: "z", KeyCode: "KeyW", Repeat: true},
+		{Kind: driver.EventKeyUp, Text: "z", KeyCode: "KeyW"},
+	} {
+		h.tree.Dispatch(ev)
+	}
+	want := []string{"[z]/[KeyW]", "[]/[]"}
+	if !slices.Equal(snapshots, want) {
+		t.Fatalf("held key names/positions: got %q, want %q", snapshots, want)
 	}
 }
 
@@ -1263,7 +1463,7 @@ func TestMultiStrokeKeyBindingsLifecycleAndRemoval(t *testing.T) {
 		if b := h.commit(); b != nil {
 			for _, it := range b.Items {
 				if it.Kind == driver.ItemKeymap {
-					matcher.SetKeymap(it.Keys)
+					matcher.SetKeymap(it.Keys())
 				}
 			}
 		}
@@ -1378,7 +1578,7 @@ func TestMultiStrokeAllSurfacesRemoval(t *testing.T) {
 	if len(items) == 0 {
 		t.Fatal("no keymap sent to second surface")
 	}
-	m.SetKeymap(items[len(items)-1].Keys)
+	m.SetKeymap(items[len(items)-1].Keys())
 	now := time.Unix(3000, 0)
 	id, consumed := m.Match([]string{"ctrl+k"}, 0, false, now)
 	if id != 0 || !consumed {
@@ -1397,22 +1597,22 @@ func TestMultiStrokeAllSurfacesRemoval(t *testing.T) {
 	remove()
 	w.commit()
 	items = w.take(other.ID(), driver.ItemKeymap)
-	if len(items) == 0 || len(items[len(items)-1].Keys) != 0 {
+	if len(items) == 0 || len(items[len(items)-1].Keys()) != 0 {
 		t.Fatalf("second surface keymap after remove = %+v, want empty", items)
 	}
 }
 
 func TestMultiStrokeKeyLabelAndEditsText(t *testing.T) {
-	if got := KeyLabel("ctrl+k ctrl+c", OSMacOS, true); got != "⌃K ⌃C" {
+	if got := KeyLabel("ctrl+k ctrl+c", OSMacOS, true, ""); got != "⌃K ⌃C" {
 		t.Errorf("macOS KeyLabel = %q, want ⌃K ⌃C", got)
 	}
-	if got := KeyLabel("mod+k mod+u", OSMacOS, true); got != "⌘K ⌘U" {
+	if got := KeyLabel("mod+k mod+u", OSMacOS, true, ""); got != "⌘K ⌘U" {
 		t.Errorf("macOS mod KeyLabel = %q, want ⌘K ⌘U", got)
 	}
-	if got := KeyLabel("ctrl+k ctrl+c", OSWindows, false); got != "Ctrl+K Ctrl+C" {
+	if got := KeyLabel("ctrl+k ctrl+c", OSWindows, false, ""); got != "Ctrl+K Ctrl+C" {
 		t.Errorf("Windows KeyLabel = %q, want Ctrl+K Ctrl+C", got)
 	}
-	if got := KeyLabel("mod+k shift+u", OSLinux, false); got != "Ctrl+K Shift+U" {
+	if got := KeyLabel("mod+k shift+u", OSLinux, false, ""); got != "Ctrl+K Shift+U" {
 		t.Errorf("Linux KeyLabel = %q, want Ctrl+K Shift+U", got)
 	}
 	if EditsText("ctrl+k ctrl+c") {
@@ -1420,5 +1620,23 @@ func TestMultiStrokeKeyLabelAndEditsText(t *testing.T) {
 	}
 	if !EditsText("g d") {
 		t.Error("EditsText(g d) = false, want true (first stroke is g)")
+	}
+}
+
+// A text input uses select all, cut, copy, paste, undo, redo and paste and match style, so their chords stay its own; other shifted or alt command chords are the app's and a KeyAuto binding of them fires while the input has the focus (#3196).
+func TestEditsTextLeavesShiftedCommandChordsToTheApp(t *testing.T) {
+	for key, want := range map[string]bool{
+		"mod+a": true, "mod+c": true, "mod+v": true, "mod+x": true, "mod+z": true, "mod+y": true, "ctrl+a": true,
+		"mod+shift+z": true, "mod+shift+v": true, "mod+alt+shift+v": true, "a": true, "shift+a": true,
+		"mod+shift+a": false, "mod+shift+c": false, "mod+shift+x": false, "mod+alt+a": false, "mod+alt+z": false, "mod+k": false,
+		"+": true, "shift++": true, "mod++": false, "ctrl++": false, "mod++ a": false,
+	} {
+		if got := EditsText(key); got != want {
+			t.Errorf("EditsText(%q) = %v, want %v", key, got, want)
+		}
+	}
+	keymap := []driver.KeyBinding{{Key: "mod+shift+a", InText: !EditsText("mod+shift+a"), ID: 1}}
+	if id, consumed := driver.FindKey(keymap, []string{"mod+shift+a", "meta+shift+a"}, driver.KeyUseText, false); id != 1 || !consumed {
+		t.Errorf("FindKey(mod+shift+a) in a text input = %d, %v; want 1, true", id, consumed)
 	}
 }

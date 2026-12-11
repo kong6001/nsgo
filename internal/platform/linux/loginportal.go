@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -40,14 +41,18 @@ type portalLogin struct {
 var (
 	cbLoginPortalResponse uintptr
 	cbLoginPortalOwner    uintptr
+	loginPortalCBOnce     sync.Once
 )
 
-func init() {
-	cbLoginPortalResponse = newCallback(loginPortalResponse)
-	cbLoginPortalOwner = newCallback(loginPortalOwnerChanged)
+func ensureLoginPortalCallbacks() {
+	loginPortalCBOnce.Do(func() {
+		cbLoginPortalResponse = newCallback(loginPortalResponse)
+		cbLoginPortalOwner = newCallback(loginPortalOwnerChanged)
+	})
 }
 
 func (w *window) launchAtLoginItem(it *driver.MountItem) {
+	ensureLoginPortalCallbacks()
 	if InstalledBy() != "Flatpak" {
 		if it.Kind == driver.ItemSetLaunchAtLogin {
 			setLaunchAtLogin(it.On, w.opts.ID, w.opts.Name)
@@ -85,6 +90,7 @@ func (c *portalLogin) next() {
 	c.serial++
 	serial := c.serial
 	r := c.commands[0]
+	ensureLoginPortalCallbacks()
 	bindPermissions()
 	bindSession()
 	appID := currentLinuxSandbox(c.root.opts.ID).appID
@@ -176,6 +182,7 @@ func (c *portalLogin) next() {
 }
 
 func (c *portalLogin) subscribe() {
+	ensureLoginPortalCallbacks()
 	c.sub = gDBusConnectionSignalSubscribe(c.bus, cstr(portalDesktopName), cstr(portalRequestIface), cstr("Response"),
 		cstr(c.path), nil, 0, cbLoginPortalResponse, c.root.handle, 0)
 }

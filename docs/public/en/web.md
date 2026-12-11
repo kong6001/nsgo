@@ -1,8 +1,8 @@
 ---
 title: Publishing on the web
-description: Publish an NSGo app with document semantics, page metadata and CDN assets.
-group: Toolchain
-order: 24
+description: Publish an NSGo app with real headings, page metadata, CDN assets, storage and offline support.
+group: Build and release
+order: 87
 ---
 
 ## Build the app
@@ -11,19 +11,33 @@ order: 24
 nsgo build -target web
 ```
 
-Serve the generated directory over HTTP. Release assets have content hashes in their names, so cache them as immutable; revalidate `index.html`, `nsgo.json` and `manifest.webmanifest`. The web app keeps NSGo's layout, scrolling, focus and pointer behavior.
+Serve the folder over HTTP. File names carry content hashes, so cache them forever; revalidate `index.html`, `nsgo.json` and `manifest.webmanifest` ([caching and repeat visits](#caching-and-repeat-visits)).
 
-For a same-origin deployment, `script-src 'self' 'wasm-unsafe-eval'` lets the browser load NSGo's scripts and compile WebAssembly without `'unsafe-eval'`, and DOM updates and canvas sprite drawing stay batched. Modern browsers apply NSGo's styles under `style-src 'self'` or an inherited `default-src 'self'`; no `'unsafe-inline'` is needed for styles. Older browsers without constructable stylesheets need a policy that allows inline styles. Allow the origins and schemes your app uses for other resources.
+- A strict Content Security Policy works: `script-src 'self' 'wasm-unsafe-eval'`, with no inline styles needed on modern browsers.
+- `index.html` preloads the WebAssembly module (`<link rel="preload" as="fetch" crossorigin>`) and `modulepreload`s the loader so the download starts with the page.
+- A release writes `.wasm.gzip` beside `.wasm` and decodes it in the browser with `DecompressionStream`, so static hosts that do not negotiate `Content-Encoding` still transfer the compressed module. Hosts that also send `Content-Encoding: gzip` keep working; `.wasm.br` and `.wasm.gz` remain for servers that negotiate encoding on `.wasm`.
+- Choose the client-decoded copy with `web.compress` in `nsgo.yaml`: `gzip` (default), `brotli` (uses `DecompressionStream("br")` where available and falls back to plain `.wasm`), or `off`.
 
 ## Headings and links
 
-A `core.View` or `core.Text` with `Role: core.RoleHeader` becomes `h1` through `h6`, selected by `AccessibilityLevel`; without a level it is `h2`. Markdown headings from `base/textview` carry their levels. The browser's heading margins and fonts do not change the app's styling.
-
-`base.Link` and `ui.Link` publish their `Href` as an anchor. An ordinary click runs the app's `OnOpen` and `OnPress`; a middle click or a click with a modifier uses the browser's link action. The browser supplies its link context menu unless the app handles `OnContextMenu`. A disabled link has no active address. For a custom link-role view, set `core.View.Web` to `core.WebViewProps{Href: "/notes"}` or bind `HrefFunc`. TSX uses `web={{href: "/notes"}}`; headings use `accessibilityLevel={1}`. Unsafe executable URL schemes are refused. Confined content keeps navigation in its scoped press handlers and advertises no browser address.
+- A view with `Role: core.RoleHeader` becomes `h1` to `h6`, by its `AccessibilityLevel`.
+- `ui.Link` and `base.Link` become real anchors: middle-click and the browser's link menu work. `core.View.Web.Href` does the same for a view of your own.
 
 ## Page metadata
 
-Import `github.com/nsgo-dev/nsgo/web` and place a `web.Head` beside a page's content:
+For search results and link previews, set static metadata in `nsgo.yaml`:
+
+```yaml
+web:
+  url: https://example.com/
+  description: Your saved notes, offline and synced.
+  image: assets/share.jpg
+  locale: en_US
+```
+
+`nsgo build -target web` writes `<meta name="description">`, `<link rel="canonical">`, Open Graph tags (`og:title` and `og:site_name` from `name`, `og:description`, `og:url`, `og:image` with its type and dimensions, `og:locale`) and Twitter card tags (`summary_large_image` when `web.image` is set, otherwise `summary`) into `index.html`, copying `web.image` (PNG, JPEG, WebP or GIF) with a content hash and making `og:image` absolute when `web.url` is set. `web.description` is also written to `manifest.webmanifest`. `nsgo check` reports a relative `web.url`, an invalid `web.locale` or a missing or unreadable `web.image`. Without these fields, `index.html` is unchanged.
+
+`web.Head` updates the page's title and description while a view shows:
 
 ```go
 core.Group{
@@ -32,13 +46,13 @@ core.Group{
 }
 ```
 
-`TitleFunc` and `DescriptionFunc` follow signals. Later visible heads override the fields they set and inherit the others. Hiding or removing a page restores earlier heads; removing every head restores the original document. An empty static field inherits; a function returning an empty string clears it. A head adds no layout node. Native targets, embedded apps and confined content leave their host's document alone.
+## Load timings
 
-In TSX, import `Head` from `nsgo/web` and write `<Head title={title()} description="Your saved notes" />`. For static HTML previews, prerender each URL as part of the site's deployment; `Head` updates the running document.
+`web.LoadTimings()` returns the browser loader's startup milestones (`FetchStart`, `ResponseEnd`, `CompileEnd` and `MainStart`), each as a `time.Duration` since the page's time origin (`core.ProcessStart()`), from the `performance.mark`s the loader sets. It returns the zero value on non-web targets.
 
 ## Serve assets from a CDN
 
-The loader resolves all app files relative to `nsgo.json`. A page can load the app from another origin:
+Every file loads relative to `nsgo.json`, so another origin can host them:
 
 ```js
 const url = new URL("https://cdn.example.com/notes/nsgo.json");
@@ -47,4 +61,120 @@ const { mount } = await import(new URL(config.loader, url).href);
 await mount(null, url.href, { config });
 ```
 
-Allow the page's origin to fetch the CDN's files with CORS, and serve WebAssembly as `application/wasm`. Serve app entry HTML for any deep routes your app uses. [Embedding](embedding.md#web) shows how to mount into an element instead.
+Allow CORS from the page's origin. [Embedding](embedding.md#web) mounts into an element instead.
+
+## Caching and repeat visits
+
+A release names every file but the entry files and `nsgo-sw.js` by its content. The browser therefore downloads the module again only when the release changes: no separate version endpoint or client-side cache is needed. Configure each host that serves the files, a CDN included:
+
+| Files | `Cache-Control` |
+| --- | --- |
+| `index.html`, `nsgo.json`, `manifest.webmanifest`, and `nsgo-sw.js` when `web.offline` is on | `no-cache` |
+| Every other file | `public, max-age=31536000, immutable` |
+
+- `nsgo.json` is the release descriptor: it names the hashed module, loader, worker, scripts and resources. Its content changes when any of them does, and `updater.Check` compares it with HTTP caching disabled.
+- A host that cannot set a header per file may serve everything with `no-cache`: each hashed file then costs one revalidation, answered with `304 Not Modified` when the host sends `ETag` or `Last-Modified`, instead of a download. `no-cache` stores the file and revalidates it; `no-store` would download it every time.
+- The first visit benefits from the module preload, `web.compress`'s compressed copy and the host's Brotli or gzip negotiation. Repeat visits should transfer no module.
+- To keep repeat visits working after the HTTP cache evicts the module, or offline, enable [Offline web packages](#offline-web-packages). Its service worker precaches the module with integrity hashes in a cache named after the release, and serves it without the network.
+
+Do not add a version endpoint, a second Cache API layer or version metadata in `localStorage`: they add a startup round trip, duplicate the service worker's cache, and can serve a release the browser's cache would have updated.
+
+## Installed web app
+
+`manifest.webmanifest` carries the app's source language (`lang`, matching `<html lang>`), `launch_screen` background colors (also written as `<meta name="theme-color">` when `appearance` is unset), and an optional preferred orientation (`any`, `portrait` or `landscape`):
+
+```yaml
+web:
+  orientation: landscape
+```
+
+## Web storage
+
+Storage uses `localStorage`, 5 MiB. For up to 64 MiB, use IndexedDB:
+
+```yaml
+web:
+  storage: indexeddb
+```
+
+Switching does not move existing data ([Storage](files.md#storage)).
+
+## Custom head tags
+
+`web.head` inserts validated `<script>`, `<meta>` and `<link>` tags at the start of `<head>` in release and dev builds, before the loader and `web.host` run — for portal SDKs such as Poki, analytics scripts, `<meta>` policies or preconnect links:
+
+```yaml
+web:
+  head:
+    - script:
+        src: https://game-cdn.poki.com/scripts/v2/poki-sdk.js
+    - meta:
+        http-equiv: Content-Security-Policy
+        content: "default-src 'self' https://game-cdn.poki.com"
+    - link:
+        rel: preconnect
+        href: https://game-cdn.poki.com
+```
+
+`script` accepts `src` plus `type`, `async`, `defer`, `nomodule`, `integrity`, `crossorigin`, `referrerpolicy`, `fetchpriority` and `data-*` attributes; `meta` takes one of `name`, `property` or `http-equiv` with `content` and optional `media`; `link` takes `rel`, `href` and standard link attributes.
+
+## Offline web packages
+
+Cache the whole release on its first visit, so it opens offline:
+
+```yaml
+web:
+  offline: true
+```
+
+To precache only the initial assets during service worker install and cache the rest on first fetch — verified against their hashes in the same versioned cache — list `precache` globs with `runtime: cache-first`:
+
+```yaml
+web:
+  offline:
+    precache:
+      - resources/level1/**
+    runtime: cache-first
+```
+
+The app's page, module, loader, icons and launch assets are always precached. Serve over HTTPS. A new release takes over once the old one's tabs close.
+
+## Full screen and device hints
+
+- Check `desktop.CanFullScreen(cx)` (which reads `document.fullscreenEnabled`) before showing a full-screen toggle, and register `desktop.OnFullScreenError(cx, fn)` to hear `desktop.ErrFullScreenNotAllowed` (missing user activation or an iframe without `allow="fullscreen"`) or `desktop.ErrFullScreenUnsupported`. `cx.OnOrientationError` reports `core.ErrOrientationNotAllowed` and `core.ErrOrientationUnsupported` for `RequestOrientation`.
+- Read `cx.Env().HardwareConcurrency()` (`navigator.hardwareConcurrency`), `cx.Env().DeviceMemoryGB()` (`navigator.deviceMemory`, 0 when absent) and `gpu.Device.Capabilities().Adapter` (`GPUAdapter.info` on WebGPU, `WEBGL_debug_renderer_info` on WebGL 2, and `API`, `webgpu` or `webgl2`) to tune quality presets and worker counts.
+
+## Splitting WebAssembly
+
+Large Go WebAssembly modules can be split after linking into a primary module, startup chunks, externalized linear-memory data chunks and on-demand lazy chunks. On native targets, `core.Deferred` and `core.LoadChunk` run synchronously with no overhead.
+
+Mark a lazy boundary in Go with `core.Deferred` (or call `core.LoadChunk(ctx, name)` directly before invoking deferred code):
+
+```go
+core.Deferred{
+	Chunk:    "editor",
+	Fallback: func(cx *core.Scope) core.Node { return ui.Spinner{} },
+	Content:  editor.Page,
+	Error: func(cx *core.Scope, err error, retry func()) core.Node {
+		return ui.Button{Text: "Retry", OnPress: retry}
+	},
+}
+```
+
+Configure splitting in `nsgo.yaml` under `wasm`:
+
+```yaml
+wasm:
+  split: auto              # auto (default), always, or off
+  mode: shared             # shared (Memory+Table+Globals), memregs (Memory+Table), or data (single Wasm + external data)
+  max_chunk_bytes: 1500000 # optional soft uncompressed byte budget per emitted .wasm chunk
+  externalize_data: false  # move linear-memory data segments into separate .nsgd chunks
+  chunks:
+    - name: editor
+      packages:
+        - github.com/nsgo-dev/nsgo/ui/editor
+        - github.com/nsgo-dev/nsgo/base/editor
+      subpackage: edit_assets # optional mini program / mini game subpackage to co-locate code and resources
+```
+
+`nsgo build` discovers `core.Deferred` entry symbols in the app's Go packages and merges them with `wasm.chunks`, keeping package `init()` functions and shared runtime code in the primary module while moving exclusively owned packages into each lazy chunk.

@@ -20,6 +20,7 @@ import (
 	"syscall/js"
 	"time"
 
+	_ "github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 )
@@ -30,6 +31,8 @@ type Options struct {
 	ID string
 	// Appearance is the appearance the app starts in.
 	Appearance driver.Appearance
+	// AuthoredFontSizes uses the app's own font sizes as the baseline instead of scaling text by a platform's TypeScale (nsgo.UseAuthoredFontSizes).
+	AuthoredFontSizes bool
 	// Perf shows the performance monitor over the app (--nsgo-fps).
 	Perf bool
 }
@@ -62,7 +65,7 @@ func Run(app engine.App, opts Options) {
 	s := newSurface(opts)
 	engineOpts := engine.Options{
 		ReadAsset: readAsset, NetworkWatcher: networkWatcher{},
-		Size: s.size0, Environment: s.env, Appearance: opts.Appearance, Perf: s.perf,
+		Size: s.size0, Environment: s.env, Appearance: opts.Appearance, AuthoredFontSizes: opts.AuthoredFontSizes, Perf: s.perf,
 	}
 	if paths := js.Global().Get("nsgoSandboxPaths"); paths.Type() == js.TypeObject {
 		engineOpts.DataDir = paths.Get("data").String()
@@ -124,6 +127,15 @@ func (s *surface) install() {
 	// it has measured them.
 	g.Set("nsgoEnv", js.FuncOf(func(js.Value, []js.Value) any {
 		s.changed()
+		return nil
+	}))
+	// nsgoMemoryPressure forwards EntryAbility's onMemoryLevel to the engine.
+	g.Set("nsgoMemoryPressure", js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 && args[0].Type() == js.TypeNumber {
+			if level, ok := memoryPressureLevel(args[0].Int()); ok {
+				s.dispatch(driver.Event{Kind: driver.EventMemoryPressure, Index: int(level)})
+			}
+		}
 		return nil
 	}))
 }
@@ -303,8 +315,6 @@ type pickedPath struct {
 	Path string `json:"p"`
 }
 
-// pickedFiles answers ItemPickFiles from the host's JSON: the files it
-// copied, or none when the user cancelled.
 // readFolderFile answers a picked folder's synchronous read on the host.
 func (s *surface) readFolderFile(method, uri, name string) string {
 	return s.bridge.Call(method, uri, name).String()
@@ -325,6 +335,8 @@ func (s *surface) pickedFolders(count uint32, data string) {
 	s.dispatch(driver.Event{Kind: driver.EventFiles, Count: count, Data: dirs})
 }
 
+// pickedFiles answers ItemPickFiles from the host's JSON: the files it
+// copied, or none when the user cancelled.
 func (s *surface) pickedFiles(count uint32, data string) {
 	var in []pickedPath
 	if data != "" {

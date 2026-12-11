@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/caption"
 )
 
 // Keyvals GTK uses for named keys.
@@ -17,6 +18,7 @@ const (
 	gdkEscape    = 0xff1b
 	gdkReturn    = 0xff0d
 	gdkKPEnter   = 0xff8d
+	gdkKPAdd     = 0xffab
 	gdkBackspace = 0xff08
 	gdkTab       = 0xff09
 	gdkDelete    = 0xffff
@@ -67,9 +69,28 @@ type pan struct {
 	failed     bool
 	last       driver.Point
 	lastPage   driver.Point
+	lastScreen driver.Point
 	lastTime   time.Time
 	velocity   driver.Point
 	activation driver.PanActivation
+}
+
+// panScreenPoint resolves a pan's desktop screen position in the same logical
+// screen points as framePosition and moveFrame. Under a live X11 gesture it
+// queries the X server's root pointer directly so moving the window during the
+// drag does not feed window motion back into the sample; for scripted test
+// callbacks (gesture == 0) it offsets page by framePosition when available,
+// falling back to page on Wayland.
+func (w *window) panScreenPoint(page driver.Point, gesture uintptr) driver.Point {
+	if gesture != 0 {
+		if p, ok := cursorPoint(); ok {
+			return p
+		}
+	}
+	if pos, ok := w.framePosition(); ok {
+		return driver.Point{X: pos.X + page.X, Y: pos.Y + page.Y}
+	}
+	return page
 }
 
 // twoFinger is a pinch or a rotation in progress.
@@ -87,7 +108,8 @@ type twoFinger struct {
 // pointer GTK was connected with.
 
 func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) {
-	w := windowOf(data)
+	p := overlayPopups[data]
+	w, x, y := popupInput(data, x, y)
 	if w == nil || w.closing || w.ignoreTestInput() {
 		return
 	}
@@ -98,13 +120,28 @@ func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) 
 	at := driver.Point{X: driver.Points(x), Y: driver.Points(y)}
 	button := gtkGestureSingleGetCurrentButton(gesture)
 	device := gtkGestureGetDevice(gesture)
-	if w.beginWindowResize(button, device, at) {
+	if p == nil && w.beginWindowResize(button, device, at) {
 		w.lastPointer, w.pressConsumed, w.pressedDown, w.panning, w.windowMove, w.dragOut.from = at, true, false, nil, nil, nil
 		return
 	}
-	// Presses on a field, a page or a video's controls are theirs, even
-	// where they bubble up here.
-	if w.nativeAt(gtkWidgetPick(w.surface, x, y, gtkPickDefault)) {
+	if p != nil {
+		// Presses on a popup painter never reach native widgets in w.surface:
+		// focus an enabled KindInput inside the popup itself on primary click,
+		// and never let a native widget behind the popup in w.surface swallow
+		// the popup's press.
+		if target := popupInputTarget(p.v, at); target != nil && button == 1 && !target.input.Disabled {
+			w.lastPointer = at
+			w.engine.InputModality(driver.ModalityPointer)
+			w.pressOutside(at)
+			w.focusEntry(target)
+			w.pressConsumed, w.pressedDown, w.dragOut.from = true, false, nil
+			return
+		}
+	} else if w.nativeAt(gtkWidgetPick(w.surface, x, y, gtkPickDefault)) {
+		// Presses on a field, a page or a video's controls in w.surface are
+		// theirs, even where they bubble up here; still notify open popups
+		// listening for presses outside them.
+		w.pressOutside(at)
 		w.pressConsumed, w.pressedDown, w.dragOut.from = true, false, nil
 		return
 	}
@@ -112,7 +149,25 @@ func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) 
 		// A host's widget takes the keys once pressed. A focused control in it already has them, and grabbing the surface would blur it.
 		gtkWidgetGrabFocus(w.surface)
 	}
-	w.pointerDown(at, button, device, gtkEventControllerGetCurrentEventState(gesture), int(n))
+	w.pointerDownAt(at, button, device, gtkEventControllerGetCurrentEventState(gesture), int(n), p != nil)
+}
+
+// popupInputTarget returns the KindInput inside popup overlay v when a press
+// at root-view coordinates at hits that field rather than a pressable control
+// above it (such as a clear button).
+func popupInputTarget(popup *view, at driver.Point) *view {
+	if popup == nil {
+		return nil
+	}
+	target := hit(popup, at, func(v *view) bool {
+		return v.kind == driver.KindInput || v.events.Has(driver.EventPress) ||
+			v.events.Has(driver.EventLongPress) || v.events.Has(driver.EventPressDown) ||
+			v.events.Has(driver.EventPressUp)
+	})
+	if target != nil && target.kind == driver.KindInput {
+		return target
+	}
+	return nil
 }
 
 // onEntry reports whether surface point at is on the field v, the topmost field there.
@@ -124,13 +179,24 @@ func (w *window) onEntry(v *view, at driver.Point) bool {
 // pointerDown follows a press of button at surface point at, the clicks'
 // press in a row, with modifiers state.
 func (w *window) pointerDown(at driver.Point, button uint32, device uintptr, state uint32, clicks int) {
+	w.pointerDownAt(at, button, device, state, clicks, false)
+}
+
+func (w *window) pointerDownAt(at driver.Point, button uint32, device uintptr, state uint32, clicks int, fromPopup bool) {
 	w.shieldScroll.reset()
 	w.lastPointer, w.pressConsumed, w.pressedDown, w.windowMove = at, false, false, nil
 	// Only this press may drag files out: panDown notes its view, and a press that returns before it (a braked touch, a scroll bar, a text selection) leaves none.
 	w.dragOut.from = nil
 	// On X11 the released GTK 4 gives a touch's events the core pointer as their device, whose source is the mouse, so a touch is also known by its event's type.
 	touch := button == 1 && (isTouch(device) || w.currentEvent != 0 && gdkEventGetEventType(w.currentEvent) == gdkTouchBegin)
-	if !touch && w.beginWindowResize(button, device, at) {
+	if !fromPopup && !touch && w.beginWindowResize(button, device, at) {
+		w.touching = nil
+		w.pressConsumed = true
+		w.panning = nil
+		return
+	}
+	// The test host's presses come here without the shield, which takes the caption buttons' first.
+	if !fromPopup && w.captionPress(at, button) {
 		w.touching = nil
 		w.pressConsumed = true
 		w.panning = nil
@@ -229,7 +295,7 @@ func (w *window) pressEdge(kind driver.EventKind, at driver.Point) {
 }
 
 func clickReleasedCallback(gesture uintptr, n int32, x, y float64, data uintptr) {
-	w := windowOf(data)
+	w, x, y := popupInput(data, x, y)
 	if w == nil || w.closing || w.ignoreTestInput() {
 		return
 	}
@@ -238,6 +304,10 @@ func clickReleasedCallback(gesture uintptr, n int32, x, y float64, data uintptr)
 
 // pointerUp follows the release of a press at surface point at.
 func (w *window) pointerUp(at driver.Point) {
+	if w.captionRelease(at, 1) {
+		w.windowMove, w.dragOut.from = nil, nil
+		return
+	}
 	w.windowMove, w.dragOut.from = nil, nil // a press released short of GTK's drag threshold drags nothing later
 	w.selectUp()
 	w.touch(w.fingers.Up(at))
@@ -253,7 +323,7 @@ func (w *window) pointerUp(at driver.Point) {
 }
 
 func motionCallback(controller uintptr, x, y float64, data uintptr) {
-	w := windowOf(data)
+	w, x, y := popupInput(data, x, y)
 	if w == nil || w.ignoreTestInput() || lockedPointer.owner == w {
 		return
 	}
@@ -273,6 +343,9 @@ func leaveCallback(controller uintptr, data uintptr) {
 		return
 	}
 	w.pointerIn = false
+	if w.caption.pressed == caption.None {
+		w.setCaptionHover(caption.None)
+	}
 	if old := w.cursorEdge; old != nil {
 		w.cursorEdge = nil
 		w.setCursor(old)
@@ -331,6 +404,7 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 	from := g.start
 	now := driver.Point{X: from.X + driver.Points(offsetX), Y: from.Y + driver.Points(offsetY)}
 	d := driver.Point{X: now.X - from.X, Y: now.Y - from.Y}
+	var screen driver.Point
 	if !g.active {
 		if fails(g.activation, d) {
 			g.failed = true
@@ -340,9 +414,13 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 		if !activates(g.activation, d) {
 			return
 		}
+		screen = w.panScreenPoint(now, gesture)
 		g.active = true
 		g.lastPage = now
-		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now})
+		g.lastScreen = screen
+		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen})
+	} else {
+		screen = w.panScreenPoint(now, gesture)
 	}
 	dt := time.Since(g.lastTime).Seconds()
 	var velocity driver.Point
@@ -351,7 +429,8 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 	}
 	g.last, g.lastTime, g.velocity = now, time.Now(), velocity
 	g.lastPage = now
-	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureChanged, Point: d, Position: g.v.local(now), PagePosition: now, Velocity: velocity})
+	g.lastScreen = screen
+	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureChanged, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: velocity})
 }
 
 func dragEndCallback(gesture uintptr, offsetX, offsetY float64, data uintptr) {
@@ -382,13 +461,33 @@ func dragEndCallback(gesture uintptr, offsetX, offsetY float64, data uintptr) {
 	if !g.active && !activates(g.activation, d) {
 		return
 	}
+	now := driver.Point{X: g.start.X + d.X, Y: g.start.Y + d.Y}
+	screen := w.panScreenPoint(now, gesture)
 	if !g.active {
 		g.active = true
-		now := driver.Point{X: g.start.X + d.X, Y: g.start.Y + d.Y}
-		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now})
+		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen})
 	}
-	now := driver.Point{X: g.start.X + d.X, Y: g.start.Y + d.Y}
-	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.local(now), PagePosition: now, Velocity: g.velocity})
+	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: g.velocity})
+}
+
+// cancelPan cancels an in-progress pan when the window loses focus, reporting
+// GestureCancelled if the pan had already activated.
+func (w *window) cancelPan() {
+	g := w.panning
+	w.panning = nil
+	if g == nil || !g.active || g.failed || g.v.deleted {
+		return
+	}
+	d := driver.Point{X: g.lastPage.X - g.start.X, Y: g.lastPage.Y - g.start.Y}
+	w.reportGesture(driver.Event{
+		Kind:           driver.EventPan,
+		ID:             g.v.id,
+		Phase:          driver.GestureCancelled,
+		Point:          d,
+		Position:       g.v.local(g.lastPage),
+		PagePosition:   g.lastPage,
+		ScreenPosition: g.lastScreen,
+	})
 }
 
 // longPressDelay is how long a press is held to be a long press, unless
@@ -642,7 +741,7 @@ func (w *window) wheelEventKnown(state uint32, at driver.Point, dx, dy float64, 
 	if units {
 		dx, dy = dx*notch, dy*notch
 	}
-	w.wheel(at, dx, dy)
+	w.wheel(at, dx, dy, units)
 }
 
 func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data uintptr) int32 {
@@ -662,7 +761,9 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 		return 0
 	}
 	if keyval == gdkEscape && lockedPointer.owner == w {
-		w.releasePointer(true)
+		if rel, ok := linuxPointerRelease.Get(); ok {
+			rel(w, true)
+		}
 		return 1
 	}
 	// GTK reports no auto-repeats: a key pressed again before it was released repeats.
@@ -717,53 +818,8 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 // itself, as NSH's input does: GTK's picking knows nothing of rounded
 // clips or hidden views.
 func (w *window) setupInputs() {
-	shield := gtkEventControllerLegacyNew()
-	gtkEventControllerSetPropagationPhase(shield, propagationPhaseCapture)
-	gSignalConnect(shield, "event", cbShield, w.handle)
-	gtkWidgetAddController(w.surface, shield)
-
-	touches := gtkEventControllerLegacyNew()
-	gtkEventControllerSetPropagationPhase(touches, propagationPhaseCapture)
-	gSignalConnect(touches, "event", cbTouch, w.handle)
-	gtkWidgetAddController(w.surface, touches)
-
-	click := gtkGestureClickNew()
-	gtkGestureSingleSetButton(click, 0)
-	gSignalConnect(click, "pressed", cbClickPressed, w.handle)
-	gSignalConnect(click, "released", cbClickReleased, w.handle)
-	gtkWidgetAddController(w.surface, click)
-
-	motion := gtkEventControllerMotionNew()
-	// Wayland sends an enter at the crossing point without a motion event.
-	// Update hover and the cursor there even if the pointer then stays still.
-	gSignalConnect(motion, "enter", cbMotion, w.handle)
-	gSignalConnect(motion, "motion", cbMotion, w.handle)
-	gSignalConnect(motion, "leave", cbLeave, w.handle)
-	gtkWidgetAddController(w.surface, motion)
-
-	drag := gtkGestureDragNew()
-	gtkGestureSingleSetButton(drag, 1)
-	gSignalConnect(drag, "drag-begin", cbDragBegin, w.handle)
-	gSignalConnect(drag, "drag-update", cbDragUpdate, w.handle)
-	gSignalConnect(drag, "drag-end", cbDragEnd, w.handle)
-	gtkWidgetAddController(w.surface, drag)
+	w.setupPointerInputs(w.surface, w.handle)
 	w.setupFileDrag()
-
-	zoom := gtkGestureZoomNew()
-	gSignalConnect(zoom, "scale-changed", cbZoomChanged, w.handle)
-	gSignalConnect(zoom, "end", cbGestureEnd, w.handle)
-	gtkWidgetAddController(w.surface, zoom)
-
-	rotate := gtkGestureRotateNew()
-	gSignalConnect(rotate, "angle-changed", cbRotateChanged, w.handle)
-	gSignalConnect(rotate, "end", cbGestureEnd, w.handle)
-	gtkWidgetAddController(w.surface, rotate)
-
-	scroll := gtkEventControllerScrollNew(scrollBothAxes | scrollKinetic)
-	gSignalConnect(scroll, "scroll", cbScroll, w.handle)
-	gSignalConnect(scroll, "scroll-begin", cbScrollBegin, w.handle)
-	gSignalConnect(scroll, "decelerate", cbScrollDecelerate, w.handle)
-	gtkWidgetAddController(w.surface, scroll)
 
 	keys := gtkEventControllerKeyNew()
 	gtkEventControllerSetPropagationPhase(keys, propagationPhaseCapture)
@@ -781,6 +837,58 @@ func (w *window) setupInputs() {
 	} else {
 		gtkWidgetAddController(w.win, keys)
 	}
+}
+
+// setupPointerInputs adds the controllers of the pointer, touches and
+// gestures to widget, the surface or an overlay's popup, whose callbacks
+// find the window by handle.
+func (w *window) setupPointerInputs(widget, handle uintptr) {
+	shield := gtkEventControllerLegacyNew()
+	gtkEventControllerSetPropagationPhase(shield, propagationPhaseCapture)
+	gSignalConnect(shield, "event", cbShield, handle)
+	gtkWidgetAddController(widget, shield)
+
+	touches := gtkEventControllerLegacyNew()
+	gtkEventControllerSetPropagationPhase(touches, propagationPhaseCapture)
+	gSignalConnect(touches, "event", cbTouch, handle)
+	gtkWidgetAddController(widget, touches)
+
+	click := gtkGestureClickNew()
+	gtkGestureSingleSetButton(click, 0)
+	gSignalConnect(click, "pressed", cbClickPressed, handle)
+	gSignalConnect(click, "released", cbClickReleased, handle)
+	gtkWidgetAddController(widget, click)
+
+	motion := gtkEventControllerMotionNew()
+	// Wayland sends an enter at the crossing point without a motion event.
+	// Update hover and the cursor there even if the pointer then stays still.
+	gSignalConnect(motion, "enter", cbMotion, handle)
+	gSignalConnect(motion, "motion", cbMotion, handle)
+	gSignalConnect(motion, "leave", cbLeave, handle)
+	gtkWidgetAddController(widget, motion)
+
+	drag := gtkGestureDragNew()
+	gtkGestureSingleSetButton(drag, 1)
+	gSignalConnect(drag, "drag-begin", cbDragBegin, handle)
+	gSignalConnect(drag, "drag-update", cbDragUpdate, handle)
+	gSignalConnect(drag, "drag-end", cbDragEnd, handle)
+	gtkWidgetAddController(widget, drag)
+
+	zoom := gtkGestureZoomNew()
+	gSignalConnect(zoom, "scale-changed", cbZoomChanged, handle)
+	gSignalConnect(zoom, "end", cbGestureEnd, handle)
+	gtkWidgetAddController(widget, zoom)
+
+	rotate := gtkGestureRotateNew()
+	gSignalConnect(rotate, "angle-changed", cbRotateChanged, handle)
+	gSignalConnect(rotate, "end", cbGestureEnd, handle)
+	gtkWidgetAddController(widget, rotate)
+
+	scroll := gtkEventControllerScrollNew(scrollBothAxes | scrollKinetic)
+	gSignalConnect(scroll, "scroll", cbScroll, handle)
+	gSignalConnect(scroll, "scroll-begin", cbScrollBegin, handle)
+	gSignalConnect(scroll, "decelerate", cbScrollDecelerate, handle)
+	gtkWidgetAddController(widget, scroll)
 }
 
 // hitEvent returns the innermost view under p that reports kind.
@@ -1215,8 +1323,15 @@ func (w *window) keyDown(keycode, keyval, state uint32, repeat bool) bool {
 		w.engine.Dispatch(ev)
 		return false
 	}
-	consumed := w.engine.DispatchKeyDown(ev)
-	return consumed && !modifier
+	done := w.engine.DispatchKeyDownAsync(ev)
+	for {
+		drainPangoWork(false)
+		select {
+		case consumed := <-done:
+			return consumed && !modifier
+		case <-pangoWork.wake:
+		}
+	}
 }
 
 // keyUp reports the key at keycode coming up, to the view that heard its down (View.OnKeyUp) or to none, with the name its down had, when its down was reported (keyDown), wherever the focus is now.
@@ -1520,6 +1635,8 @@ func keyName(keyval uint32, shifted bool) string {
 		return "f" + itoa(int(keyval-gdkF1)+1)
 	case keyval >= gdkKP0 && keyval <= gdkKP9:
 		return itoa(int(keyval - gdkKP0))
+	case keyval == gdkKPAdd:
+		return "+"
 	case keyval >= 0xfe00 && keyval <= 0xffff:
 		// Function and modifier keys, whose keyvals are no characters.
 		return ""
@@ -1561,7 +1678,7 @@ func itoa(n int) string {
 // menuShortcut runs the menu item bound to key, if any.
 func (w *window) menuShortcut(key string) bool {
 	ref, ok := w.chrome.keys[key]
-	if !ok || ref.notInText && (w.focus != nil || w.focusedWeb() != nil) {
+	if !ok || (ref.notInText || ref.role.EditsText()) && (w.focus != nil || w.focusedWeb() != nil) {
 		return false
 	}
 	return w.menuChosen(ref)
@@ -1687,6 +1804,13 @@ func (w *window) shield(event uintptr) bool {
 		w.chrome.altAlone = false
 		w.hideMenuBar()
 		w.lastPointer, w.pressConsumed, w.pressedDown, w.panning, w.windowMove, w.dragOut.from = at, true, false, nil, nil, nil
+		return true
+	}
+	if !w.shielding && w.captionPointer(typ, at, gdkButtonEventButton(event, typ)) {
+		if typ == gdkButtonPress {
+			w.chrome.altAlone = false
+			w.hideMenuBar()
+		}
 		return true
 	}
 	if typ == gdkButtonPress {
@@ -1853,6 +1977,9 @@ func (w *window) shieldScrollEvent(state uint32, at driver.Point, dx, dy float64
 
 // eventPoint returns where event happened in the surface's points.
 func (w *window) eventPoint(event uintptr) (driver.Point, bool) {
+	if at, ok := w.popupAt(event); ok {
+		return at, true
+	}
 	var x, y float64
 	if gdkEventGetPosition(event, &x, &y) == 0 {
 		return driver.Point{}, false

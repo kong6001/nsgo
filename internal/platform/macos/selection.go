@@ -27,10 +27,11 @@ import (
 
 // selection is the surface's selection: an area's model over its texts.
 type selection struct {
-	area   *view
-	texts  []*view
-	frames []driver.Bounds // the texts' content boxes in the area
-	model  driver.SelectionModel
+	area    *view
+	texts   []*view
+	frames  []driver.Bounds // the texts' content boxes in the area
+	model   driver.SelectionModel
+	applied apple.SelectionSync[*view, *apple.Layout]
 	// down says the button pressed in the area is down, and dragging that
 	// its drag selects; a press on a press target in the area (a button,
 	// a link) goes to it as well, until the drag passes selectPressSlop
@@ -40,11 +41,12 @@ type selection struct {
 	from           apple.CGPoint
 	// at is where the drag is, in the window.
 	at apple.CGPoint
-	// told, toldText and toldRanges are the extent, the text and the
-	// per-text ranges the area last reported.
-	told       driver.Bounds
-	toldText   string
-	toldRanges []driver.SelectedRange
+	// told, toldText, toldRanges and toldGeometry are the extent, the
+	// text, the per-text ranges and the geometry the area last reported.
+	told         driver.Bounds
+	toldText     string
+	toldRanges   []driver.SelectedRange
+	toldGeometry driver.SelectionGeometry
 }
 
 const (
@@ -111,6 +113,21 @@ func (s *selection) OffsetAt(i int, p driver.Point) int {
 	return v.layout.OffsetAt(at, boxRect(v.box))
 }
 
+// RangeRects implements driver.SelectionCharacters.
+func (s *selection) RangeRects(i, start, end int, out []driver.Bounds) []driver.Bounds {
+	return s.texts[i].layout.RangeRects(start, end, out)
+}
+
+// WordRange implements driver.WordBreaker using Apple's CFStringTokenizer.
+func (*selection) WordRange(text string, offset int) (int, int) {
+	return apple.WordRange(text, offset)
+}
+
+// NextWord implements driver.WordBreaker using Apple's CFStringTokenizer.
+func (*selection) NextWord(text string, offset int, dir int) int {
+	return apple.NextWord(text, offset, dir)
+}
+
 func boxRect(b driver.Bounds) apple.CGRect {
 	return apple.BoundsRect(b)
 }
@@ -144,21 +161,28 @@ func (s *selection) list() {
 
 // point returns event's location in the area.
 func (s *selection) point(event objc.ID) driver.Point {
-	return s.pointAt(objc.Send[apple.CGPoint](event, selLocationInWindow))
+	return s.pointAt(eventLocation(event))
 }
 
 // pointAt returns a point of the window in the area.
 func (s *selection) pointAt(loc apple.CGPoint) driver.Point {
-	p := objc.Send[apple.CGPoint](s.area.native, selConvertPoint, loc, objc.ID(0))
+	p := fromWindow(s.area.native, loc)
 	return driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}
+}
+
+func (s *selection) sameApplied() bool {
+	return s.applied.Matches(&s.model, s, func(i int) (*view, *apple.Layout, driver.Bounds) {
+		return s.texts[i], s.texts[i].layout, s.frames[i]
+	})
 }
 
 // drag extends the selection to where the drag is.
 func (s *selection) drag() {
-	old := s.texts
 	s.list()
-	s.model.Drag(s, s.pointAt(s.at))
-	s.show(old)
+	if !s.model.Drag(s, s.pointAt(s.at)) && s.sameApplied() {
+		return
+	}
+	s.show()
 }
 
 // scroller returns the scroll view around the area, if any.
@@ -171,14 +195,12 @@ func (s *selection) scroller() *view {
 	return nil
 }
 
-// show has each text draw its part of the selection.
-func (s *selection) show(old []*view) {
-	for _, v := range old {
-		v.setSelected(0, 0)
-	}
-	for _, r := range s.model.Ranges(s) {
-		s.texts[r.Text].setSelected(r.Start, r.End)
-	}
+// show updates only texts whose selected range changed and reports the
+// selection to the area when it changed.
+func (s *selection) show() {
+	s.applied.Apply(s.model.Ranges(s), s.model.Focus(s), func(i int) (*view, *apple.Layout, driver.Bounds) {
+		return s.texts[i], s.texts[i].layout, s.frames[i]
+	}, (*view).setSelected)
 	s.tell(s.model.Extent(s))
 }
 
@@ -186,13 +208,18 @@ func (s *selection) show(old []*view) {
 func (s *selection) tell(b driver.Bounds) {
 	text := ""
 	var ranges []driver.SelectedRange
+	var geometry driver.SelectionGeometry
 	if b.Size.Height > 0 {
 		text = s.model.Text(s)
 		ranges = s.ranges()
+		geometry = apple.SelectionGeometry(s.area.native, ranges, s.model.Focus(s), func(id driver.NodeID) (objc.ID, *apple.Layout, driver.Bounds) {
+			v := s.area.surface.views[id]
+			return v.native, v.layout, v.box
+		})
 	}
-	if b != s.told || text != s.toldText || !slices.Equal(ranges, s.toldRanges) {
-		s.told, s.toldText, s.toldRanges = b, text, ranges
-		s.area.report(driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges})
+	if b != s.told || text != s.toldText || geometry != s.toldGeometry || !slices.Equal(ranges, s.toldRanges) {
+		s.told, s.toldText, s.toldRanges, s.toldGeometry = b, text, ranges, geometry
+		s.area.report(driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges, SelectionGeometry: &geometry})
 	}
 }
 
@@ -213,7 +240,7 @@ func (v *view) setSelected(start, end int) {
 	}
 	if v.selStart != start || v.selEnd != end {
 		v.selStart, v.selEnd = start, end
-		v.redraw()
+		v.updateSelectionLayer()
 	}
 }
 
@@ -226,11 +253,8 @@ func (s *surface) areaAt(event objc.ID) (area, press *view) {
 	if up == 0 {
 		return nil, nil
 	}
-	at := objc.Send[apple.CGPoint](event, selLocationInWindow)
-	p := objc.Send[apple.CGPoint](up, selConvertPoint, at, objc.ID(0))
-	rawHit = true
-	hit := s.native.Send(sel("hitTest:"), p)
-	rawHit = false
+	at := eventLocation(event)
+	hit := s.hitTestAt(at, true)
 	taken := false
 	for n := hit; n != 0 && n != s.native; n = n.Send(selSuperview) {
 		v := views[n]
@@ -238,7 +262,7 @@ func (s *surface) areaAt(event objc.ID) (area, press *view) {
 			continue
 		}
 		if area == nil && press == nil && !taken && v.native == n &&
-			v.pressableAt(objc.Send[apple.CGPoint](n, selConvertPoint, at, objc.ID(0))) {
+			v.pressableAt(fromWindow(n, at)) {
 			press = v
 		}
 		switch {
@@ -269,7 +293,6 @@ func (s *surface) selectPress(event objc.ID) bool {
 		s.selecting = &selection{area: area}
 	}
 	sl := s.selecting
-	old := sl.texts
 	sl.list()
 	const shift = 1 << 17
 	extend := objc.Send[uint](event, sel("modifierFlags"))&shift != 0
@@ -277,9 +300,9 @@ func (s *surface) selectPress(event objc.ID) bool {
 	sl.down, sl.dragging, sl.press = true, press == nil, press
 	// The drag starts where the press is: the frame clock may scroll
 	// before the first drag event, from where the last drag ended.
-	sl.from = objc.Send[apple.CGPoint](event, selLocationInWindow)
+	sl.from = eventLocation(event)
 	sl.at = sl.from
-	sl.show(old)
+	sl.show()
 	s.window.Send(selMakeFirstResponer, s.native)
 	return press == nil
 }
@@ -292,7 +315,7 @@ func (s *surface) selectDrag(event objc.ID) bool {
 	if sl == nil || !sl.down {
 		return false
 	}
-	sl.at = objc.Send[apple.CGPoint](event, selLocationInWindow)
+	sl.at = eventLocation(event)
 	if !sl.dragging {
 		if math.Hypot(sl.at.X-sl.from.X, sl.at.Y-sl.from.Y) <= selectPressSlop {
 			return false
@@ -300,6 +323,9 @@ func (s *surface) selectDrag(event objc.ID) bool {
 		// The drag selects: the press target's press is no press.
 		sl.dragging = true
 		if p := sl.press; p != nil && p.pressing.Swap(false) {
+			if p.viewStyle().Interaction != nil && !p.disabled {
+				p.restyleWith(true)
+			}
 			p.longFired.Store(true)
 			p.pressed(driver.EventPressUp)
 		}
@@ -323,7 +349,7 @@ func (s *surface) autoscrollSelection(dt time.Duration) bool {
 	if v == nil || v.sc.phase.kind != atRest {
 		return false
 	}
-	p := objc.Send[apple.CGPoint](v.native, selConvertPoint, sl.at, objc.ID(0))
+	p := fromWindow(v.native, sl.at)
 	along, length := p.Y, float64(v.frame.Size.Height)
 	if v.sc.config.Horizontal {
 		along, length = p.X, float64(v.frame.Size.Width)
@@ -397,19 +423,18 @@ func (s *surface) refreshSelection() {
 		s.clearSelection()
 		return
 	}
-	old := sl.texts
 	sl.list()
-	sl.model.TextsChanged(sl)
-	sl.show(old)
+	if !sl.model.TextsChanged(sl) && sl.sameApplied() {
+		return
+	}
+	sl.show()
 }
 
 func (s *surface) clearSelection() {
 	if s.selecting == nil {
 		return
 	}
-	for _, v := range s.selecting.texts {
-		v.setSelected(0, 0)
-	}
+	s.selecting.applied.Clear((*view).setSelected)
 	s.selecting.tell(driver.Bounds{})
 	s.selecting = nil
 }
@@ -436,10 +461,11 @@ func surfaceSelectAll(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if s.selecting == nil {
 		return
 	}
-	old := s.selecting.texts
 	s.selecting.list()
-	s.selecting.model.SelectAll(s.selecting)
-	s.selecting.show(old)
+	if !s.selecting.model.SelectAll(s.selecting) && s.selecting.sameApplied() {
+		return
+	}
+	s.selecting.show()
 }
 
 // surfaceResign clears the selection as another view takes the focus.
@@ -461,8 +487,36 @@ func surfaceValidateMenuItem(self objc.ID, _ objc.SEL, item objc.ID) bool {
 		return s.selecting != nil && !s.selecting.model.IsEmpty()
 	case sel("selectAll:"):
 		return s.selecting != nil
+	case sel("nsgoSelectionAction:"):
+		return s.selectionActionName(item) != ""
 	}
 	return true
+}
+
+// selectionActionName is the name of the area's action item, from appendSelectionActions, chooses, or "" when the area no longer offers it.
+func (s *surface) selectionActionName(item objc.ID) string {
+	if s == nil || s.selecting == nil || s.selecting.model.IsEmpty() || s.selecting.area == nil || item == 0 {
+		return ""
+	}
+	rep := item.Send(sel("representedObject"))
+	if rep == 0 || !objc.Send[bool](rep, sel("isKindOfClass:"), apple.Class("NSString")) {
+		return ""
+	}
+	if name := apple.GoString(rep); driver.OffersSelectionAction(s.selecting.area.selActions, name) {
+		return name
+	}
+	return ""
+}
+
+func surfaceSelectionAction(self objc.ID, _ objc.SEL, sender objc.ID) {
+	v := views[self]
+	if v == nil || v.surface == nil {
+		return
+	}
+	s := v.surface
+	if name := s.selectionActionName(sender); name != "" {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventSelectionAction, ID: s.selecting.area.id, Text: name})
+	}
 }
 
 func isTextPasteboardType(t objc.ID) bool {
@@ -526,7 +580,7 @@ func (s *selection) rectAt(event objc.ID) (apple.CGRect, bool) {
 		return apple.CGRect{}, false
 	}
 	surfaceView := s.area.surface.native
-	loc := objc.Send[apple.CGPoint](surfaceView, selConvertPoint, objc.Send[apple.CGPoint](event, selLocationInWindow), objc.ID(0))
+	loc := objc.Send[apple.CGPoint](surfaceView, selConvertPoint, eventLocation(event), objc.ID(0))
 	hit := false
 	hasRect := false
 	var minX, minY, maxX, maxY float64
@@ -665,9 +719,31 @@ func (s *surface) selectionMenu(event objc.ID) objc.ID {
 		menu = objc.ID(apple.Class("NSMenu")).Send(selAlloc).Send(sel("initWithTitle:"), apple.NSString("")).Send(sel("autorelease"))
 	}
 	s.filterSelectionMenu(menu, helper)
+	s.appendSelectionActions(menu, sl.area.selActions)
 	menu.Send(sel("setAllowsContextMenuPlugIns:"), true)
 	s.directMenu(menu)
 	return menu
+}
+
+func (s *surface) appendSelectionActions(menu objc.ID, actions []driver.SelectionAction) {
+	added := false
+	for _, a := range actions {
+		if a.Name == "" || a.Label == "" {
+			continue
+		}
+		if !added && objc.Send[int](menu, sel("numberOfItems")) > 0 {
+			menu.Send(sel("addItem:"), objc.ID(apple.Class("NSMenuItem")).Send(sel("separatorItem")))
+		}
+		item := objc.ID(apple.Class("NSMenuItem")).Send(selAlloc).Send(
+			sel("initWithTitle:action:keyEquivalent:"),
+			apple.NSString(a.Label), sel("nsgoSelectionAction:"), apple.NSString(""),
+		)
+		item.Send(selSetTarget, s.native)
+		item.Send(sel("setRepresentedObject:"), apple.NSString(a.Name))
+		menu.Send(sel("addItem:"), item)
+		item.Send(selRelease)
+		added = true
+	}
 }
 
 // filterSelectionMenu keeps the read-only text services from NSTextView's
@@ -761,14 +837,27 @@ func (v *view) selectionColor() (color uintptr, owned bool) {
 	return objc.Send[uintptr](ns, sel("CGColor")), false
 }
 
-// drawSelection fills the highlight behind a text's glyphs.
-func (v *view) drawSelection(ctx uintptr) {
-	if v.selEnd <= v.selStart {
+// updateSelectionLayer keeps v's selection highlight CAShapeLayer in sync
+// with its selected range without dirtying its text contentLayer.
+func (v *view) updateSelectionLayer() {
+	if v.selEnd <= v.selStart || v.layout == nil {
+		apple.DropSelectionLayer(&v.selectionLayer)
 		return
 	}
+	rects := v.layout.SelectionRects(v.selStart, v.selEnd, boxRect(v.box))
 	color, owned := v.selectionColor()
-	apple.FillRects(ctx, v.layout.SelectionRects(v.selStart, v.selEnd, boxRect(v.box)), color)
+	apple.UpdateSelectionLayer(&v.selectionLayer, v.attachContentLayer, contentActions, selectionZ, v.contentScale(), rects, color)
 	if owned {
 		apple.Release(color)
 	}
+}
+
+// recolor refreshes system-colored selection highlights after an appearance change.
+// nsgo:allow-duplicate The native view type belongs to its backend; selection tracking lives in apple.SelectionSync.
+func (s *selection) recolor() {
+	s.applied.ForEach(func(v *view) {
+		if v.selColor == 0 && v.selectionLayer != 0 {
+			v.updateSelectionLayer()
+		}
+	})
 }

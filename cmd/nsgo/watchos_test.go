@@ -340,7 +340,7 @@ func TestWatchStoreIPALayoutAndStubPlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readAppleIPA rejected watch-only IPA: %v", err)
 	}
-	wantUpload := appleUpload{bundle: "dev.example.pulse", version: "1.2.0", build: "7", platform: "IOS"}
+	wantUpload := appleUpload{bundle: "dev.example.pulse", version: "1.2.0", build: "7", platform: "IOS", hasExportCompliance: true}
 	if upload != wantUpload {
 		t.Errorf("readAppleIPA = %+v, want %+v", upload, wantUpload)
 	}
@@ -363,12 +363,14 @@ func TestWatchStoreSigningOrderAndProfiles(t *testing.T) {
 			"com.apple.developer.team-identifier":   "TEAM123456",
 			"com.apple.developer.applesignin":       []any{"Default"},
 			"com.apple.security.application-groups": []any{"group.dev.example.pulse"},
+			keychainAccessGroupsEntitlement:         []any{"TEAM123456.*", "com.apple.token"},
 		}, otherCert, sharedCert)
 		watchProfile, watchProfileData := writeTestProfile(t, dir, "watch", map[string]any{
 			"application-identifier":                          "TEAM123456.dev.example.pulse.watchkitapp",
 			"com.apple.developer.team-identifier":             "TEAM123456",
 			"com.apple.developer.applesignin":                 []any{"Default"},
 			"com.apple.developer.ubiquity-kvstore-identifier": "TEAM123456.dev.example.pulse.watchkitapp",
+			keychainAccessGroupsEntitlement:                   []any{"TEAM123456.*", "com.apple.token"},
 		}, sharedCert)
 		p.Sign.Profile = stubProfile
 		p.Sign.WatchProfile = watchProfile
@@ -443,10 +445,13 @@ func TestWatchStoreSigningOrderAndProfiles(t *testing.T) {
 		if got := calls[0].ents[kvStoreEntitlement]; got != "TEAM123456.dev.example.pulse.watchkitapp" {
 			t.Errorf("watch KV store = %#v", got)
 		}
+		if got := calls[0].ents[keychainAccessGroupsEntitlement]; !reflect.DeepEqual(got, []any{"TEAM123456.dev.example.pulse.watchkitapp"}) {
+			t.Errorf("watch keychain-access-groups = %#v", got)
+		}
 		if got := calls[1].ents["application-identifier"]; got != "TEAM123456.dev.example.pulse" {
 			t.Errorf("stub app-id = %#v", got)
 		}
-		for _, stripped := range []string{signInWithAppleEntitlement, "com.apple.security.application-groups"} {
+		for _, stripped := range []string{signInWithAppleEntitlement, "com.apple.security.application-groups", keychainAccessGroupsEntitlement} {
 			if _, ok := calls[1].ents[stripped]; ok {
 				t.Errorf("stub entitlements did not strip %s", stripped)
 			}

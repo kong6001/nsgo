@@ -42,7 +42,7 @@ func (w *windows) commit() {
 	for _, t := range trees {
 		if t.Closed() {
 			w.items[t.ID()] = append(w.items[t.ID()], driver.MountItem{Kind: driver.ItemWindow,
-				Window: &driver.WindowCommand{Action: driver.WindowDestroy}})
+				Payload: &driver.WindowCommand{Action: driver.WindowDestroy}})
 			t.Forget()
 			continue
 		}
@@ -139,7 +139,7 @@ func TestPlatformMainControlsTheFirstSurface(t *testing.T) {
 	w.commit()
 	var actions []driver.WindowAction
 	for _, it := range w.take(0, driver.ItemWindow) {
-		actions = append(actions, it.Window.Action)
+		actions = append(actions, it.Window().Action)
 	}
 	want := []driver.WindowAction{driver.WindowHide, driver.WindowShow, driver.WindowHide, driver.WindowOrderFront}
 	if !slices.Equal(actions, want) {
@@ -161,8 +161,8 @@ func TestPlatformMainClosesWithoutEndingSecondaryWindows(t *testing.T) {
 		})
 	})
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 2 || opened[0].Surface.ParentMain || !opened[1].Surface.ParentMain ||
-		opened[0].Surface.ID == 0 || opened[1].Surface.ID == 0 {
+	if len(opened) != 2 || opened[0].Surface().ParentMain || !opened[1].Surface().ParentMain ||
+		opened[0].Surface().ID == 0 || opened[1].Surface().ID == 0 {
 		t.Fatalf("secondary windows use the wrong surfaces or native parent: %+v", opened)
 	}
 	if second.Closed() || child.Closed() || contentScope.CurrentWindow() != main {
@@ -176,10 +176,10 @@ func TestPlatformMainClosesWithoutEndingSecondaryWindows(t *testing.T) {
 	if !contentScope.Disposed() || !child.Closed() || second.Closed() || rootScope.Disposed() {
 		t.Fatal("closing the main window did not remove exactly its content and child window")
 	}
-	if got := w.take(0, driver.ItemWindow); len(got) != 1 || got[0].Window.Action != driver.WindowRetireMain {
+	if got := w.take(0, driver.ItemWindow); len(got) != 1 || got[0].Window().Action != driver.WindowRetireMain {
 		t.Fatalf("closing the first surface sent %+v, want WindowRetireMain", got)
 	}
-	if got := w.take(opened[1].Surface.ID, driver.ItemWindow); len(got) != 1 || got[0].Window.Action != driver.WindowDestroy {
+	if got := w.take(opened[1].Surface().ID, driver.ItemWindow); len(got) != 1 || got[0].Window().Action != driver.WindowDestroy {
 		t.Fatalf("closing the owned window sent %+v, want WindowDestroy", got)
 	}
 	if got := w.take(0, driver.ItemQuit); len(got) != 0 {
@@ -252,7 +252,7 @@ func TestPlatformMainProgrammaticCloseAndDispose(t *testing.T) {
 			if !main.Closed() || w.root.Disposed() {
 				t.Fatal("Window.Close did not retire only the window")
 			}
-			if got := w.take(0, driver.ItemWindow); len(got) != 1 || got[0].Window.Action != driver.WindowRetireMain {
+			if got := w.take(0, driver.ItemWindow); len(got) != 1 || got[0].Window().Action != driver.WindowRetireMain {
 				t.Fatalf("Window.Close sent %+v, want WindowRetireMain", got)
 			}
 			if got := w.take(0, driver.ItemQuit); len(got) != 0 {
@@ -278,8 +278,8 @@ func TestWindowsShareSignals(t *testing.T) {
 		settings = cx.OpenWindow(WindowOptions{Title: "Settings", Width: 200, Height: 100}, label)
 	})
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 2 || opened[0].Surface.Width != 400 || opened[1].Surface.Title != "Settings" ||
-		opened[1].Surface.Width != 200 {
+	if len(opened) != 2 || opened[0].Surface().Width != 400 || opened[1].Surface().Title != "Settings" ||
+		opened[1].Surface().Width != 200 {
 		t.Fatalf("opened %+v", opened)
 	}
 	if w.texts(1)[0] != "count 1" || w.texts(2)[0] != "count 1" {
@@ -311,19 +311,19 @@ func TestChildWindowClosesWithParent(t *testing.T) {
 		other = cx.OpenWindow(WindowOptions{}, nil)
 	})
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 3 || opened[1].Surface.Parent != opened[0].Surface.ID || opened[2].Surface.Parent != 0 {
+	if len(opened) != 3 || opened[1].Surface().Parent != opened[0].Surface().ID || opened[2].Surface().Parent != 0 {
 		t.Fatalf("unexpected surface relationships: %+v", opened)
 	}
-	w.dispatch(opened[0].Surface.ID, driver.Event{Kind: driver.EventWindowClose})
+	w.dispatch(opened[0].Surface().ID, driver.Event{Kind: driver.EventWindowClose})
 	if !parent.Closed() || !child.Closed() || childClosing || other.Closed() {
 		t.Fatalf("closed parent %v, child %v, other %v; asked child %v", parent.Closed(), child.Closed(), other.Closed(), childClosing)
 	}
-	if destroyed := w.take(opened[1].Surface.ID, driver.ItemWindow); len(destroyed) != 1 || destroyed[0].Window.Action != driver.WindowDestroy {
+	if destroyed := w.take(opened[1].Surface().ID, driver.ItemWindow); len(destroyed) != 1 || destroyed[0].Window().Action != driver.WindowDestroy {
 		t.Fatalf("child's commands: %+v", destroyed)
 	}
 	orphan := w.root.OpenWindow(WindowOptions{Parent: parent}, nil)
 	w.commit()
-	if got := w.take(0, driver.ItemOpenSurface); orphan.Closed() || len(got) != 1 || got[0].Surface.Parent != 0 {
+	if got := w.take(0, driver.ItemOpenSurface); orphan.Closed() || len(got) != 1 || got[0].Surface().Parent != 0 {
 		t.Fatalf("opening with a closed parent produced %+v", got)
 	}
 }
@@ -380,7 +380,7 @@ func TestWindowCloseEndsTheAppByMode(t *testing.T) {
 			cx.OpenWindow(WindowOptions{}, func(cx *Scope) Node { return Text{Content: "other"} })
 		})
 		w.dispatch(tc.close, driver.Event{Kind: driver.EventWindowClose})
-		if d := w.take(tc.close, driver.ItemWindow); len(d) != 1 || d[0].Window.Action != driver.WindowDestroy {
+		if d := w.take(tc.close, driver.ItemWindow); len(d) != 1 || d[0].Window().Action != driver.WindowDestroy {
 			t.Errorf("mode %d closing %d: %+v", tc.mode, tc.close, d)
 		}
 		if quits := len(w.take(0, driver.ItemQuit)) > 0; quits != tc.quits {
@@ -411,14 +411,14 @@ func TestWindowClosingCancels(t *testing.T) {
 	})
 	w.dispatch(1, driver.Event{Kind: driver.EventWindowClose})
 	cmds := w.take(1, driver.ItemWindow)
-	if len(cmds) != 1 || cmds[0].Window.Action != driver.WindowHide || main.Closed() || main.Visible() {
+	if len(cmds) != 1 || cmds[0].Window().Action != driver.WindowHide || main.Closed() || main.Visible() {
 		t.Fatalf("a canceled close: %+v closed %v", cmds, main.Closed())
 	}
 	if len(w.take(0, driver.ItemQuit)) != 0 {
 		t.Error("a canceled close ended the app")
 	}
 	w.dispatch(0, driver.Event{Kind: driver.EventReopen})
-	if cmds := w.take(1, driver.ItemWindow); len(cmds) != 1 || cmds[0].Window.Action != driver.WindowOrderFront ||
+	if cmds := w.take(1, driver.ItemWindow); len(cmds) != 1 || cmds[0].Window().Action != driver.WindowOrderFront ||
 		!main.Visible() {
 		t.Errorf("reopening does not show the main window: %+v", cmds)
 	}
@@ -503,20 +503,20 @@ func TestTrayAndPanel(t *testing.T) {
 		cx.NewTray(TrayOptions{View: func(cx *Scope) Node { return Text{Content: "3"} }, OnClick: func() { clicked++ }})
 	})
 	trays := w.take(0, driver.ItemTray)
-	if len(trays) != 2 || !trays[0].Tray.Template || trays[1].Tray.View != 2 {
-		t.Fatalf("trays %+v %+v", trays[0].Tray, trays[1].Tray)
+	if len(trays) != 2 || !trays[0].Tray().Template || trays[1].Tray().View != 2 {
+		t.Fatalf("trays %+v %+v", trays[0].Tray(), trays[1].Tray())
 	}
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 2 || opened[0].Surface.Kind != driver.SurfacePanel || !opened[0].Surface.Hidden ||
-		!opened[0].Surface.HideOnBlur || opened[1].Surface.Kind != driver.SurfaceTrayIcon || opened[1].Surface.Tray != 2 {
-		t.Fatalf("opened %+v %+v", opened[0].Surface, opened[1].Surface)
+	if len(opened) != 2 || opened[0].Surface().Kind != driver.SurfacePanel || !opened[0].Surface().Hidden ||
+		!opened[0].Surface().HideOnBlur || opened[1].Surface().Kind != driver.SurfaceTrayIcon || opened[1].Surface().Tray != 2 {
+		t.Fatalf("opened %+v %+v", opened[0].Surface(), opened[1].Surface())
 	}
 	if w.texts(2)[0] != "3" {
 		t.Error("a tray's view does not show")
 	}
 	w.dispatch(0, driver.Event{Kind: driver.EventTray, Count: 1})
-	if cmds := w.take(1, driver.ItemWindow); len(cmds) != 1 || cmds[0].Window.Action != driver.WindowShow ||
-		cmds[0].Window.Anchor != 1 || !panel.Visible() {
+	if cmds := w.take(1, driver.ItemWindow); len(cmds) != 1 || cmds[0].Window().Action != driver.WindowShow ||
+		cmds[0].Window().Anchor != 1 || !panel.Visible() {
 		t.Fatalf("a primary click does not show the panel under the icon: %+v", cmds)
 	}
 	w.dispatch(1, driver.Event{Kind: driver.EventWindowHidden})
@@ -525,10 +525,10 @@ func TestTrayAndPanel(t *testing.T) {
 	}
 	w.dispatch(0, driver.Event{Kind: driver.EventTray, Count: 1, Index: 1})
 	menus := w.take(0, driver.ItemTrayMenu)
-	if len(menus) != 1 || menus[0].Tray.ID != 1 || menus[0].Menu[0].Label != "Quit" {
+	if len(menus) != 1 || menus[0].Tray().ID != 1 || menus[0].Menu()[0].Label != "Quit" {
 		t.Fatalf("menus %+v", menus)
 	}
-	w.dispatch(0, driver.Event{Kind: driver.EventMenu, Count: menus[0].Menu[0].ID})
+	w.dispatch(0, driver.Event{Kind: driver.EventMenu, Count: menus[0].Menu()[0].ID})
 	w.dispatch(0, driver.Event{Kind: driver.EventTray, Count: 2})
 	if chosen != 1 || clicked != 1 {
 		t.Errorf("chosen %d clicked %d", chosen, clicked)
@@ -547,17 +547,17 @@ func TestPanelPlacement(t *testing.T) {
 		cx.NewTray(TrayOptions{Icon: []byte{1}, Panel: panel})
 	})
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 3 || !opened[0].Surface.NoActivate || opened[1].Surface.NoActivate {
+	if len(opened) != 3 || !opened[0].Surface().NoActivate || opened[1].Surface().NoActivate {
 		t.Fatalf("NoActivate does not reach the platform: %+v", opened)
 	}
 	last := func(want driver.WindowAction) driver.WindowCommand {
 		t.Helper()
 		w.commit()
 		cmds := w.take(panel.t.id, driver.ItemWindow)
-		if len(cmds) != 1 || cmds[0].Window.Action != want {
+		if len(cmds) != 1 || cmds[0].Window().Action != want {
 			t.Fatalf("commands %+v, want one of action %d", cmds, want)
 		}
-		return *cmds[0].Window
+		return *cmds[0].Window()
 	}
 	var failures []error
 	panel.OnPlacementError(owner, func(err error) { failures = append(failures, err) })
@@ -650,6 +650,95 @@ func TestPanelPlacement(t *testing.T) {
 	}
 }
 
+func TestPanelShowAtAlignAndFrame(t *testing.T) {
+	var owner *Scope
+	var panel *Window
+	var seen []WindowFrame
+	w := newWindows(t, func(cx *Scope) {
+		owner = cx
+		panel = cx.OpenPanel(PanelOptions{Width: 340, Height: 220, HideOnBlur: true}, func(*Scope) Node {
+			return Text{Content: "menu"}
+		})
+		cx.NewTray(TrayOptions{Icon: []byte{1}, Panel: panel})
+		cx.Effect(func() {
+			if f := panel.Frame(); f.Move {
+				seen = append(seen, f)
+			}
+		})
+	})
+	last := func(want driver.WindowAction) driver.WindowCommand {
+		t.Helper()
+		w.commit()
+		cmds := w.take(panel.t.id, driver.ItemWindow)
+		if len(cmds) != 1 || cmds[0].Window().Action != want {
+			t.Fatalf("commands %+v, want one of action %d", cmds, want)
+		}
+		return *cmds[0].Window()
+	}
+
+	icon := Bounds{Origin: Point{X: 1380, Y: 0}, Size: Size{Width: 24, Height: 24}}
+	if err := panel.ShowAt(icon, PlaceBottom, AlignEnd); err != nil {
+		t.Fatal(err)
+	}
+	if c := last(driver.WindowShow); c.AnchorBounds != icon || c.Placement != driver.WindowPlaceBottom || c.Align != driver.WindowAlignEnd {
+		t.Fatalf("ShowAt AlignEnd sent %+v", c)
+	}
+	// Show keeps the alignment.
+	panel.Hide()
+	last(driver.WindowHide)
+	panel.Show()
+	if c := last(driver.WindowShow); c.Placement != driver.WindowPlaceBottom || c.Align != driver.WindowAlignEnd {
+		t.Fatalf("Show after ShowAt AlignEnd sent %+v", c)
+	}
+	// MoveTo updates the alignment, and an unrecognized alignment centers.
+	if err := panel.MoveTo(icon, PlaceTop, AlignStart); err != nil {
+		t.Fatal(err)
+	}
+	if c := last(driver.WindowSetAnchor); c.Placement != driver.WindowPlaceTop || c.Align != driver.WindowAlignStart {
+		t.Fatalf("MoveTo AlignStart sent %+v", c)
+	}
+	if err := panel.ShowAt(icon, PlaceBottom, AlignStretch); err != nil {
+		t.Fatal(err)
+	}
+	if c := last(driver.WindowShow); c.Align != driver.WindowAlignCenter {
+		t.Fatalf("ShowAt AlignStretch sent %+v", c)
+	}
+	// Tray click forgets ShowAt alignment.
+	if err := panel.ShowAt(icon, PlaceBottom, AlignEnd); err != nil {
+		t.Fatal(err)
+	}
+	last(driver.WindowShow)
+	panel.Hide()
+	last(driver.WindowHide)
+	w.dispatch(0, driver.Event{Kind: driver.EventTray, Count: 1})
+	if c := last(driver.WindowShow); c.Anchor != 1 || c.Placement != driver.WindowPlaceDefault || c.Align != driver.WindowAlignCenter {
+		t.Fatalf("tray click sent %+v", c)
+	}
+
+	// Window.Frame tracks the platform's reported frame and zeroes when nil or closed.
+	if got := panel.Frame(); got != (WindowFrame{}) {
+		t.Fatalf("initial panel.Frame() = %+v, want zero", got)
+	}
+	placed := WindowFrame{X: 1064, Y: 30, Move: true, Width: 340, Height: 220}
+	panel.t.SetEnvironment(driver.Environment{WindowFrame: placed})
+	w.commit()
+	if got := panel.Frame(); got != placed {
+		t.Fatalf("panel.Frame() = %+v, want %+v", got, placed)
+	}
+	if len(seen) != 1 || seen[0] != placed {
+		t.Fatalf("effect saw frames %+v, want [%+v]", seen, placed)
+	}
+	var nilWin *Window
+	if got := nilWin.Frame(); got != (WindowFrame{}) {
+		t.Fatalf("nil Window.Frame() = %+v, want zero", got)
+	}
+	panel.Close()
+	owner.Batch(func() {})
+	if got := panel.Frame(); got != (WindowFrame{}) {
+		t.Fatalf("closed Window.Frame() = %+v, want zero", got)
+	}
+}
+
 func TestPanelFitsContent(t *testing.T) {
 	var panel *Window
 	var height *Signal[Points]
@@ -670,12 +759,12 @@ func TestPanelFitsContent(t *testing.T) {
 		w.commit()
 		var out []driver.WindowCommand
 		for _, it := range w.take(id, driver.ItemWindow) {
-			out = append(out, *it.Window)
+			out = append(out, *it.Window())
 		}
 		return out
 	}
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 1 || opened[0].Surface.Width != 380 || opened[0].Surface.Height != 520 {
+	if len(opened) != 1 || opened[0].Surface().Width != 380 || opened[0].Surface().Height != 520 {
 		t.Fatalf("a fitted panel opens at its largest size: %+v", opened)
 	}
 	cmds := fits()
@@ -727,8 +816,8 @@ func TestTransparentPanel(t *testing.T) {
 		plain = cx.OpenPanel(PanelOptions{}, func(cx *Scope) Node { return Text{Content: "plain"} })
 	})
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 2 || !opened[0].Surface.Transparent || opened[1].Surface.Transparent {
-		t.Fatalf("Transparent does not reach the platform: %+v %+v", opened[0].Surface, opened[1].Surface)
+	if len(opened) != 2 || !opened[0].Surface().Transparent || opened[1].Surface().Transparent {
+		t.Fatalf("Transparent does not reach the platform: %+v %+v", opened[0].Surface(), opened[1].Surface())
 	}
 	if plain.t.root.Env().WindowTransparent() {
 		t.Error("a panel without Transparent reports it")
@@ -742,8 +831,8 @@ func TestTransparentPanel(t *testing.T) {
 	// A panel of the platform's size sends none of its own.
 	for _, p := range []*Window{clear, plain} {
 		for _, it := range w.take(p.t.id, driver.ItemWindow) {
-			if it.Window.Action == driver.WindowFitSize {
-				t.Errorf("a panel without FitContent sent %+v", it.Window)
+			if it.Window().Action == driver.WindowFitSize {
+				t.Errorf("a panel without FitContent sent %+v", it.Window())
 			}
 		}
 	}
@@ -801,7 +890,7 @@ func TestMaximizedWindowReadsItFromTheStart(t *testing.T) {
 	})
 	opened := map[uint32]bool{}
 	for _, it := range w.take(0, driver.ItemOpenSurface) {
-		opened[it.Surface.ID] = it.Surface.Maximized
+		opened[it.Surface().ID] = it.Surface().Maximized
 	}
 	if want := map[uint32]bool{big.t.id: true, fixed.t.id: false, plain.t.id: false}; !maps.Equal(opened, want) {
 		t.Fatalf("opened maximized %v, want %v", opened, want)
@@ -825,7 +914,7 @@ func TestMaximizedWindowReadsItFromTheStart(t *testing.T) {
 			return View{}
 		})
 	})
-	if got := main.take(0, driver.ItemOpenSurface); len(got) != 1 || !got[0].Surface.Maximized || !got[0].Surface.Main {
+	if got := main.take(0, driver.ItemOpenSurface); len(got) != 1 || !got[0].Surface().Maximized || !got[0].Surface().Main {
 		t.Fatalf("the main window opened with %+v", got)
 	}
 	main.commit()
@@ -854,7 +943,7 @@ func TestHiddenTitleBarWindowReadsItFromTheStart(t *testing.T) {
 	}
 	opened := map[uint32]bar{}
 	for _, it := range w.take(0, driver.ItemOpenSurface) {
-		opened[it.Surface.ID] = bar{it.Surface.TitleBar, it.Surface.TitleBarHeight}
+		opened[it.Surface().ID] = bar{it.Surface().TitleBar, it.Surface().TitleBarHeight}
 	}
 	want := map[uint32]bar{bare.t.id: {TitleBarHidden, 40}, tall.t.id: {TitleBarHidden, 200}, clear.t.id: {TitleBarHidden, 40}, plain.t.id: {TitleBarDefault, 40}}
 	if !maps.Equal(opened, want) {
@@ -883,7 +972,7 @@ func TestHiddenTitleBarWindowReadsItFromTheStart(t *testing.T) {
 			return View{}
 		})
 	})
-	if got := main.take(0, driver.ItemOpenSurface); len(got) != 1 || got[0].Surface.TitleBar != TitleBarHidden || got[0].Surface.TitleBarHeight != 52 || !got[0].Surface.Main {
+	if got := main.take(0, driver.ItemOpenSurface); len(got) != 1 || got[0].Surface().TitleBar != TitleBarHidden || got[0].Surface().TitleBarHeight != 52 || !got[0].Surface().Main {
 		t.Fatalf("the main window opened with %+v", got)
 	}
 	main.commit()
@@ -905,7 +994,7 @@ func TestSetMaximizedAsksForAState(t *testing.T) {
 	})
 	var got []driver.WindowCommand
 	for _, it := range w.take(win.t.id, driver.ItemWindow) {
-		got = append(got, *it.Window)
+		got = append(got, *it.Window())
 	}
 	if want := []driver.WindowCommand{{Action: driver.WindowSetMaximized, On: true}, {Action: driver.WindowSetMaximized}}; !slices.Equal(got, want) {
 		t.Fatalf("window commands %+v, want %+v", got, want)
@@ -927,10 +1016,10 @@ func TestHotKeysDockAndLogin(t *testing.T) {
 	owner.RegisterHotKey("Alt+Space", func() { fired++ })
 	w.commit()
 	keys := w.take(0, driver.ItemHotKeys)
-	if len(keys) != 1 || keys[0].Keys[0].Key != "alt+space" || keys[0].Keys[0].ID == 0 {
+	if len(keys) != 1 || keys[0].Keys()[0].Key != "alt+space" || keys[0].Keys()[0].ID == 0 {
 		t.Fatalf("keys %+v", keys)
 	}
-	w.dispatch(0, driver.Event{Kind: driver.EventHotKey, Count: keys[0].Keys[0].ID})
+	w.dispatch(0, driver.Event{Kind: driver.EventHotKey, Count: keys[0].Keys()[0].ID})
 	if fired != 1 {
 		t.Error("a hot key did not fire")
 	}
@@ -947,7 +1036,7 @@ func TestHotKeysDockAndLogin(t *testing.T) {
 	}
 	owner.Dispose()
 	w.commit()
-	if keys := w.take(0, driver.ItemHotKeys); len(keys) != 1 || len(keys[0].Keys) != 0 {
+	if keys := w.take(0, driver.ItemHotKeys); len(keys) != 1 || len(keys[0].Keys()) != 0 {
 		t.Errorf("a hot key outlived its owner: %+v", keys)
 	}
 }
@@ -995,10 +1084,10 @@ func TestHotKeysWithoutWindows(t *testing.T) {
 			}
 			continue
 		}
-		if len(keys) != 1 || len(keys[0].Keys) != 1 || keys[0].Keys[0].Key != "ctrl+alt+k" {
+		if len(keys) != 1 || len(keys[0].Keys()) != 1 || keys[0].Keys()[0].Key != "ctrl+alt+k" {
 			t.Fatalf("keys %+v", keys)
 		}
-		w.dispatch(0, driver.Event{Kind: driver.EventHotKey, Count: keys[0].Keys[0].ID})
+		w.dispatch(0, driver.Event{Kind: driver.EventHotKey, Count: keys[0].Keys()[0].ID})
 		if fired != 1 {
 			t.Error("a hot key did not fire")
 		}
@@ -1019,10 +1108,10 @@ func TestHotKeyRegistrationState(t *testing.T) {
 		cx.Effect(func() { seen = append(seen, first.State()) })
 	})
 	keys := w.take(0, driver.ItemHotKeys)
-	if len(keys) != 1 || len(keys[0].Keys) != 1 {
+	if len(keys) != 1 || len(keys[0].Keys()) != 1 {
 		t.Fatalf("keys %+v", keys)
 	}
-	id := keys[0].Keys[0].ID
+	id := keys[0].Keys()[0].ID
 	answer := func(id uint32, state HotKeyState) {
 		t.Helper()
 		w.dispatch(0, driver.Event{Kind: driver.EventHotKeyState, Count: id, Index: int(state)})
@@ -1043,14 +1132,14 @@ func TestHotKeyRegistrationState(t *testing.T) {
 	scope.Run(func() { second = scope.RegisterHotKey("Ctrl+Alt+J", nil) })
 	w.commit()
 	keys = w.take(0, driver.ItemHotKeys)
-	if len(keys) != 1 || len(keys[0].Keys) != 2 {
+	if len(keys) != 1 || len(keys[0].Keys()) != 2 {
 		t.Fatalf("keys after the second shortcut %+v", keys)
 	}
 	if got := first.State(); got != HotKeyPending {
 		t.Errorf("while the set registers anew the first shortcut is %v, want pending", got)
 	}
 	answer(id, HotKeyRegistered)
-	answer(keys[0].Keys[1].ID, HotKeyTaken)
+	answer(keys[0].Keys()[1].ID, HotKeyTaken)
 	if got := second.State(); got != HotKeyTaken {
 		t.Errorf("the second shortcut is %v, want taken", got)
 	}
@@ -1059,10 +1148,10 @@ func TestHotKeyRegistrationState(t *testing.T) {
 	}
 
 	// Its owner gone, an answer for its ID changes nothing.
-	gone := keys[0].Keys[1].ID
+	gone := keys[0].Keys()[1].ID
 	scope.Dispose()
 	w.commit()
-	if keys = w.take(0, driver.ItemHotKeys); len(keys) != 1 || len(keys[0].Keys) != 1 {
+	if keys = w.take(0, driver.ItemHotKeys); len(keys) != 1 || len(keys[0].Keys()) != 1 {
 		t.Fatalf("keys after the drop %+v", keys)
 	}
 	answer(id, HotKeyRegistered)
@@ -1092,7 +1181,7 @@ func TestTrayWithoutWindows(t *testing.T) {
 		t.Fatal("tray capability returned nil")
 	}
 	if b == nil || !slices.ContainsFunc(b.Items, func(it driver.MountItem) bool {
-		return it.Kind == driver.ItemTray && it.Tray != nil && it.Tray.Tooltip == "tray"
+		return it.Kind == driver.ItemTray && it.Tray() != nil && it.Tray().Tooltip == "tray"
 	}) {
 		t.Fatalf("tray mount batch: %+v", b)
 	}
@@ -1106,7 +1195,7 @@ func TestWindowConstraints(t *testing.T) {
 			MinWidth: 300, MinHeight: 200, MaxWidth: 100, MaxHeight: 800, NoResize: true}},
 			func(c *Scope) Node { cx = c; return View{} })
 	})
-	cfg := w.take(0, driver.ItemOpenSurface)[0].Surface
+	cfg := w.take(0, driver.ItemOpenSurface)[0].Surface()
 	want := WindowConstraints{MinWidth: 300, MinHeight: 200, MaxWidth: 300, MaxHeight: 800, NoResize: true, NoMaximize: true}
 	if cfg.Constraints != want {
 		t.Fatalf("a window opens with %+v; want %+v", cfg.Constraints, want)
@@ -1117,8 +1206,8 @@ func TestWindowConstraints(t *testing.T) {
 	cx.SetWindowConstraints(WindowConstraints{MinWidth: -1, MaxHeight: 500, NoMinimize: true})
 	w.commit()
 	sent := w.take(cfg.ID, driver.ItemWindow)
-	if len(sent) != 1 || sent[0].Window.Action != driver.WindowSetConstraints ||
-		sent[0].Window.Constraints != (WindowConstraints{MaxHeight: 500, NoMinimize: true}) {
+	if len(sent) != 1 || sent[0].Window().Action != driver.WindowSetConstraints ||
+		sent[0].Window().Constraints != (WindowConstraints{MaxHeight: 500, NoMinimize: true}) {
 		t.Fatalf("the window was sent %+v", sent)
 	}
 }
@@ -1131,16 +1220,16 @@ func TestWindowWorkspaces(t *testing.T) {
 		app.OpenWindow(WindowOptions{}, func(*Scope) Node { return View{} })
 	})
 	opened := w.take(0, driver.ItemOpenSurface)
-	if len(opened) != 2 || opened[0].Surface.Workspaces != WindowWorkspacesAll ||
-		opened[1].Surface.Workspaces != WindowWorkspacesCurrent {
+	if len(opened) != 2 || opened[0].Surface().Workspaces != WindowWorkspacesAll ||
+		opened[1].Surface().Workspaces != WindowWorkspacesCurrent {
 		t.Fatalf("windows opened with %+v", opened)
 	}
 	cx.SetWindowWorkspaces(WindowWorkspacesCurrent)
 	cx.SetWindowLevel(WindowLevelFloating)
 	w.commit()
 	var got []driver.WindowCommand
-	for _, it := range w.take(opened[0].Surface.ID, driver.ItemWindow) {
-		got = append(got, *it.Window)
+	for _, it := range w.take(opened[0].Surface().ID, driver.ItemWindow) {
+		got = append(got, *it.Window())
 	}
 	want := []driver.WindowCommand{{Action: driver.WindowSetWorkspaces, Workspaces: WindowWorkspacesCurrent},
 		{Action: driver.WindowSetLevel, Level: WindowLevelFloating}}
@@ -1177,11 +1266,11 @@ func TestWindowFrame(t *testing.T) {
 	if len(opened) != 2 {
 		t.Fatalf("opened %d surfaces", len(opened))
 	}
-	s := opened[0].Surface
+	s := opened[0].Surface()
 	if s.Frame != saved || s.Width != 800 || s.Height != 700 {
 		t.Fatalf("opened %+v", s)
 	}
-	if s := opened[1].Surface; s.Frame != (WindowFrame{}) || s.Width != 400 || s.Height != 300 {
+	if s := opened[1].Surface(); s.Frame != (WindowFrame{}) || s.Width != 400 || s.Height != 300 {
 		t.Fatalf("a frame that does not move opened %+v", s)
 	}
 	env := inside.Env()
@@ -1209,10 +1298,10 @@ func TestWindowLook(t *testing.T) {
 	if len(opened) != 2 {
 		t.Fatalf("opened %d surfaces", len(opened))
 	}
-	if s := opened[0].Surface; !s.Transparent || !s.NoShadow || !s.SkipTaskbar {
+	if s := opened[0].Surface(); !s.Transparent || !s.NoShadow || !s.SkipTaskbar {
 		t.Fatalf("a transparent window opened %+v", s)
 	}
-	if s := opened[1].Surface; s.Transparent || s.NoShadow || s.SkipTaskbar {
+	if s := opened[1].Surface(); s.Transparent || s.NoShadow || s.SkipTaskbar {
 		t.Fatalf("a plain window opened %+v", s)
 	}
 	cx.SetWindowTransparent(false)
@@ -1220,8 +1309,8 @@ func TestWindowLook(t *testing.T) {
 	cx.SetSkipTaskbar(false)
 	w.commit()
 	var sent []driver.WindowCommand
-	for _, it := range w.take(opened[0].Surface.ID, driver.ItemWindow) {
-		sent = append(sent, *it.Window)
+	for _, it := range w.take(opened[0].Surface().ID, driver.ItemWindow) {
+		sent = append(sent, *it.Window())
 	}
 	want := []driver.WindowCommand{{Action: driver.WindowSetTransparent}, {Action: driver.WindowSetShadow, On: true}, {Action: driver.WindowSetSkipTaskbar}}
 	if !slices.Equal(sent, want) {
@@ -1231,7 +1320,7 @@ func TestWindowLook(t *testing.T) {
 	main := newWindowsWith(t, WindowOptions{Width: 400, Height: 300, Transparent: true, SkipTaskbar: true}, func(app *Scope) {
 		app.SetMainView(func(*Scope) Node { return View{} })
 	})
-	if s := main.take(0, driver.ItemOpenSurface)[0].Surface; !s.Transparent || s.NoShadow || !s.SkipTaskbar {
+	if s := main.take(0, driver.ItemOpenSurface)[0].Surface(); !s.Transparent || s.NoShadow || !s.SkipTaskbar {
 		t.Fatalf("the main window opened %+v", s)
 	}
 }
@@ -1328,20 +1417,20 @@ func TestWindowPointerEvents(t *testing.T) {
 		t.Fatalf("opened %d surfaces", len(opened))
 	}
 	for i, want := range []WindowPointerEvents{WindowPointerPainted, WindowPointerNone, WindowPointerAuto} {
-		if got := opened[i].Surface.PointerEvents; got != want {
+		if got := opened[i].Surface().PointerEvents; got != want {
 			t.Errorf("surface %d opens with pointer events %d; want %d", i, got, want)
 		}
 	}
-	window, heldWindow := opened[0].Surface.ID, opened[2].Surface.ID
+	window, heldWindow := opened[0].Surface().ID, opened[2].Surface().ID
 	for _, p := range []WindowPointerEvents{WindowPointerNone, WindowPointerAuto, WindowPointerPainted} {
 		inside.SetWindowPointerEvents(p)
 		held.SetWindowPointerEvents(p)
 		w.commit()
-		if sent := w.take(window, driver.ItemWindow); len(sent) != 1 || sent[0].Window.Action != driver.WindowSetPointerEvents ||
-			sent[0].Window.PointerEvents != p {
+		if sent := w.take(window, driver.ItemWindow); len(sent) != 1 || sent[0].Window().Action != driver.WindowSetPointerEvents ||
+			sent[0].Window().PointerEvents != p {
 			t.Fatalf("setting %d sent %+v", p, windowCommands(sent))
 		}
-		if sent := w.take(heldWindow, driver.ItemWindow); len(sent) != 1 || sent[0].Window.PointerEvents != WindowPointerAuto {
+		if sent := w.take(heldWindow, driver.ItemWindow); len(sent) != 1 || sent[0].Window().PointerEvents != WindowPointerAuto {
 			t.Fatalf("code held from overlays set %d: %+v", p, windowCommands(sent))
 		}
 	}
@@ -1351,8 +1440,8 @@ func TestWindowPointerEvents(t *testing.T) {
 func windowCommands(items []driver.MountItem) []driver.WindowCommand {
 	var out []driver.WindowCommand
 	for _, it := range items {
-		if it.Window != nil {
-			out = append(out, *it.Window)
+		if it.Window() != nil {
+			out = append(out, *it.Window())
 		}
 	}
 	return out
@@ -1445,10 +1534,12 @@ func TestExplicitScopeOwnsOpenedWindowPanelAndTray(t *testing.T) {
 	}
 
 	// Disposing app closes everything owned by app.
+	mainWin := appScope.MainWindow()
 	appScope.Dispose()
 	w.commit()
-	if !settings.Closed() || !panel.Closed() || !tray.removed {
-		t.Fatalf("app-owned resources survived app dispose: settings=%v panel=%v tray=%v", settings.Closed(), panel.Closed(), tray.removed)
+	if !settings.Closed() || !panel.Closed() || !tray.removed || !mainWin.Closed() {
+		t.Fatalf("app-owned resources survived app dispose: settings=%v panel=%v tray=%v main=%v",
+			settings.Closed(), panel.Closed(), tray.removed, mainWin.Closed())
 	}
 }
 
@@ -1540,6 +1631,101 @@ func TestPlatformMainWindowNativeHandle(t *testing.T) {
 	}
 }
 
+// A window's portal parent is what its platform reports with its environment, tracked: empty before the report, never the app's or another window's, and empty again once the window closes or where it is nil (#2869).
+func TestWindowPortalParentFollowsItsPlatform(t *testing.T) {
+	var win, panel *Window
+	var seen []string
+	w := newWindows(t, func(cx *Scope) {
+		cx.SetShutdownMode(ShutdownOnExplicit)
+		win = cx.OpenWindow(WindowOptions{}, func(cx *Scope) Node { return View{} })
+		panel = cx.OpenPanel(PanelOptions{}, func(cx *Scope) Node { return View{} })
+		cx.Effect(func() {
+			seen = append(seen, win.PortalParent())
+		})
+	})
+	if got := win.PortalParent(); got != "" {
+		t.Fatalf("a window reports portal parent %q before its platform did", got)
+	}
+	const parent = "wayland:exported-handle-1"
+	win.t.SetEnvironment(Environment{PortalParent: parent})
+	w.commit()
+	if got := win.PortalParent(); got != parent {
+		t.Fatalf("the window reports portal parent %q, want %q", got, parent)
+	}
+	if got := panel.PortalParent(); got != "" {
+		t.Errorf("a panel reports its sibling's portal parent %q", got)
+	}
+	if !slices.Equal(seen, []string{"", parent}) {
+		t.Fatalf("an effect reading PortalParent saw %q", seen)
+	}
+
+	// Clearing the handle (such as hiding a window on Wayland) and re-exporting it updates readers.
+	win.t.SetEnvironment(Environment{})
+	w.commit()
+	const reexported = "wayland:exported-handle-2"
+	win.t.SetEnvironment(Environment{PortalParent: reexported})
+	w.commit()
+	if !slices.Equal(seen, []string{"", parent, "", reexported}) {
+		t.Fatalf("an effect reading PortalParent across hide/show saw %q", seen)
+	}
+
+	// A window opened later starts empty, even if the app's own surface reported one.
+	w.app.SetEnvironment(Environment{PortalParent: "x11:1a2b"})
+	late := w.root.OpenWindow(WindowOptions{}, func(cx *Scope) Node { return View{} })
+	w.commit()
+	if got := late.PortalParent(); got != "" {
+		t.Errorf("a window opened later inherits portal parent %q", got)
+	}
+
+	win.Close()
+	w.commit()
+	if got := win.PortalParent(); got != "" {
+		t.Errorf("a closed window still reports portal parent %q", got)
+	}
+	if got := (*Window)(nil).PortalParent(); got != "" {
+		t.Errorf("a nil window reports portal parent %q", got)
+	}
+}
+
+// A platform-owned main window reads its portal parent from the same environment as its view. A second window must not inherit it (#2869).
+func TestPlatformMainWindowPortalParent(t *testing.T) {
+	var main *Window
+	var rootView, second *Scope
+	var seen []string
+	w := newPlatformMain(t, func(cx *Scope) Node {
+		rootView = cx
+		main = cx.MainWindow()
+		cx.OpenWindow(WindowOptions{Width: 200, Height: 100}, func(cx *Scope) Node {
+			second = cx
+			return View{}
+		})
+		cx.Effect(func() {
+			seen = append(seen, main.PortalParent())
+		})
+		return View{}
+	})
+	if got := main.PortalParent(); got != "" {
+		t.Fatalf("the main window reports portal parent %q before its platform did", got)
+	}
+	const parent = "wayland:main-handle"
+	w.app.SetEnvironment(Environment{OS: OSLinux, PortalParent: parent})
+	w.commit()
+	if got := main.PortalParent(); got != parent || rootView.Env().PortalParent() != parent {
+		t.Fatalf("the main window reports %q and env %q, want %q", got, rootView.Env().PortalParent(), parent)
+	}
+	if !slices.Equal(seen, []string{"", parent}) {
+		t.Fatalf("an effect reading PortalParent saw %q", seen)
+	}
+	if got := second.Env().PortalParent(); got != "" {
+		t.Errorf("a window opened beside the platform main reports its portal parent %q", got)
+	}
+	main.Close()
+	w.commit()
+	if got := main.PortalParent(); got != "" {
+		t.Fatalf("the main window still exposes portal parent %q after close", got)
+	}
+}
+
 // A window and a panel open out of captures as their options ask, SetWindowExcludedFromCapture changes it later, and Env reports whether it takes effect as the environment says (#2826).
 func TestWindowExcludedFromCapture(t *testing.T) {
 	var cx *Scope
@@ -1555,21 +1741,21 @@ func TestWindowExcludedFromCapture(t *testing.T) {
 	if len(opened) != 3 {
 		t.Fatalf("opened %d surfaces", len(opened))
 	}
-	if s := opened[0].Surface; !s.ExcludeFromCapture {
+	if s := opened[0].Surface(); !s.ExcludeFromCapture {
 		t.Fatalf("an excluded window opened %+v", s)
 	}
-	if s := opened[1].Surface; s.Kind != driver.SurfacePanel || !s.ExcludeFromCapture {
+	if s := opened[1].Surface(); s.Kind != driver.SurfacePanel || !s.ExcludeFromCapture {
 		t.Fatalf("an excluded panel opened %+v", s)
 	}
-	if s := opened[2].Surface; s.ExcludeFromCapture {
+	if s := opened[2].Surface(); s.ExcludeFromCapture {
 		t.Fatalf("a plain window opened %+v", s)
 	}
 	cx.SetWindowExcludedFromCapture(false)
 	cx.SetWindowExcludedFromCapture(true)
 	w.commit()
 	var sent []driver.WindowCommand
-	for _, it := range w.take(opened[0].Surface.ID, driver.ItemWindow) {
-		sent = append(sent, *it.Window)
+	for _, it := range w.take(opened[0].Surface().ID, driver.ItemWindow) {
+		sent = append(sent, *it.Window())
 	}
 	want := []driver.WindowCommand{{Action: driver.WindowSetExcludedFromCapture}, {Action: driver.WindowSetExcludedFromCapture, On: true}}
 	if !slices.Equal(sent, want) {
@@ -1613,13 +1799,205 @@ func TestMainWindowOpensAtTheFrameTheAppFunctionSets(t *testing.T) {
 			if len(opened) != 2 {
 				t.Fatalf("opened %d surfaces, want the main window and another", len(opened))
 			}
-			main := opened[0].Surface
+			main := opened[0].Surface()
 			if !main.Main || main.Frame != tc.want || (Size{Width: main.Width, Height: main.Height}) != tc.size {
 				t.Fatalf("the main window opened with frame %+v and size %vx%v, want %+v and %+v", main.Frame, main.Width, main.Height, tc.want, tc.size)
 			}
-			if o := opened[1].Surface; o.ID != other.t.id || o.Width != 400 || o.Height != 300 || o.Frame != (WindowFrame{}) {
+			if o := opened[1].Surface(); o.ID != other.t.id || o.Width != 400 || o.Height != 300 || o.Frame != (WindowFrame{}) {
 				t.Fatalf("another window opened with %+v, want Run's size", o)
 			}
 		})
+	}
+}
+
+// The main window SetMainView opens belongs to the AppRoot scope, so values
+// provided on the app scope reach the main view on initial open, after
+// replacing the view, and after closing and reopening via OnReopen (#3450).
+func TestSetMainViewInheritsAppRootContext(t *testing.T) {
+	ctxKey := NewKey("app-ctx", "")
+	var appScope *Scope
+	var seen []string
+	view := func(cx *Scope) Node {
+		v := ctxKey.Use(cx)
+		seen = append(seen, v)
+		return Text{Content: v}
+	}
+	w := newWindows(t, func(app *Scope) {
+		appScope = app
+		app.SetShutdownMode(ShutdownOnExplicit)
+		ctxKey.Provide(app, "from-app")
+		app.SetMainView(view)
+		app.OnReopen(func() {
+			app.SetMainView(view)
+		})
+	})
+	opened := w.take(0, driver.ItemOpenSurface)
+	if len(opened) != 1 {
+		t.Fatalf("opened %d surfaces, want 1", len(opened))
+	}
+	firstID := opened[0].Surface().ID
+	if got := w.texts(firstID); !slices.Equal(got, []string{"from-app"}) {
+		t.Fatalf("initial main window texts = %q, want [from-app]", got)
+	}
+
+	// Replacing the main view while the window is open keeps the inherited value.
+	appScope.SetMainView(func(cx *Scope) Node {
+		v := ctxKey.Use(cx)
+		seen = append(seen, "replaced:"+v)
+		return Text{Content: "replaced:" + v}
+	})
+	w.commit()
+	if got := w.texts(firstID); len(got) == 0 || got[len(got)-1] != "replaced:from-app" {
+		t.Fatalf("replaced main window texts = %q, want last replaced:from-app", got)
+	}
+
+	// Closing the main window and reopening via OnReopen still inherits app context.
+	w.dispatch(firstID, driver.Event{Kind: driver.EventWindowClose})
+	if appScope.MainWindow() != nil {
+		t.Fatal("main window stayed open after close")
+	}
+	w.dispatch(0, driver.Event{Kind: driver.EventReopen})
+	reopened := w.take(0, driver.ItemOpenSurface)
+	if len(reopened) != 1 {
+		t.Fatalf("reopened %d surfaces, want 1", len(reopened))
+	}
+	secondID := reopened[0].Surface().ID
+	if got := w.texts(secondID); !slices.Equal(got, []string{"from-app"}) {
+		t.Fatalf("reopened main window texts = %q, want [from-app]", got)
+	}
+	wantSeen := []string{"from-app", "replaced:from-app", "from-app"}
+	if !slices.Equal(seen, wantSeen) {
+		t.Fatalf("seen = %q, want %q", seen, wantSeen)
+	}
+}
+
+// Opened windows, panels and tray views inherit WindowCapabilities from the
+// app's environment before the platform reports their own environment, and a
+// docked panel clears only per-window CanPlaceWindows (#2906).
+func TestWindowCapabilitiesInheritedAtMount(t *testing.T) {
+	caps := WindowCapabilities{
+		Place:              true,
+		Level:              true,
+		Transparent:        true,
+		ExcludeFromCapture: true,
+		SkipTaskbar:        true,
+		Workspaces:         true,
+		DockPanels:         true,
+	}
+	root := NewRoot(RootOptions{Post: func(fn func()) { fn() }, Windows: &WindowOptions{Width: 400, Height: 300}})
+	app := NewTree(root, ApproxTextEngine{})
+	defer root.Dispose()
+	app.SetEnvironment(Environment{OS: OSMacOS, Idiom: IdiomDesktop, WindowCapabilities: caps})
+
+	var winCaps, panelCaps, dockedCaps, trayCaps WindowCapabilities
+	var dockedScope *Scope
+	var dockedPanel *Window
+	app.Mount(AppRoot(func(cx *Scope) {
+		if got := cx.Env().WindowCapabilities(); got != caps {
+			t.Errorf("app scope WindowCapabilities = %+v, want %+v", got, caps)
+		}
+		cx.OpenWindow(WindowOptions{Title: "Main"}, func(cx *Scope) Node {
+			winCaps = cx.Env().WindowCapabilities()
+			return View{}
+		})
+		cx.OpenPanel(PanelOptions{Width: 200, Height: 100}, func(cx *Scope) Node {
+			panelCaps = cx.Env().WindowCapabilities()
+			return View{}
+		})
+		dockedPanel = cx.OpenPanel(PanelOptions{Width: 200, Height: 60, Dock: PanelDock{Edge: PlaceBottom}}, func(cx *Scope) Node {
+			dockedScope = cx
+			dockedCaps = cx.Env().WindowCapabilities()
+			return View{}
+		})
+		cx.NewTray(TrayOptions{View: func(cx *Scope) Node {
+			trayCaps = cx.Env().WindowCapabilities()
+			return View{}
+		}})
+	}))
+	app.Commit()
+
+	for name, got := range map[string]WindowCapabilities{
+		"window":       winCaps,
+		"panel":        panelCaps,
+		"docked panel": dockedCaps,
+		"tray":         trayCaps,
+	} {
+		if got != caps {
+			t.Errorf("%s inherited WindowCapabilities = %+v, want %+v", name, got, caps)
+		}
+	}
+	dockedPanel.t.SetEnvironment(Environment{OS: OSMacOS, Idiom: IdiomDesktop, CanPlaceWindows: true, CanDockPanels: true, WindowCapabilities: caps})
+	if dockedScope.Env().CanPlaceWindows() {
+		t.Error("docked panel reported per-window CanPlaceWindows true")
+	}
+	if got := dockedScope.Env().WindowCapabilities(); got != caps {
+		t.Errorf("docked panel WindowCapabilities = %+v, want %+v", got, caps)
+	}
+}
+
+func TestPanelFrameAndNoAnimationOptions(t *testing.T) {
+	exact := WindowFrame{X: 0, Y: 0, Move: true, Width: 1920, Height: 1080}
+	var panel *Window
+	var inside *Scope
+	w := newWindows(t, func(cx *Scope) {
+		panel = cx.OpenPanel(PanelOptions{
+			Frame:       exact,
+			Transparent: true,
+			NoAnimation: true,
+		}, func(cx *Scope) Node {
+			inside = cx
+			return View{}
+		})
+		// Position-only Frame uses Width/Height.
+		cx.OpenPanel(PanelOptions{
+			Width:  200,
+			Height: 120,
+			Frame:  WindowFrame{X: 16, Y: 24, Move: true},
+		}, func(*Scope) Node { return View{} })
+		// Non-moving Frame is ignored.
+		cx.OpenPanel(PanelOptions{
+			Width:  240,
+			Height: 160,
+			Frame:  WindowFrame{X: 10, Y: 20, Width: 800, Height: 600},
+		}, func(*Scope) Node { return View{} })
+		// Dock ignores Frame.
+		cx.OpenPanel(PanelOptions{
+			Width:  240,
+			Height: 160,
+			Frame:  exact,
+			Dock:   PanelDock{Edge: PlaceBottom},
+		}, func(*Scope) Node { return View{} })
+	})
+	opened := w.take(0, driver.ItemOpenSurface)
+	if len(opened) != 4 {
+		t.Fatalf("opened %d panels, want 4", len(opened))
+	}
+	if cfg := opened[0].Surface(); cfg.Frame != exact || cfg.Width != 1920 || cfg.Height != 1080 || !cfg.NoAnimation || !cfg.Transparent {
+		t.Fatalf("exact-frame panel config = %+v", cfg)
+	}
+	if cfg := opened[1].Surface(); cfg.Frame != (WindowFrame{X: 16, Y: 24, Move: true, Width: 200, Height: 120}) || cfg.Width != 200 || cfg.Height != 120 || cfg.NoAnimation {
+		t.Fatalf("position-only panel config = %+v", cfg)
+	}
+	if cfg := opened[2].Surface(); cfg.Frame != (WindowFrame{}) || cfg.Width != 240 || cfg.Height != 160 {
+		t.Fatalf("non-moving frame panel config = %+v", cfg)
+	}
+	if cfg := opened[3].Surface(); cfg.Frame != (WindowFrame{}) || cfg.Dock.Edge != driver.WindowPlaceBottom || cfg.Width != 240 || cfg.Height != 160 {
+		t.Fatalf("docked panel config = %+v", cfg)
+	}
+
+	// SetWindowFrame(Move: true) clears a prior ShowAt anchor so a later Show keeps the exact frame.
+	if err := panel.ShowAt(Bounds{Origin: Point{X: 100, Y: 100}, Size: Size{Width: 20, Height: 20}}, PlaceBottom); err != nil {
+		t.Fatal(err)
+	}
+	w.commit()
+	w.take(panel.t.id, driver.ItemWindow)
+
+	inside.SetWindowFrame(exact)
+	panel.Show()
+	w.commit()
+	cmds := w.take(panel.t.id, driver.ItemWindow)
+	if len(cmds) != 2 || cmds[0].Window().Action != driver.WindowSetFrame || cmds[0].Window().Frame != exact ||
+		cmds[1].Window().Action != driver.WindowShow || cmds[1].Window().Placement != driver.WindowPlaceDefault {
+		t.Fatalf("commands after SetWindowFrame+Show = %+v", cmds)
 	}
 }

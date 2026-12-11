@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// This file is the HarmonyOS preview's coverage table: what the driver can
+// This file is the HarmonyOS target's coverage table: what the driver can
 // send and what the renderer answers. A kind with no case in mount.go or no
 // KIND_ constant in Index.ets used to disappear with no error anywhere; it
 // must appear in one of the groups below instead. Adding a case without
@@ -38,7 +38,7 @@ var unsupportedItems = map[string]string{
 	"desktop only": `ItemDock ItemMenu ItemPopupMenu ItemLaunchAtLogin
 		ItemSetLaunchAtLogin ItemOpenSurface ItemQuit ItemTray ItemTrayMenu
 		ItemWindow ItemHotKeys ItemQuitResponse ItemDockMenu ItemRecentFile
-		ItemQuickLook ItemCursorPoint ItemIdleTime ItemPointerLock`,
+		ItemQuickLook ItemCursorPoint ItemIdleTime ItemPointerLock ItemWatchPointer`,
 	"Apple only":         `ItemAppleCredentialState ItemSignInWithApple ItemAppClipOverlay`,
 	"Android wire only":  `ItemSaveFilePreflight ItemSavePhoto`,
 	"mini programs only": `ItemMiniProgramSignIn`,
@@ -49,7 +49,7 @@ var unsupportedItems = map[string]string{
 
 		ItemScanCode ItemReleaseOffscreen
 
-		ItemRequestReview ItemSavePreflightAnswer ItemDiscovery ItemSystemGestures ItemHapticPattern ItemEditMenu`,
+		ItemRequestReview ItemSavePreflightAnswer ItemDiscovery ItemSystemGestures ItemHapticPattern ItemEditMenu ItemAgeRange`,
 	// The core answers these before the platform sees them: it resolves a
 	// path with os.Stat, which js/wasm does not implement, answers the
 	// install family itself off Android, and sends no audio or clipboard
@@ -59,30 +59,32 @@ var unsupportedItems = map[string]string{
 
 // unsupportedEvents are the events no HarmonyOS code reads or dispatches.
 var unsupportedEvents = map[string]string{
-	"pointers, gestures and drops": `EventMouseEnter EventMouseLeave EventMouseMove EventMouseUp
-		EventPan EventPinch EventRotation EventWheel EventPressOutside
-		EventContextMenu EventFileDragEnter EventFileDragLeave EventFileDrop
+	"pointers, gestures and drops": `EventMouseDown EventMouseEnter EventMouseLeave EventMouseMove EventMouseUp
+		EventPan EventPinch EventRotation EventWheel EventVirtualScroll EventPressOutside
+		EventContextMenu EventFileDragEnter EventFileDragLeave EventFileDrop EventDragFilesEnd
 		EventPointerDelta EventPointerUnlocked`,
 	"keyboard, text and selection": `EventKeyPress EventCompositionChange
-		EventCaretMove EventAccessibilityAction`,
+		EventCaretMove EventAccessibilityAction EventTextCommand
+		EventSelectionAction EventCaretDrag`,
 	"loading, media and animation": `EventLoadEnd
-		EventAnimation EventBuffer`,
+		EventAnimation EventBuffer EventVideoPause EventVideoPlay`,
 	"overlays, navigation and windows": `EventRequestClose EventModalSize
-		EventScreenHeader
+		EventScreenHeader EventOverlayArea EventOverlayPlaced
 		EventMenu EventMenuClosed
 		EventBackStarted EventBackCancelled EventWindowClose
-		EventWindowHidden EventReopen EventOpenFiles`,
+		EventWindowHidden EventReopen EventOpenFiles
+		EventFullScreenError EventOrientationError`,
 	"notifications and input modality": `EventNotificationPress EventInputModality
 		EventWindowEnded`,
 	"system and desktop": `EventTray EventTrayVisible EventHotKey EventLaunchAtLogin EventSpeech
-		EventQuitRequest EventDockMenu EventHotKeyState EventWindowPlacementFailed EventCursorPoint EventIdleTime`,
+		EventQuitRequest EventDockMenu EventHotKeyState EventWindowPlacementFailed EventCursorPoint EventIdleTime EventPointerWatch`,
 	"Apple only":         `EventSignInWithApple EventOpenScene`,
 	"mini programs only": `EventMiniProgramSignIn`,
 	// Services main added after this target, which no HarmonyOS kit answers here yet.
 
 	"services added since": `EventAuthSession EventOpenLinks EventShared EventPurchase
 
-		EventPurchaseUpdate EventSensor EventSpeak EventGPU EventSavePreflight EventDiscovery EventEditAction`,
+		EventPurchaseUpdate EventSensor EventSpeak EventGPU EventSavePreflight EventDiscovery EventEditAction EventAgeRange`,
 	// The app hears neither: the core sends no audio where the environment
 	// says none, and asks about a quit only where the platform ends apps
 	// itself.
@@ -115,7 +117,12 @@ func TestItemCoverage(t *testing.T) {
 
 func TestEventCoverage(t *testing.T) {
 	root := filepath.Join("..", "..", "..")
-	all := driverNames(t, filepath.Join(root, "internal", "driver", "events.go"), "EventPress", itemNameOf("Event"))
+	eventsPath := filepath.Join(root, "internal", "driver", "events.go")
+	re := itemNameOf("Event")
+	all := driverNames(t, eventsPath, "EventPress", re)
+	for n := range driverNames(t, eventsPath, "EventBack", re) {
+		all[n] = true
+	}
 	used := map[string]bool{}
 	dir := filepath.Join(root, "internal", "platform", "harmonyos")
 	entries, err := os.ReadDir(dir)

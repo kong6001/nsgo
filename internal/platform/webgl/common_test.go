@@ -2,7 +2,9 @@ package webgl
 
 import (
 	"bytes"
+	"encoding/binary"
 	"go/constant"
+	"math"
 	"strings"
 	"testing"
 
@@ -19,6 +21,28 @@ func TestDescriptorMappingsAndPixelHelpers(t *testing.T) {
 	}
 	if fi := glFormatInfo(driver.GPUFormatRGBA16Float); fi.IsDepth || fi.InternalFormat != glRGBA16F || fi.Type != glHalfFloat {
 		t.Errorf("glFormatInfo(RGBA16Float) = %+v", fi)
+	}
+	for _, tc := range []struct {
+		fm   driver.GPUTextureFormat
+		want uint32
+	}{
+		{driver.GPUFormatBC1RGBAUnorm, glCompressedRGBADXT1},
+		{driver.GPUFormatBC1RGBAUnormSRGB, glCompressedSRGBADXT1},
+		{driver.GPUFormatBC3RGBAUnorm, glCompressedRGBADXT5},
+		{driver.GPUFormatBC3RGBAUnormSRGB, glCompressedSRGBADXT5},
+		{driver.GPUFormatBC7RGBAUnorm, glCompressedRGBABPTC},
+		{driver.GPUFormatBC7RGBAUnormSRGB, glCompressedSRGBABPTC},
+		{driver.GPUFormatETC2RGB8Unorm, glCompressedRGB8ETC2},
+		{driver.GPUFormatETC2RGB8UnormSRGB, glCompressedSRGB8ETC2},
+		{driver.GPUFormatETC2RGBA8Unorm, glCompressedRGBA8ETC2},
+		{driver.GPUFormatETC2RGBA8UnormSRGB, glCompressedSRGB8A8ETC2},
+		{driver.GPUFormatASTC4x4Unorm, glCompressedASTC4x4},
+		{driver.GPUFormatASTC4x4UnormSRGB, glCompressedSRGBAASTC4},
+	} {
+		fi := glFormatInfo(tc.fm)
+		if !fi.IsCompressed || fi.InternalFormat != tc.want {
+			t.Errorf("glFormatInfo(%s) = %+v, want compressed internal=0x%x", tc.fm, fi, tc.want)
+		}
 	}
 	if got := glTextureTarget(driver.GPUDimCube); got != glTextureCubeMap {
 		t.Errorf("glTextureTarget(Cube) = 0x%x", got)
@@ -236,8 +260,9 @@ func TestGPUViewControllerLifecycle(t *testing.T) {
 	}
 
 	// Mark Ready on WebGPU -> generation 1.
-	readyEv := c.MarkReady(BackendWebGPU, driver.GPUFormatBGRA8Unorm, driver.DefaultGPULimits(), driver.GPUFeatures{StorageBuffers: true, Depth32Float: true})
-	if readyEv == nil || readyEv.Kind != driver.GPUEventDeviceReady || readyEv.Generation != 1 || readyEv.Width != 400 || readyEv.Height != 200 || readyEv.SurfaceFormat != driver.GPUFormatBGRA8Unorm {
+	wantAdapter := driver.GPUAdapterInfo{Vendor: "apple", Architecture: "metal-3", Description: "Apple M3"}
+	readyEv := c.MarkReady(BackendWebGPU, driver.GPUFormatBGRA8Unorm, driver.DefaultGPULimits(), driver.GPUFeatures{StorageBuffers: true, Depth32Float: true}, wantAdapter)
+	if readyEv == nil || readyEv.Kind != driver.GPUEventDeviceReady || readyEv.Generation != 1 || readyEv.Width != 400 || readyEv.Height != 200 || readyEv.SurfaceFormat != driver.GPUFormatBGRA8Unorm || readyEv.Adapter != withAPI(wantAdapter, driver.GPUAPIWebGPU) {
 		t.Fatalf("unexpected ready event: %+v", readyEv)
 	}
 
@@ -305,8 +330,9 @@ func TestGPUViewControllerLifecycle(t *testing.T) {
 	}
 
 	// Restore (e.g. fallback to WebGL 2) bumps generation to 2.
-	restoredEv := c.MarkReady(BackendWebGL2, driver.GPUFormatRGBA8Unorm, driver.DefaultGPULimits(), driver.GPUFeatures{Depth32Float: true})
-	if restoredEv == nil || restoredEv.Generation != 2 || restoredEv.SurfaceFormat != driver.GPUFormatRGBA8Unorm {
+	glAdapter := driver.GPUAdapterInfo{Vendor: "Google Inc.", Description: "ANGLE (Apple, Apple M3)"}
+	restoredEv := c.MarkReady(BackendWebGL2, driver.GPUFormatRGBA8Unorm, driver.DefaultGPULimits(), driver.GPUFeatures{Depth32Float: true}, glAdapter)
+	if restoredEv == nil || restoredEv.Generation != 2 || restoredEv.SurfaceFormat != driver.GPUFormatRGBA8Unorm || restoredEv.Adapter != withAPI(glAdapter, driver.GPUAPIWebGL2) {
 		t.Fatalf("unexpected restored ready event: %+v", restoredEv)
 	}
 	if c.AcceptFrame(driver.GPUFrame{ViewID: 42, Generation: 1}) {
@@ -321,7 +347,7 @@ func TestGPUViewControllerLifecycle(t *testing.T) {
 	if cnt := c.ResourceCounts(); cnt != (ResourceCounts{}) {
 		t.Fatalf("destroy must clear tracked resources, got %+v", cnt)
 	}
-	if c.MarkReady(BackendWebGPU, driver.GPUFormatRGBA8Unorm, driver.DefaultGPULimits(), driver.GPUFeatures{}) != nil {
+	if c.MarkReady(BackendWebGPU, driver.GPUFormatRGBA8Unorm, driver.DefaultGPULimits(), driver.GPUFeatures{}, driver.GPUAdapterInfo{}) != nil {
 		t.Fatal("late markReady after destroy must return nil")
 	}
 	if c.MarkLost(driver.GPULostDestroyed, "late") != nil {
@@ -397,4 +423,46 @@ func TestCompileSeparateStageShaders(t *testing.T) {
 	if len(glSrc.UniformBlocks) != 1 || len(glSrc.SamplerPairs) != 1 {
 		t.Fatalf("expected deduplicated UB and sampler pair across stages: UBs=%+v SPs=%+v", glSrc.UniformBlocks, glSrc.SamplerPairs)
 	}
+}
+
+func TestDecodeDrawIndirectArgs(t *testing.T) {
+	buf := make([]byte, 40)
+	binary.LittleEndian.PutUint32(buf[4:8], 6)
+	binary.LittleEndian.PutUint32(buf[8:12], 3)
+	binary.LittleEndian.PutUint32(buf[12:16], 2)
+	binary.LittleEndian.PutUint32(buf[16:20], 1)
+	vc, ic, fv, fi, ok := decodeDrawIndirectArgs(buf, 4)
+	if !ok || vc != 6 || ic != 3 || fv != 2 || fi != 1 {
+		t.Fatalf("decodeDrawIndirectArgs = (%d,%d,%d,%d,%v), want (6,3,2,1,true)", vc, ic, fv, fi, ok)
+	}
+	if _, _, _, _, ok := decodeDrawIndirectArgs(buf, 2); ok {
+		t.Error("expected misaligned offset to fail")
+	}
+	if _, _, _, _, ok := decodeDrawIndirectArgs(buf, 28); ok {
+		t.Error("expected out-of-bounds offset to fail")
+	}
+	if _, _, _, _, ok := decodeDrawIndirectArgs(buf, math.MaxUint64-3); ok {
+		t.Error("expected uint64 overflow offset to fail")
+	}
+
+	idxBuf := make([]byte, 24)
+	binary.LittleEndian.PutUint32(idxBuf[4:8], 12)
+	binary.LittleEndian.PutUint32(idxBuf[8:12], 4)
+	binary.LittleEndian.PutUint32(idxBuf[12:16], 3)
+	negBase := int32(-2)
+	binary.LittleEndian.PutUint32(idxBuf[16:20], uint32(negBase))
+	binary.LittleEndian.PutUint32(idxBuf[20:24], 5)
+	cnt, inst, firstIdx, baseVert, firstInst, ok := decodeDrawIndexedIndirectArgs(idxBuf, 4)
+	if !ok || cnt != 12 || inst != 4 || firstIdx != 3 || baseVert != -2 || firstInst != 5 {
+		t.Fatalf("decodeDrawIndexedIndirectArgs = (%d,%d,%d,%d,%d,%v), want (12,4,3,-2,5,true)", cnt, inst, firstIdx, baseVert, firstInst, ok)
+	}
+	if _, _, _, _, _, ok := decodeDrawIndexedIndirectArgs(idxBuf, 8); ok {
+		t.Error("expected short indexed indirect buffer to fail")
+	}
+}
+
+// withAPI is a with its API set to api, as MarkReady reports it.
+func withAPI(a driver.GPUAdapterInfo, api string) driver.GPUAdapterInfo {
+	a.API = api
+	return a
 }

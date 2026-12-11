@@ -2,6 +2,7 @@
 package webgl
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 
@@ -137,6 +138,18 @@ const (
 	glRGBA8                 uint32 = 0x8058
 	glSRGB8Alpha8           uint32 = 0x8C43
 	glRGBA16F               uint32 = 0x881A
+	glCompressedRGBADXT1    uint32 = 0x83F1
+	glCompressedSRGBADXT1   uint32 = 0x8C4D
+	glCompressedRGBADXT5    uint32 = 0x83F3
+	glCompressedSRGBADXT5   uint32 = 0x8C4F
+	glCompressedRGBABPTC    uint32 = 0x8E8C
+	glCompressedSRGBABPTC   uint32 = 0x8E8D
+	glCompressedRGB8ETC2    uint32 = 0x9274
+	glCompressedSRGB8ETC2   uint32 = 0x9275
+	glCompressedRGBA8ETC2   uint32 = 0x9278
+	glCompressedSRGB8A8ETC2 uint32 = 0x9279
+	glCompressedASTC4x4     uint32 = 0x93B0
+	glCompressedSRGBAASTC4  uint32 = 0x93D0
 	glDepthComponent24      uint32 = 0x81A6
 	glDepth24Stencil8       uint32 = 0x88F0
 	glDepthComponent32F     uint32 = 0x8CAC
@@ -149,6 +162,10 @@ const (
 	glMaxUniformBlockSize   uint32 = 0x8A30
 	glMaxVertexAttribs      uint32 = 0x8869
 	glUniformBufOffsetAlign uint32 = 0x8A34
+	glQueryResult           uint32 = 0x8866
+	glQueryResultAvailable  uint32 = 0x8867
+	glTimeElapsedEXT        uint32 = 0x88BF
+	glGPUDisjointEXT        uint32 = 0x8FBB
 )
 
 type glTextureFormatInfo struct {
@@ -158,27 +175,52 @@ type glTextureFormatInfo struct {
 	BytesPerPixel  uint32
 	IsDepth        bool
 	HasStencil     bool
+	IsCompressed   bool
 }
 
 func glFormatInfo(f driver.GPUTextureFormat) glTextureFormatInfo {
 	switch f {
-	case driver.GPUFormatRGBA8UnormSRGB:
-		return glTextureFormatInfo{glSRGB8Alpha8, glRGBA, glUnsignedByte, 4, false, false}
+	case driver.GPUFormatRGBA8UnormSRGB, driver.GPUFormatBGRA8UnormSRGB:
+		return glTextureFormatInfo{glSRGB8Alpha8, glRGBA, glUnsignedByte, 4, false, false, false}
 	case driver.GPUFormatRG8Unorm:
-		return glTextureFormatInfo{glRG8, glRG, glUnsignedByte, 2, false, false}
+		return glTextureFormatInfo{glRG8, glRG, glUnsignedByte, 2, false, false, false}
 	case driver.GPUFormatR8Unorm:
-		return glTextureFormatInfo{glR8, glRed, glUnsignedByte, 1, false, false}
+		return glTextureFormatInfo{glR8, glRed, glUnsignedByte, 1, false, false, false}
 	case driver.GPUFormatRGBA16Float:
-		return glTextureFormatInfo{glRGBA16F, glRGBA, glHalfFloat, 8, false, false}
+		return glTextureFormatInfo{glRGBA16F, glRGBA, glHalfFloat, 8, false, false, false}
+	case driver.GPUFormatBC1RGBAUnorm:
+		return glTextureFormatInfo{glCompressedRGBADXT1, 0, 0, 0, false, false, true}
+	case driver.GPUFormatBC1RGBAUnormSRGB:
+		return glTextureFormatInfo{glCompressedSRGBADXT1, 0, 0, 0, false, false, true}
+	case driver.GPUFormatBC3RGBAUnorm:
+		return glTextureFormatInfo{glCompressedRGBADXT5, 0, 0, 0, false, false, true}
+	case driver.GPUFormatBC3RGBAUnormSRGB:
+		return glTextureFormatInfo{glCompressedSRGBADXT5, 0, 0, 0, false, false, true}
+	case driver.GPUFormatBC7RGBAUnorm:
+		return glTextureFormatInfo{glCompressedRGBABPTC, 0, 0, 0, false, false, true}
+	case driver.GPUFormatBC7RGBAUnormSRGB:
+		return glTextureFormatInfo{glCompressedSRGBABPTC, 0, 0, 0, false, false, true}
+	case driver.GPUFormatETC2RGB8Unorm:
+		return glTextureFormatInfo{glCompressedRGB8ETC2, 0, 0, 0, false, false, true}
+	case driver.GPUFormatETC2RGB8UnormSRGB:
+		return glTextureFormatInfo{glCompressedSRGB8ETC2, 0, 0, 0, false, false, true}
+	case driver.GPUFormatETC2RGBA8Unorm:
+		return glTextureFormatInfo{glCompressedRGBA8ETC2, 0, 0, 0, false, false, true}
+	case driver.GPUFormatETC2RGBA8UnormSRGB:
+		return glTextureFormatInfo{glCompressedSRGB8A8ETC2, 0, 0, 0, false, false, true}
+	case driver.GPUFormatASTC4x4Unorm:
+		return glTextureFormatInfo{glCompressedASTC4x4, 0, 0, 0, false, false, true}
+	case driver.GPUFormatASTC4x4UnormSRGB:
+		return glTextureFormatInfo{glCompressedSRGBAASTC4, 0, 0, 0, false, false, true}
 	case driver.GPUFormatDepth24Plus:
-		return glTextureFormatInfo{glDepthComponent24, glDepthComponent, glUnsignedInt, 4, true, false}
+		return glTextureFormatInfo{glDepthComponent24, glDepthComponent, glUnsignedInt, 4, true, false, false}
 	case driver.GPUFormatDepth24PlusStencil8:
-		return glTextureFormatInfo{glDepth24Stencil8, glDepthStencilEnum, glUnsignedInt248, 4, true, true}
+		return glTextureFormatInfo{glDepth24Stencil8, glDepthStencilEnum, glUnsignedInt248, 4, true, true, false}
 	case driver.GPUFormatDepth32Float:
-		return glTextureFormatInfo{glDepthComponent32F, glDepthComponent, glFloat, 4, true, false}
+		return glTextureFormatInfo{glDepthComponent32F, glDepthComponent, glFloat, 4, true, false, false}
 	default:
 		// RGBA8Unorm and BGRA8Unorm both map to RGBA8 in WebGL 2.
-		return glTextureFormatInfo{glRGBA8, glRGBA, glUnsignedByte, 4, false, false}
+		return glTextureFormatInfo{glRGBA8, glRGBA, glUnsignedByte, 4, false, false, false}
 	}
 }
 
@@ -540,6 +582,7 @@ type Controller struct {
 	surfaceFormat driver.GPUTextureFormat
 	limits        driver.GPULimits
 	features      driver.GPUFeatures
+	adapter       driver.GPUAdapterInfo
 	Width         int
 	Height        int
 	cssWidth      driver.Points
@@ -623,8 +666,11 @@ func (c *Controller) BeginInit() bool {
 	return true
 }
 
+// Limits returns the device limits recorded when the controller became ready.
+func (c *Controller) Limits() driver.GPULimits { return c.limits }
+
 // MarkReady transitions to Ready, bumps the device generation, and returns the GPUEventDeviceReady payload (nil if already destroyed).
-func (c *Controller) MarkReady(backend BackendKind, surfaceFmt driver.GPUTextureFormat, limits driver.GPULimits, features driver.GPUFeatures) *driver.GPUEvent {
+func (c *Controller) MarkReady(backend BackendKind, surfaceFmt driver.GPUTextureFormat, limits driver.GPULimits, features driver.GPUFeatures, adapter driver.GPUAdapterInfo) *driver.GPUEvent {
 	if c.State == StateDestroyed {
 		return nil
 	}
@@ -638,6 +684,11 @@ func (c *Controller) MarkReady(backend BackendKind, surfaceFmt driver.GPUTexture
 	c.surfaceFormat = surfaceFmt
 	c.limits = limits
 	c.features = features
+	c.adapter = adapter
+	c.adapter.API = driver.GPUAPIWebGL2
+	if backend == BackendWebGPU {
+		c.adapter.API = driver.GPUAPIWebGPU
+	}
 	return &driver.GPUEvent{
 		Kind:          driver.GPUEventDeviceReady,
 		Generation:    c.Generation,
@@ -646,6 +697,7 @@ func (c *Controller) MarkReady(backend BackendKind, surfaceFmt driver.GPUTexture
 		SurfaceFormat: c.surfaceFormat,
 		Limits:        c.limits,
 		Features:      c.features,
+		Adapter:       c.adapter,
 	}
 }
 
@@ -692,7 +744,7 @@ func (c *Controller) AcceptFrame(frame driver.GPUFrame) bool {
 			c.buffers[op.ID] = struct{}{}
 		case driver.GPUOpDestroyBuffer:
 			delete(c.buffers, op.ID)
-		case driver.GPUOpCreateTexture:
+		case driver.GPUOpCreateTexture, driver.GPUOpCreateTextureFromSource:
 			c.textures[op.ID] = struct{}{}
 		case driver.GPUOpDestroyTexture:
 			delete(c.textures, op.ID)
@@ -789,4 +841,31 @@ func ClampLimits(l driver.GPULimits) driver.GPULimits {
 		l.MinUniformBufferAlignment = def.MinUniformBufferAlignment
 	}
 	return l
+}
+
+// decodeDrawIndirectArgs decodes WebGPU's 16-byte DrawIndirect layout (vertexCount, instanceCount, firstVertex, firstInstance) from data at offset.
+func decodeDrawIndirectArgs(data []byte, offset uint64) (vertexCount, instanceCount, firstVertex, firstInstance uint32, ok bool) {
+	if offset%4 != 0 || offset > uint64(len(data)) || uint64(len(data))-offset < 16 {
+		return 0, 0, 0, 0, false
+	}
+	b := data[offset : offset+16]
+	return binary.LittleEndian.Uint32(b[0:4]),
+		binary.LittleEndian.Uint32(b[4:8]),
+		binary.LittleEndian.Uint32(b[8:12]),
+		binary.LittleEndian.Uint32(b[12:16]),
+		true
+}
+
+// decodeDrawIndexedIndirectArgs decodes WebGPU's 20-byte DrawIndexedIndirect layout (indexCount, instanceCount, firstIndex, baseVertex, firstInstance) from data at offset.
+func decodeDrawIndexedIndirectArgs(data []byte, offset uint64) (indexCount, instanceCount, firstIndex uint32, baseVertex int32, firstInstance uint32, ok bool) {
+	if offset%4 != 0 || offset > uint64(len(data)) || uint64(len(data))-offset < 20 {
+		return 0, 0, 0, 0, 0, false
+	}
+	b := data[offset : offset+20]
+	return binary.LittleEndian.Uint32(b[0:4]),
+		binary.LittleEndian.Uint32(b[4:8]),
+		binary.LittleEndian.Uint32(b[8:12]),
+		int32(binary.LittleEndian.Uint32(b[12:16])),
+		binary.LittleEndian.Uint32(b[16:20]),
+		true
 }

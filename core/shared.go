@@ -74,16 +74,16 @@ type (
 	// DecayConfig slows a value from Velocity (units per second; the value's
 	// current velocity when 0) by Deceleration per millisecond (0.998 when 0).
 	DecayConfig = driver.DecayConfig
-	// AtlasSprite is a recorded source rectangle, transform and opacity.
+	// AtlasSprite is a recorded source rectangle, transform and multiply color.
 	AtlasSprite = driver.AtlasSprite
 	// AtlasSprites is the sprite list recorded by a DrawAtlas operation.
 	AtlasSprites = driver.AtlasSprites
+	// AtlasTransform is a 2×3 affine transform for one DrawAtlas sprite.
+	AtlasTransform = driver.AtlasTransform
 	// DrawKind is a drawing operation.
 	DrawKind = driver.DrawKind
 	// DrawOp is one operation; Kind says which fields it uses.
 	DrawOp = driver.DrawOp
-	// RSXform scales, rotates and translates one DrawAtlas sprite.
-	RSXform = driver.RSXform
 	// ShaderPaint is a compiled program with its uniforms and images, which
 	// Drawing.DrawShader and Drawing.SetShader shade with
 	// (ShaderProgram.Paint).
@@ -94,8 +94,6 @@ type (
 	Drawing = driver.Drawing
 	// CanvasVertex is a corner of a triangle drawn by Drawing.DrawVertices.
 	CanvasVertex = driver.CanvasVertex
-	// CanvasMesh is the triangle list a DrawVertices op recorded, in DrawOp.Mesh.
-	CanvasMesh = driver.CanvasMesh
 	// EaseMode applies a curve as is, mirrored, or both halves.
 	EaseMode = driver.EaseMode
 	// Easing is how a timing animation or an interpolation segment progresses:
@@ -199,6 +197,8 @@ type (
 	ThermalState = driver.ThermalState
 	// LowPowerMode is the system's energy-saving setting.
 	LowPowerMode = driver.LowPowerMode
+	// MemoryPressure is the severity of a system memory pressure event (Scope.OnMemoryPressure).
+	MemoryPressure = driver.MemoryPressure
 	// Battery is the device's charge and charging state: Env.Battery.
 	Battery = driver.Battery
 	// BatteryState says whether the device draws power from its battery.
@@ -219,12 +219,20 @@ type (
 	// ImageScales is a set of ImageScaleValues: the variants an image asset
 	// ships in.
 	ImageScales = driver.ImageScales
-	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed, pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
+	// CompressedFormat identifies the block-compressed layout of a CompressedImage.
+	CompressedFormat = driver.CompressedFormat
+	// CompressedLevel holds one mipmap level of a CompressedImage.
+	CompressedLevel = driver.CompressedLevel
+	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
+	CompressedImage = driver.CompressedImage
+	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
 	ImageSource = driver.ImageSource
 	// OffscreenCanvas is a recorded 2D drawing snapshot attached to an ImageSource by OffscreenImage.Source.
 	OffscreenCanvas = driver.OffscreenCanvas
 	// ImageSampling selects the filter used when scaling raster images.
 	ImageSampling = driver.ImageSampling
+	// ImageColorSpace selects the color space of an image source's pixels or a canvas image draw.
+	ImageColorSpace = driver.ImageColorSpace
 	// Interpolation maps a node through piecewise-linear ranges.
 	Interpolation = driver.Interpolation
 	// KeyboardAppearance is the look of iOS's keyboard; the default follows the
@@ -300,11 +308,18 @@ type (
 	WebDownload = driver.WebDownload
 	// WebDownloadState is how far a WebDownload got.
 	WebDownloadState = driver.WebDownloadState
-	// WebInput is input a web view's page takes as the user's own
-	// (Ref.SendInput): WebClick, WebText or WebKey.
+	// WebInput is input a web view's page takes as the user's own (Ref.SendInput): WebClick, WebText, WebKey, WebMove, WebDown, WebUp or WebWheel, whose Button, Clicks and Modifiers say more.
 	WebInput = driver.WebInput
 	// WebInputKind is what a WebInput gives.
 	WebInputKind = driver.WebInputKind
+	// WebInputFeatures are the trusted input an Environment's web views take beyond a primary click, text and a key, which Env.CanSendWebInput checks.
+	WebInputFeatures = driver.WebInputFeatures
+	// WebSubresources is what a web view's pages may load besides the top-level page (WebView.Subresources): the http, https, ws and wss URLs of Hosts, patterns as Access.WebHosts writes them, and the URLs of Schemes, such as "data" and "blob".
+	WebSubresources = driver.WebSubresources
+	// WebProxy routes a web view's network traffic through an HTTP, HTTPS or SOCKS5 proxy server (WebView.Proxy), with optional hosts or domain patterns to bypass.
+	WebProxy = driver.WebProxy
+	// WebSnapshot is what Ref.Snapshot renders of a web view's page.
+	WebSnapshot = driver.WebSnapshot
 	// PasteEvent is what the user pasted into an input, read from the clipboard as they pasted: its HTML when the clipboard holds it, its plain text (empty without any), files with their bytes, such as an image copied in another app, and the file: URLs of local files copied in a file manager, which FileFromURL opens.
 	PasteEvent = driver.PasteEvent
 	// PastedFile is a file the clipboard held: its name when it has one, its
@@ -336,6 +351,9 @@ type (
 	ScrollBehavior = driver.ScrollBehavior
 	// Selectable says whether the user can select a text.
 	Selectable = driver.Selectable
+	// SelectionAction is a custom action added to a selection area's native selection menu;
+	// OnSelectionAction receives its Name.
+	SelectionAction = driver.SelectionAction
 	// Size is a width and a height in points.
 	Size = driver.Size
 	// SnapAlignment is where a snapped item sits in the viewport.
@@ -407,6 +425,8 @@ type (
 	WebNavigation = driver.WebNavigation
 	// WebSource is what a web view shows: the page at Src, or HTML, whose relative links resolve against BaseURL, instead when it is set. With neither Src nor HTML it loads about:blank and reports the usual load and navigation events, clearing any previous page.
 	WebSource = driver.WebSource
+	// WindowCapabilities describes what desktop windows and panels the app opens can do on this platform and session: the core's part of desktop.WindowCapabilities, which apps use.
+	WindowCapabilities = driver.WindowCapabilities
 	// WindowFrame is where a window moves and how large it becomes, in
 	// points from the main screen's top left.
 	WindowFrame = driver.WindowFrame
@@ -426,7 +446,7 @@ type (
 	// WindowControls is how a hidden title bar shows the system's window
 	// controls: hidden, or macOS's traffic lights moved.
 	WindowControls = driver.WindowControls
-	// WindowControlsStyle chooses the appearance of Windows caption buttons.
+	// WindowControlsStyle chooses the appearance of the caption buttons NSGo draws on Windows and Linux.
 	WindowControlsStyle = driver.WindowControlsStyle
 	// MenuBarMode says when Windows and Linux show the menu bar.
 	MenuBarMode = driver.MenuBarMode
@@ -505,6 +525,21 @@ const (
 	WebInputClick = driver.WebInputClick
 	WebInputText  = driver.WebInputText
 	WebInputKey   = driver.WebInputKey
+	WebInputMove  = driver.WebInputMove
+	WebInputDown  = driver.WebInputDown
+	WebInputUp    = driver.WebInputUp
+	WebInputWheel = driver.WebInputWheel
+)
+
+const (
+	WebInputFeatureButtons          = driver.WebInputFeatureButtons
+	WebInputFeatureMultiClick       = driver.WebInputFeatureMultiClick
+	WebInputFeatureKeyModifiers     = driver.WebInputFeatureKeyModifiers
+	WebInputFeaturePointerModifiers = driver.WebInputFeaturePointerModifiers
+	WebInputFeatureHover            = driver.WebInputFeatureHover
+	WebInputFeatureDrag             = driver.WebInputFeatureDrag
+	WebInputFeatureWheel            = driver.WebInputFeatureWheel
+	WebInputFeaturesAll             = driver.WebInputFeaturesAll
 )
 
 const (
@@ -521,6 +556,9 @@ const (
 	LowPowerUnknown = driver.LowPowerUnknown
 	LowPowerOff     = driver.LowPowerOff
 	LowPowerOn      = driver.LowPowerOn
+
+	MemoryPressureWarning  = driver.MemoryPressureWarning
+	MemoryPressureCritical = driver.MemoryPressureCritical
 
 	BatteryUnknown   = driver.BatteryUnknown
 	BatteryUnplugged = driver.BatteryUnplugged
@@ -977,9 +1015,9 @@ const (
 )
 
 const (
-	// WindowControlsDefault draws NSGo's compact rounded caption buttons on Windows.
+	// WindowControlsDefault draws NSGo's compact rounded caption buttons on Windows and Linux.
 	WindowControlsDefault = driver.WindowControlsDefault
-	// WindowControlsSystem draws Windows 11's full-height caption buttons, flush with the window's edge.
+	// WindowControlsSystem draws Windows 11's full-height caption buttons, flush with the window's edge, on Windows and Linux.
 	WindowControlsSystem = driver.WindowControlsSystem
 )
 
@@ -1280,4 +1318,12 @@ func ParsePath(data string) (*Path, error) { return driver.ParsePath(data) }
 func MustParsePath(data string) *Path { return driver.MustParsePath(data) }
 
 // ParseSVG parses an SVG document.
-func ParseSVG(data []byte) (*SVG, error) { return driver.ParseSVG(data) }
+func ParseSVG(data []byte) (*SVG, error) {
+	enableIconMount()
+	return driver.ParseSVG(data)
+}
+
+// ImageScaleValues are the pixel densities an image asset can ship in, as
+// its file name's suffix says ("@1.5x" to "@4x"; the file without one is
+// 1x), in the order of ImageScales' bits.
+var ImageScaleValues = driver.ImageScaleValues

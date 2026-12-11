@@ -2,6 +2,7 @@ package miniprogram
 
 import (
 	"encoding/json"
+	"errors"
 	"image"
 	"slices"
 	"strings"
@@ -22,6 +23,8 @@ type fakeHost struct {
 	pixelTints  []driver.Color
 	clipboard   []string
 	maskURL     string
+	assetPaths  map[string]string
+	onLoadAsset func(driver.ImageSource, func(error)) bool
 	paints      []fakePaint
 	// canvasNodes has canvases draw on canvas nodes, those in nodes once their component handed them over; loading has an image a drawing draws load.
 	canvasNodes bool
@@ -50,7 +53,11 @@ func (h *fakeHost) dispatch(ev driver.Event)     { h.events = append(h.events, e
 func (h *fakeHost) service(it *driver.MountItem) { h.services = append(h.services, it.Kind) }
 func (h *fakeHost) imageURL(src driver.ImageSource) string {
 	if p, ok := strings.CutPrefix(src.URI, "asset:"); ok {
-		return "/resources/" + strings.TrimPrefix(p, "/")
+		rel := strings.TrimPrefix(p, "/")
+		if resolved, ok := h.assetPaths[rel]; ok {
+			return resolved
+		}
+		return "/resources/" + rel
 	}
 	return "img"
 }
@@ -59,6 +66,12 @@ func (h *fakeHost) imageMaskURL(src driver.ImageSource) string {
 		return h.maskURL
 	}
 	return h.imageURL(src)
+}
+func (h *fakeHost) loadAsset(src driver.ImageSource, done func(error)) bool {
+	if h.onLoadAsset != nil {
+		return h.onLoadAsset(src, done)
+	}
+	return true
 }
 func (h *fakeHost) supportsPixelImages() bool { return h.pixelImages }
 func (h *fakeHost) imagePixels(_ driver.NodeID, pixels *image.RGBA, tint driver.Color) {
@@ -221,7 +234,7 @@ func TestScrollsCountWhatTheyApplied(t *testing.T) {
 		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
 		{Kind: driver.ItemEvents, ID: 1, Events: 1 << driver.EventScroll},
 		{Kind: driver.ItemScrollTo, ID: 1, Point: driver.Point{Y: 100}},
-		{Kind: driver.ItemStickyCells, ID: 1, Sticky: []driver.StickyCell{{Cell: 2, Start: 0, End: 1000}}},
+		{Kind: driver.ItemStickyCells, ID: 1, Payload: []driver.StickyCell{{Cell: 2, Start: 0, End: 1000}}},
 	}})
 	m.scrolled(1, driver.Point{Y: 40})
 	if len(h.events) != 1 || h.events[0].Count != 1 || h.events[0].Point.Y != 40 {
@@ -259,10 +272,10 @@ func TestModalsAreAnimatedInAndBackGoesThroughTheApp(t *testing.T) {
 	m, h := mounted()
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 4, View: driver.KindModal},
-		{Kind: driver.ItemModal, ID: 4, Modal: &driver.ModalConfig{Animation: driver.ModalFade}},
+		{Kind: driver.ItemModal, ID: 4, Payload: &driver.ModalConfig{Animation: driver.ModalFade}},
 		{Kind: driver.ItemInsert, ID: 4, Parent: 2},
 		{Kind: driver.ItemHistory, Count: 1},
-		{Kind: driver.ItemAlert, Alert: &driver.AlertConfig{Title: "Hi"}},
+		{Kind: driver.ItemAlert, Payload: &driver.AlertConfig{Title: "Hi"}},
 	}})
 	if ka := h.ops("ka"); len(ka) != 1 || !strings.Contains(ka[0], `"opacity":0`) {
 		t.Fatalf("presented = %v", ka)
@@ -322,13 +335,13 @@ func TestPixelImagesSendFramesOutsideTheTree(t *testing.T) {
 	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 1, View: driver.KindImage},
 		frame(1, 0, 0, 10, 5),
-		{Kind: driver.ItemImage, ID: 1, Image: &config},
+		{Kind: driver.ItemImage, ID: 1, Payload: &config},
 	}})
 	update := config
 	update.Source = driver.ImageSource{Pixels: second, Version: 1}
 	apply := func(c *driver.ImageConfig) {
 		m.mount(&driver.MountBatch{Items: []driver.MountItem{
-			{Kind: driver.ItemImage, ID: 1, Image: c},
+			{Kind: driver.ItemImage, ID: 1, Payload: c},
 		}})
 	}
 	apply(&update)
@@ -472,7 +485,7 @@ func TestImageSamplingReachesTheImage(t *testing.T) {
 	h := &fakeHost{pixelImages: true}
 	m := newMounter(h)
 	apply := func(c *driver.ImageConfig) {
-		m.mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemImage, ID: 1, Image: c}}})
+		m.mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemImage, ID: 1, Payload: c}}})
 	}
 	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 1, View: driver.KindImage},
@@ -558,13 +571,13 @@ func TestTextAndInputsSendLanguageAndKeepAll(t *testing.T) {
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
 		{Kind: driver.ItemText, ID: 3, Text: &driver.TextContent{Text: at.Text, Layout: l, Spans: at.Spans}},
 		{Kind: driver.ItemCreate, ID: 4, View: driver.KindInput},
-		{Kind: driver.ItemInput, ID: 4, Input: &driver.InputConfig{
+		{Kind: driver.ItemInput, ID: 4, Payload: &driver.InputConfig{
 			Multiline:   true,
 			Placeholder: "안녕하세요",
 			Style:       driver.TextStyle{Font: driver.Font{Size: 14, Weight: 400, Language: "ko-KR"}, Color: driver.RGB(0)},
 		}},
 		{Kind: driver.ItemCreate, ID: 5, View: driver.KindInput},
-		{Kind: driver.ItemInput, ID: 5, Input: &driver.InputConfig{
+		{Kind: driver.ItemInput, ID: 5, Payload: &driver.InputConfig{
 			Placeholder: "直",
 			Style:       driver.TextStyle{Font: driver.Font{Size: 14, Weight: 400, Language: "ja"}, Color: driver.RGB(0)},
 		}},
@@ -585,7 +598,7 @@ func TestTextAndInputsSendLanguageAndKeepAll(t *testing.T) {
 	}
 
 	readonly := &driver.InputConfig{Readonly: true, Placeholder: "copy me"}
-	m.mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemInput, ID: 5, Input: readonly}}})
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemInput, ID: 5, Payload: readonly}}})
 	fds = h.ops("fd")
 	if len(fds) < 3 || !strings.Contains(fds[len(fds)-1], `"ro":true`) || strings.Contains(fds[len(fds)-1], `"off":true`) {
 		t.Fatalf("readonly input fd = %v, want ro=true and off=false", fds)
@@ -597,7 +610,7 @@ func TestModalsReportShownAndDismissed(t *testing.T) {
 	// ModalNone reports EventModalShown immediately upon insert.
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 4, View: driver.KindModal},
-		{Kind: driver.ItemModal, ID: 4, Modal: &driver.ModalConfig{Animation: driver.ModalNone}},
+		{Kind: driver.ItemModal, ID: 4, Payload: &driver.ModalConfig{Animation: driver.ModalNone}},
 		{Kind: driver.ItemInsert, ID: 4, Parent: 2},
 	}})
 	if len(h.events) != 1 || h.events[0].Kind != driver.EventModalShown || h.events[0].ID != 4 {
@@ -616,7 +629,7 @@ func TestModalsReportShownAndDismissed(t *testing.T) {
 	h.events = nil
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 5, View: driver.KindModal},
-		{Kind: driver.ItemModal, ID: 5, Modal: &driver.ModalConfig{Animation: driver.ModalFade}},
+		{Kind: driver.ItemModal, ID: 5, Payload: &driver.ModalConfig{Animation: driver.ModalFade}},
 		{Kind: driver.ItemInsert, ID: 5, Parent: 2},
 	}})
 	if len(h.events) != 0 {
@@ -636,7 +649,7 @@ func TestModalsReportShownAndDismissed(t *testing.T) {
 	h.events = nil
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 6, View: driver.KindModal},
-		{Kind: driver.ItemModal, ID: 6, Modal: &driver.ModalConfig{Animation: driver.ModalFade}},
+		{Kind: driver.ItemModal, ID: 6, Payload: &driver.ModalConfig{Animation: driver.ModalFade}},
 		{Kind: driver.ItemInsert, ID: 6, Parent: 2},
 	}})
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
@@ -675,7 +688,7 @@ func TestImageTintColorEmitsMaskAndRefreshesOnLoadAndResize(t *testing.T) {
 	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 1, View: driver.KindImage},
 		frame(1, 0, 0, 100, 50),
-		{Kind: driver.ItemImage, ID: 1, Image: &driver.ImageConfig{
+		{Kind: driver.ItemImage, ID: 1, Payload: &driver.ImageConfig{
 			Source:     driver.ImageSource{URI: "https://example.com/icon.png"},
 			ResizeMode: driver.Contain,
 			Sampling:   driver.ImageSamplingNearest,
@@ -739,12 +752,166 @@ func TestImageTintColorEmitsMaskAndRefreshesOnLoadAndResize(t *testing.T) {
 	// Pixel-buffer images also re-upload when TintColor changes.
 	px := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
-		{Kind: driver.ItemImage, ID: 1, Image: &driver.ImageConfig{Source: driver.ImageSource{Pixels: px}}},
+		{Kind: driver.ItemImage, ID: 1, Payload: &driver.ImageConfig{Source: driver.ImageSource{Pixels: px}}},
 	}})
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
 		{Kind: driver.ItemViewStyle, ID: 1, ViewStyle: &driver.ViewStyle{Opacity: 1, TintColor: driver.RGBA(0x00ff00, 0.5)}},
 	}})
 	if len(h.pixelTints) != 2 || h.pixelTints[0] != 0 || h.pixelTints[1] != driver.RGBA(0x00ff00, 0.5) {
 		t.Fatalf("pixel tints = %v", h.pixelTints)
+	}
+}
+
+func TestImageAndVideoSubpackageLoading(t *testing.T) {
+	t.Run("image waits for subpackage then emits im", func(t *testing.T) {
+		var pending func(error)
+		loaded := false
+		h := &fakeHost{
+			assetPaths: map[string]string{"sprites/hero.png": "/subpackages/art/resources/sprites/hero.png"},
+			onLoadAsset: func(src driver.ImageSource, done func(error)) bool {
+				if loaded || !strings.HasPrefix(src.URI, "asset:") {
+					return true
+				}
+				pending = done
+				return false
+			},
+		}
+		m := newMounter(h)
+		m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindImage},
+			frame(1, 0, 0, 100, 50),
+			{Kind: driver.ItemImage, ID: 1, Payload: &driver.ImageConfig{Source: driver.ImageSource{URI: "asset:sprites/hero.png"}, ResizeMode: driver.Contain}},
+		}})
+		if ims := h.ops("im"); len(ims) != 0 {
+			t.Fatalf("emitted im before subpackage loaded: %v", ims)
+		}
+		if pending == nil {
+			t.Fatal("loadAsset was not asked to load the subpackage")
+		}
+		loaded = true
+		pending(nil)
+		ims := h.ops("im")
+		if len(ims) != 1 || ims[0] != `[1,"/subpackages/art/resources/sprites/hero.png","aspectFit",""]` {
+			t.Fatalf("im ops after subpackage load = %v", ims)
+		}
+	})
+
+	t.Run("image reports subpackage error", func(t *testing.T) {
+		var pending func(error)
+		h := &fakeHost{
+			onLoadAsset: func(_ driver.ImageSource, done func(error)) bool {
+				pending = done
+				return false
+			},
+		}
+		m := newMounter(h)
+		m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindImage},
+			{Kind: driver.ItemEvents, ID: 1, Events: 1<<driver.EventError | 1<<driver.EventLoadEnd},
+			{Kind: driver.ItemImage, ID: 1, Payload: &driver.ImageConfig{Source: driver.ImageSource{URI: "asset:sprites/hero.png"}}},
+		}})
+		pending(errors.New("miniprogram: subpackage art, which holds sprites/hero.png, did not load: network"))
+		if ims := h.ops("im"); len(ims) != 0 {
+			t.Fatalf("emitted im on failed subpackage: %v", ims)
+		}
+		if len(h.events) != 2 || h.events[0].Kind != driver.EventError || !strings.Contains(h.events[0].Text, "subpackage art") || h.events[1].Kind != driver.EventLoadEnd {
+			t.Fatalf("events = %+v, want EventError with subpackage error + EventLoadEnd", h.events)
+		}
+	})
+
+	t.Run("deleted or replaced image ignores stale callback", func(t *testing.T) {
+		var pending func(error)
+		h := &fakeHost{
+			onLoadAsset: func(src driver.ImageSource, done func(error)) bool {
+				if src.URI == "asset:slow.png" {
+					pending = done
+					return false
+				}
+				return true
+			},
+		}
+		m := newMounter(h)
+		m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindImage},
+			{Kind: driver.ItemEvents, ID: 1, Events: 1<<driver.EventError | 1<<driver.EventLoadEnd},
+			{Kind: driver.ItemImage, ID: 1, Payload: &driver.ImageConfig{Source: driver.ImageSource{URI: "asset:slow.png"}}},
+		}})
+		m.mount(&driver.MountBatch{Items: []driver.MountItem{
+			{Kind: driver.ItemImage, ID: 1, Payload: &driver.ImageConfig{Source: driver.ImageSource{URI: "asset:fast.png"}}},
+		}})
+		pending(errors.New("late failure"))
+		if len(h.events) != 0 {
+			t.Fatalf("stale callback dispatched events: %+v", h.events)
+		}
+		if ims := h.ops("im"); len(ims) != 1 || !strings.Contains(ims[0], "/resources/fast.png") {
+			t.Fatalf("im ops = %v", ims)
+		}
+	})
+
+	t.Run("video waits for subpackage and reports error", func(t *testing.T) {
+		var pending func(error)
+		loaded := false
+		h := &fakeHost{
+			assetPaths: map[string]string{"clips/intro.mp4": "/subpackages/media/resources/clips/intro.mp4"},
+			onLoadAsset: func(_ driver.ImageSource, done func(error)) bool {
+				if loaded {
+					return true
+				}
+				pending = done
+				return false
+			},
+		}
+		m := newMounter(h)
+		m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindVideo},
+			{Kind: driver.ItemEvents, ID: 1, Events: 1 << driver.EventError},
+			{Kind: driver.ItemVideo, ID: 1, Payload: &driver.VideoConfig{Source: "asset:clips/intro.mp4"}},
+		}})
+		if vds := h.ops("vd"); len(vds) != 0 {
+			t.Fatalf("emitted vd before subpackage loaded: %v", vds)
+		}
+		pending(errors.New("subpackage media failed"))
+		if len(h.events) != 1 || h.events[0].Kind != driver.EventError || !strings.Contains(h.events[0].Text, "subpackage media failed") {
+			t.Fatalf("video failure events = %+v", h.events)
+		}
+		// Retry mount and succeed.
+		m.mount(&driver.MountBatch{Items: []driver.MountItem{
+			{Kind: driver.ItemVideo, ID: 1, Payload: &driver.VideoConfig{Source: "asset:clips/intro.mp4"}},
+		}})
+		loaded = true
+		pending(nil)
+		if vds := h.ops("vd"); len(vds) != 1 || !strings.Contains(vds[0], "/subpackages/media/resources/clips/intro.mp4") {
+			t.Fatalf("vd ops after subpackage load = %v", vds)
+		}
+	})
+}
+
+func TestSendInputHidesCaretColorWhenHideCaret(t *testing.T) {
+	h := &fakeHost{}
+	m := newMounter(h)
+	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindInput},
+		{Kind: driver.ItemInput, ID: 1, Payload: &driver.InputConfig{
+			HideCaret:  true,
+			CaretColor: driver.RGB(0x1f6feb),
+		}},
+	}})
+	fds := h.ops("fd")
+	if len(fds) != 1 {
+		t.Fatalf("fd ops = %v, want 1", fds)
+	}
+	if !strings.Contains(fds[0], "caret-color:transparent;") || strings.Contains(fds[0], "rgba(31,111,235") {
+		t.Fatalf("hidden caret fd op leaked caret color: %s", fds[0])
+	}
+
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{
+		{Kind: driver.ItemInput, ID: 1, Payload: &driver.InputConfig{
+			HideCaret:  false,
+			CaretColor: driver.RGB(0x1f6feb),
+		}},
+	}})
+	fds = h.ops("fd")
+	if len(fds) != 2 || !strings.Contains(fds[1], "caret-color:rgba(31,111,235,1);") {
+		t.Fatalf("visible caret fd op = %v", fds)
 	}
 }

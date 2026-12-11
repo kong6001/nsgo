@@ -12,7 +12,7 @@ func (t *Tree) Remount() {
 		if n == nil {
 			continue
 		}
-		n.created = false
+		n.created, n.pace = false, 0
 		n.sent = sent{viewStyle: &defaultViewStyle, props: &zeroViewProps}
 		n.flags &^= flagSentVSOwned
 		if n.deleted {
@@ -26,7 +26,7 @@ func (t *Tree) Remount() {
 		if sc := n.scroll; sc != nil {
 			sc.sticky = nil
 			sc.issued, sc.applied, sc.pending = 0, 0, nil
-			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: n.id, Zoom: &driver.ZoomRequest{Scale: sc.zoom}})
+			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: n.id, Payload: &driver.ZoomRequest{Scale: sc.zoom}})
 			// The current offset may exceed the unzoomed content's bounds.
 			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemScrollTo, ID: n.id, Point: sc.offset})
 			sc.issue(true, false, sc.offset)
@@ -58,6 +58,8 @@ func (t *Tree) Remount() {
 			t.rebind(n, b)
 		}
 	}
+	clear(t.waiting)
+	t.waiting = t.waiting[:0]
 	t.directionSent = false
 	if t.focus != nil && !t.focus.deleted {
 		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemFocus, ID: t.focus.id})

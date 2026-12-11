@@ -15,13 +15,14 @@ import (
 // A window off the taskbar is a tool window, which neither the taskbar nor Alt+Tab lists; a framed one then shows a tool window's smaller caption. The taskbar adds or deletes the button of a window that shows as the style changes (ITaskbarList).
 
 const (
-	dwmwaNCRenderingPolicy      = 2
-	dwmwaWindowCornerPreference = 33
-	dwmNCRPUseWindowStyle       = 0
-	dwmNCRPDisabled             = 1
-	dwmCornerDefault            = 0 // DWMWCP_DEFAULT
-	dwmCornerDoNotRound         = 1 // DWMWCP_DONOTROUND
-	dwmCornerRound              = 2 // DWMWCP_ROUND
+	dwmwaNCRenderingPolicy        = 2
+	dwmwaTransitionsForceDisabled = 3
+	dwmwaWindowCornerPreference   = 33
+	dwmNCRPUseWindowStyle         = 0
+	dwmNCRPDisabled               = 1
+	dwmCornerDefault              = 0 // DWMWCP_DEFAULT
+	dwmCornerDoNotRound           = 1 // DWMWCP_DONOTROUND
+	dwmCornerRound                = 2 // DWMWCP_ROUND
 
 	taskbarAddTab    = 4
 	taskbarDeleteTab = 5
@@ -57,6 +58,8 @@ func (w *window) shadowless() bool {
 }
 
 // applyBare has DWM draw a transparent window without a shadow or rounded corners, a shadowless one without its non-client rendering, or a framed one with Windows 11's rounded corners. DWM's own default leaves a composed window square once its title bar is hidden: the backdrop needs WS_EX_NOREDIRECTIONBITMAP, and with that set DWMWCP_DEFAULT no longer rounds, so a framed window asks for the corners.
+//
+// A framed window maximized with its title bar hidden goes without DWM's non-client rendering too (chrome.bareZoomed), which would draw the system caption buttons over its own; it gets it back as it restores, so its resize border stays invisible. Swallowing WM_NCPAINT instead would leave DWM's rendering off for good, the restored window's resize border then showing the backdrop on its left, bottom and right.
 func (w *window) applyBare() {
 	policy, corners := int32(dwmNCRPUseWindowStyle), int32(dwmCornerRound)
 	switch {
@@ -64,10 +67,21 @@ func (w *window) applyBare() {
 		policy, corners = dwmNCRPDisabled, dwmCornerDoNotRound
 	case w.shadowless():
 		policy, corners = dwmNCRPDisabled, dwmCornerDefault
+	case w.hidden() && w.chrome.bareZoomed:
+		policy = dwmNCRPDisabled
 	}
 	// Each fails quietly where the system lacks it.
 	dwmSetWindowAttribute.Call(w.hwnd, dwmwaNCRenderingPolicy, uintptr(unsafe.Pointer(&policy)), 4)
 	dwmSetWindowAttribute.Call(w.hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&corners)), 4)
+}
+
+// setBareZoomed has DWM render the window as a maximized one (applyBare), or as a restored one. DWM animates maximizing and restoring only for a window whose non-client rendering is on as the change begins and stays on through it, so its rendering goes off once the window has maximized (wmBareZoomed) and back on before it restores.
+func (w *window) setBareZoomed(zoomed bool) {
+	if w.embedded || zoomed == w.chrome.bareZoomed {
+		return
+	}
+	w.chrome.bareZoomed = zoomed
+	w.applyBare()
 }
 
 // setShadow keeps DWM's shadow around the window, or takes it away where the window draws its own chrome (shadowless), which it does as its title bar hides too.
@@ -148,14 +162,23 @@ const wdaNone = 0
 
 var setWindowDisplayAffinity = user32.NewProc("SetWindowDisplayAffinity")
 
+// canExcludeFromCapturePlatform reports whether this Windows version supports WDA_EXCLUDEFROMCAPTURE (Windows 10 version 2004 or later).
+func canExcludeFromCapturePlatform() bool {
+	return windowsBuild() >= excludeFromCaptureBuild && setWindowDisplayAffinity.Find() == nil
+}
+
 // canExcludeFromCapture reports whether setExcludedFromCapture reaches the window: a top-level window or panel of the app's own, not a view a host embeds, the app's own hidden window or a tray icon's, on Windows 10 version 2004 or later.
 func (w *window) canExcludeFromCapture() bool {
 	return !w.embedded && (w.kind == driver.SurfaceWindow || w.kind == driver.SurfacePanel) && !(w.primary && w.opts.Hidden) &&
-		windowsBuild() >= excludeFromCaptureBuild && setWindowDisplayAffinity.Find() == nil
+		canExcludeFromCapturePlatform()
 }
 
-// setExcludedFromCapture leaves the window out of captures, or lets them show it again.
+// setExcludedFromCapture leaves the window out of captures, or lets them show it again. On a test host window (w.opts.test != nil), the window's display affinity stays unchanged so nsgotest screenshots capture real pixels while excludedFromCapture still tracks the exclusion state for Scope.Capture.
 func (w *window) setExcludedFromCapture(on bool) {
+	if w.opts.test != nil {
+		w.excludedFromCapture = on
+		return
+	}
 	affinity := uintptr(wdaNone)
 	if on {
 		affinity = wdaExcludeFromCapture

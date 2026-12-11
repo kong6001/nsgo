@@ -55,7 +55,28 @@ type screenNode struct {
 	sentOK         bool
 }
 
+type navHooks struct {
+	sizeHeaders       func(*Tree) bool
+	emitHeaderViews   func(*Tree)
+	layoutHeaderViews func(*Tree)
+	headerInset       func(*Tree, *node) Points
+	emitScreen        func(*Tree, *node)
+	backFrom          func(*Tree, *node)
+	innerStack        func(*Tree, *node) *node
+}
+
+var activeNavHooks = navHooks{
+	sizeHeaders:       (*Tree).sizeHeaders,
+	emitHeaderViews:   (*Tree).emitHeaderViews,
+	layoutHeaderViews: (*Tree).layoutHeaderViews,
+	headerInset:       (*Tree).headerInset,
+	emitScreen:        (*Tree).emitScreen,
+	backFrom:          (*Tree).backFrom,
+	innerStack:        (*Tree).innerStack,
+}
+
 func (t *Tree) mountStack(cx *Scope, parent *node, s Stack) {
+	t.nav = &activeNavHooks
 	n := t.newNode(driver.KindView, parent, cx)
 	t.bindStyle(cx, n, Style{Overflow: Hidden}.Merge(s.Style), nil)
 	n.setProps(driver.ViewProps{TestID: s.TestID})
@@ -69,8 +90,7 @@ func (t *Tree) mountStack(cx *Scope, parent *node, s Stack) {
 var fill = Style{Position: Absolute, Top: Pt(0), Right: Pt(0), Bottom: Pt(0), Left: Pt(0)}
 
 func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
-	t.sizeHeadersFn = t.sizeHeaders
-	t.emitHeaderViewsFn = t.emitHeaderViews
+	t.nav = &activeNavHooks
 	n := t.newNode(driver.KindView, parent, cx)
 	// iOS and Android draw the header, not a watch or a web build that runs as them; elsewhere a platform does where it reports a header's height.
 	env := t.root.Env()
@@ -88,12 +108,22 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 	n.ownExtra().screen = sn
 	t.setClasses(n, s.Class)
 	t.bindStyle(cx, n, fill.Merge(s.Style), s.StyleFunc)
-	n.setProps(driver.ViewProps{Label: s.Title, TestID: s.TestID})
-	if s.TitleFunc != nil {
+	// The screen is a named container, not a single accessibility element.
+	n.setProps(driver.ViewProps{Role: driver.RoleGroup, Label: s.Title, TestID: s.TestID})
+	if s.TitleFunc != nil || s.HeaderBackTitleFunc != nil {
 		cx.renderEffect(func() {
-			sn.title = s.TitleFunc()
-			n.ownProps().Label = sn.title
+			backTitle := sn.backTitle()
+			if s.TitleFunc != nil {
+				sn.title = s.TitleFunc()
+				n.ownProps().Label = sn.title
+			}
+			if s.HeaderBackTitleFunc != nil {
+				sn.screen.HeaderBackTitle = s.HeaderBackTitleFunc()
+			}
 			t.touch(n)
+			if sn.native && sn.backTitle() != backTitle {
+				t.markNextScreen(n)
+			}
 		})
 	}
 	if s.NoPopOnBackFunc != nil || s.NoPopOnSwipeFunc != nil {
@@ -134,7 +164,7 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 			t.touch(n)
 		})
 	}
-	if s.HeaderClass != "" {
+	if tailwindEnabled && s.HeaderClass != "" {
 		cx.renderEffect(func() {
 			env := t.classEnv(n)
 			l := t.rt.parseClasses(&env, s.HeaderClass)
@@ -231,7 +261,7 @@ func (t *Tree) layoutHeaderViews() {
 			continue
 		}
 		t.layoutRoot(n, space, false)
-		l := &n.lstate.Rounded
+		l := n.roundedLayout()
 		t.setFrame(n, Bounds{Size: Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}})
 		t.syncFrames(n)
 	}
@@ -453,6 +483,25 @@ func (t *Tree) topOverlap(n *node) Points {
 	return max(top-y, 0)
 }
 
+func (s *screenNode) backTitle() string {
+	return cmpOr(s.screen.HeaderBackTitle, s.title)
+}
+
+// markNextScreen updates the screen whose native back button points to n.
+func (t *Tree) markNextScreen(n *node) {
+	if n.screen.stack == nil || n.screen.popped {
+		return
+	}
+	after := false
+	for _, c := range n.screen.stack.flatChildren() {
+		if after && c.screen != nil && !c.screen.popped && !c.deleted {
+			t.mark(c)
+			return
+		}
+		after = after || c == n
+	}
+}
+
 // screenConfig is what screen n tells the platform of its system header.
 func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 	sn := n.screen
@@ -498,10 +547,7 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 		}
 		if below != nil {
 			c.CanGoBack = true
-			c.BackTitle = below.screen.screen.HeaderBackTitle
-			if c.BackTitle == "" {
-				c.BackTitle = below.screen.title
-			}
+			c.BackTitle = below.screen.backTitle()
 		}
 	}
 	return c
@@ -514,7 +560,7 @@ func (t *Tree) emitScreen(n *node) {
 		return
 	}
 	sn.sent, sn.sentOK = c, true
-	t.items = append(t.items, driver.MountItem{Kind: driver.ItemScreen, ID: n.id, Screen: &c})
+	t.items = append(t.items, driver.MountItem{Kind: driver.ItemScreen, ID: n.id, Payload: &c})
 }
 
 func headerID(n *node) NodeID {
@@ -624,9 +670,9 @@ func (t *Tree) emitHistory() {
 	t.history, t.historyTaken, t.historyAgain = depth, taken, false
 	item := driver.MountItem{Kind: driver.ItemHistory, Count: uint32(depth), BackTaken: taken}
 	if addressed {
-		item.Address = a.pending
-		if item.Address == nil {
-			item.Address = &driver.PageAddress{URL: a.value.GetUntracked()}
+		item.Payload = a.pending
+		if item.Address() == nil {
+			item.Payload = &driver.PageAddress{URL: a.value.GetUntracked()}
 		}
 		a.pending = nil
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/internal/platform/ios"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
@@ -334,5 +335,118 @@ func TestPastePastMaxLengthAndUndo(t *testing.T) {
 				t.Fatalf("OnPaste received %q, want first two pastes [ABCDEFGHIJ KLM]", gotPasted)
 			}
 		})
+	}
+}
+
+func TestInputTextCommandKeyCommands(t *testing.T) {
+	const wait = 5 * time.Second
+	const ctrlFlag uint = 1 << 18
+	var (
+		mu       sync.Mutex
+		cmds     []string
+		bindings []string
+	)
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		record := func(key string) func() {
+			return func() {
+				mu.Lock()
+				bindings = append(bindings, key)
+				mu.Unlock()
+			}
+		}
+		cx.OnKeyWith("ctrl+e", core.KeyOptions{When: core.KeyAlways}, record("single"))
+		cx.OnKeyWith("ctrl+g ctrl+k", core.KeyOptions{When: core.KeyAlways}, record("sequence"))
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+			core.Input{
+				TestID: "sink",
+				Label:  "Sink",
+				OnTextCommand: func(cmd string) {
+					mu.Lock()
+					cmds = append(cmds, cmd)
+					mu.Unlock()
+				},
+				Style: core.Style{Width: core.Pt(200), Height: core.Pt(44)},
+			},
+			core.Input{
+				TestID: "plain",
+				Label:  "Plain",
+				Style:  core.Style{Width: core.Pt(200), Height: core.Pt(44)},
+			},
+		}}
+	})
+	app.WaitFor("id:sink", wait)
+
+	found, priority, canPerform, ok := ios.InputTextCommandForTest("sink", "a", ctrlFlag, false)
+	if !ok {
+		t.Fatal("sink input did not mount")
+	}
+	if !found || !priority || !canPerform {
+		t.Fatalf("sink ctrl+a keyCommand: found=%v priority=%v canPerform=%v, want all true", found, priority, canPerform)
+	}
+	app.Focus("id:sink")
+	app.Key("shift")
+	app.Key("ctrl+a")
+	app.WaitUntil(wait, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(cmds) == 1 && cmds[0] == "moveToBeginningOfParagraph:"
+	})
+	app.Key("ctrl+e")
+	app.Key("ctrl+g")
+	app.Key("ctrl+k")
+	app.WaitUntil(wait, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(bindings) == 2 && bindings[0] == "single" && bindings[1] == "sequence" && len(cmds) == 1
+	})
+
+	plainFound, _, _, plainOK := ios.InputTextCommandForTest("plain", "a", ctrlFlag, false)
+	if !plainOK {
+		t.Fatal("plain input did not mount")
+	}
+	if plainFound {
+		t.Fatal("plain input without OnTextCommand should not expose Emacs UIKeyCommands")
+	}
+}
+
+// TestInputReportsTheCaretDrag checks that an input with OnCaretDrag hears UIKit's floating cursor, a held space bar's, as offsets from where it began, and that a single-line field keeps the paragraph separators and invisible separators of the value the app sets, which a rich editor's sink stands for its textblocks' ends and inline nodes.
+func TestInputReportsTheCaretDrag(t *testing.T) {
+	const wait = 5 * time.Second
+	var mu sync.Mutex
+	var got []core.CaretDrag
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+			core.Input{TestID: "sink", DefaultValue: "one\u2029two\u2063", Style: core.Style{Width: core.Pt(200), Height: core.Pt(40)},
+				OnCaretDrag: func(d core.CaretDrag) {
+					mu.Lock()
+					got = append(got, d)
+					mu.Unlock()
+				}},
+		}}
+	})
+	app.WaitFor("id:sink", wait)
+	if text, ok := ios.InputTextForTest("sink"); !ok || text != "one\u2029two\u2063" {
+		t.Fatalf("field holds %q (mounted %v), want the value as set", text, ok)
+	}
+	ios.FloatingCursorForTest("sink", apple.CGPoint{X: 10, Y: 10}, apple.CGPoint{X: 30, Y: 5})
+	want := []core.CaretDrag{
+		{Phase: core.GestureBegan},
+		{Phase: core.GestureChanged, Offset: core.Point{X: 20, Y: -5}},
+		{Phase: core.GestureEnded, Offset: core.Point{X: 20, Y: -5}},
+	}
+	app.WaitUntil(wait, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == len(want)
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("heard %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("heard %v, want %v", got, want)
+		}
 	}
 }

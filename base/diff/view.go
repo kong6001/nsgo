@@ -14,6 +14,7 @@ import (
 	"math"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -167,6 +168,15 @@ type DiffView struct {
 	// NoLineNumbers hides the numbers; SoftWrap wraps long lines at the
 	// side's width.
 	NoLineNumbers, SoftWrap bool
+	// FitContent sizes the view to its rows, the annotations under them,
+	// their wrapping and the gaps expanded included, and leaves scrolling
+	// to the scroll views around it, so several views stack in one
+	// scroll: it has no vertical scroll view of its own, and every row is
+	// made, as it cannot see which of them the scroll view around it
+	// shows. GoToHunk, NextHunk, PreviousHunk, ScrollToFile and
+	// SetScrollOffset then reveal their row in those scroll views instead,
+	// through Ref.RevealBox.
+	FitContent bool
 	// Selectable lets the user select and copy each column's text, its
 	// numbers and separators left out.
 	Selectable bool
@@ -300,8 +310,11 @@ type dv struct {
 	font         core.Font
 	charW, lh    float32
 	// sepH is the height of separators and file headers.
-	sepH     float32
-	widest   int
+	sepH   float32
+	widest int
+	// maxNum is the widest line number the numbers show, read once when the
+	// text changes.
+	maxNum   int
 	stats    Stats
 	reported bool
 	nav      *nav
@@ -330,9 +343,12 @@ type dv struct {
 	hoverStop   func() bool
 	annotations []Annotation
 	annH        map[string]float32
-	lang        string
-	unified     bool
-	unifiedSig  *core.Signal[bool]
+	// annTops is each annotation's top after the last layout, -1 while its
+	// line hides.
+	annTops    []float32
+	lang       string
+	unified    bool
+	unifiedSig *core.Signal[bool]
 }
 
 // Render implements core.Node.
@@ -374,7 +390,7 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 		cx.Effect(func() {
 			list := p.Annotations()
 			cx.Untrack(func() {
-				v.annotations = list
+				v.annotations, v.annTops = list, nil
 				if v.rows != nil {
 					v.relayout()
 				}
@@ -446,6 +462,23 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 		})
 	}
 	v.reportPosition()
+	if p.FitContent {
+		return core.View{
+			Class: p.Class, Style: p.Style, StyleFunc: p.StyleFunc, TestID: p.TestID, OnLayout: p.OnLayout, Tooltip: p.Tooltip,
+			Children: []core.Node{core.View{
+				// The rows size it, with no scroll view of its own to fill:
+				// the one around it scrolls them, revealing a row in its box.
+				Ref:      v.vs,
+				OnLayout: func(b core.Bounds) { v.viewport.Set(b.Size) },
+				StyleFunc: func() core.Style {
+					v.rev.Get()
+					v.geo.Get()
+					return core.Style{Height: core.Pt(core.Points(v.height()))}
+				},
+				Children: []core.Node{v.box()},
+			}},
+		}
+	}
 	return core.View{
 		Class:     p.Class,
 		Style:     merge(core.Style{Overflow: core.Hidden}, p.Style),
@@ -559,6 +592,15 @@ func (v *dv) load(oldText, newText, patch string) {
 		}
 	}
 	v.m = &model{old: oldLines, new: newLines, hunks: hunks}
+	v.maxNum = max(len(v.m.old), len(v.m.new))
+	for _, s := range v.segs {
+		if len(s.oldNums) > 0 {
+			v.maxNum = max(v.maxNum, slices.Max(s.oldNums))
+		}
+		if len(s.newNums) > 0 {
+			v.maxNum = max(v.maxNum, slices.Max(s.newNums))
+		}
+	}
 	v.inl = map[[2]int][2][][2]int{}
 	v.widest = 0
 	for _, l := range append(slices.Clone(oldLines), newLines...) {
@@ -864,7 +906,15 @@ func (v *dv) measureWindow() [2]int {
 	v.geo.Get()
 	vp := v.viewport.Get()
 	n := len(v.rows)
-	if n == 0 || vp.Width <= 0 || vp.Height <= 0 {
+	if n == 0 || vp.Width <= 0 {
+		return [2]int{}
+	}
+	if v.p.FitContent {
+		// The scroll view around the view shows rows it cannot see, so
+		// every row is made.
+		return [2]int{0, n}
+	}
+	if vp.Height <= 0 {
 		return [2]int{}
 	}
 	y := float32(v.scrollY.Get())
@@ -879,16 +929,7 @@ func (v *dv) numberWidth() float32 {
 	if v.p.NoLineNumbers {
 		return 0
 	}
-	most := max(len(v.m.old), len(v.m.new))
-	for _, s := range v.segs {
-		if len(s.oldNums) > 0 {
-			most = max(most, slices.Max(append(s.oldNums, 0)))
-		}
-		if len(s.newNums) > 0 {
-			most = max(most, slices.Max(append(s.newNums, 0)))
-		}
-	}
-	return float32(max(len(fmt.Sprint(most)), 3))*v.charW + v.charW*1.5 + 4
+	return float32(max(len(strconv.Itoa(v.maxNum)), 3))*v.charW + v.charW*1.5 + 4
 }
 
 // gutterWidth is a side's gutter: its numbers and the indicator.
@@ -1159,7 +1200,7 @@ func (v *dv) gutterPiece(i int, r row, side int) core.Node {
 	if !v.p.NoLineNumbers {
 		text := ""
 		if sd, at := r.pieceSide(side); at >= 0 {
-			text = fmt.Sprint(v.number(sd, at))
+			text = strconv.Itoa(v.number(sd, at))
 		}
 		number = core.Text{Content: text, MaxLines: 1, Class: numClass, Style: numPlace, StyleFunc: numStyle}
 	}
@@ -1622,6 +1663,14 @@ type nav struct {
 // goTo scrolls row i to the top, as far as the rows go, going to change
 // hunk (-1 for none).
 func (v *dv) goTo(i, hunk int) {
+	if v.p.FitContent {
+		v.nav = nil
+		if hunk >= 0 {
+			v.nav = &nav{hunk: hunk, y: v.tops[i], reached: true}
+		}
+		v.revealRow(i)
+		return
+	}
 	y := min(v.tops[i], max(v.height()-float32(v.viewport.GetUntracked().Height), 0))
 	y = max(y, 0)
 	v.nav = nil
@@ -1630,6 +1679,18 @@ func (v *dv) goTo(i, hunk int) {
 	}
 	v.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
 	v.scrollY.Set(core.Points(y))
+}
+
+// revealRow reveals row i in the scroll views around a fitted view, which
+// has none of its own, and reports the row's offset in the rows, which
+// ScrollOffset and OnScroll follow.
+func (v *dv) revealRow(i int) {
+	if i < 0 || i+1 >= len(v.tops) {
+		return
+	}
+	box := core.Bounds{Origin: core.Point{Y: core.Points(v.tops[i])}, Size: core.Size{Width: 1, Height: core.Points(v.tops[i+1] - v.tops[i])}}
+	v.vs.RevealBox(box, core.RevealOptions{Vertical: core.ScrollAlignStart})
+	v.scrollY.Set(core.Points(v.tops[i]))
 }
 
 // scrolledTo follows the view to y: a change gone to was reached, or the

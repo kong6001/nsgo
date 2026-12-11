@@ -75,6 +75,7 @@ func y(app *nsgotest.App, selector string, v *nsgotest.View) core.Points {
 func TestSidebarShell(t *testing.T) {
 	open := true
 	var width core.Points = 240
+	var laid []core.Points
 	app, p := shell(t, windowEnv, func(cx *core.Scope) core.Node {
 		o, w := core.NewSignal(cx, open), core.NewSignal(cx, width)
 		return SidebarShell{TestID: "shell", ToggleLabel: "Toggle sidebar", ResizeLabel: "Resize sidebar",
@@ -84,7 +85,8 @@ func TestSidebarShell(t *testing.T) {
 			SidebarFooter: []core.Node{Button{Text: "Settings"}},
 			Header:        []core.Node{core.Text{Content: "Inbox", TestID: "title"}},
 			Actions:       []core.Node{Button{Text: "Compose"}},
-			Content:       []core.Node{core.Text{Content: "Body"}}}
+			Content: []core.Node{core.View{Style: FillRest, OnLayout: func(b core.Bounds) { laid = append(laid, b.Size.Width) },
+				Children: []core.Node{core.Text{Content: "Body"}}}}}
 	})
 	toggleX := func() core.Points { return x(app, "shell", app.Find("role:button Toggle sidebar")) }
 	if got := toggleX(); got != 80 {
@@ -108,11 +110,17 @@ func TestSidebarShell(t *testing.T) {
 		t.Fatalf("width = %v after a step, want 250", width)
 	}
 
+	laid = nil
 	app.Press("role:button Toggle sidebar")
 	if open {
 		t.Fatal("the toggle left the sidebar open")
 	}
 	app.Advance(time.Second)
+	// The layout takes the end at once and the platform plays the slide,
+	// so the content is laid out once however much it holds.
+	if len(laid) != 1 || laid[0] != 1000 {
+		t.Fatalf("content laid out at widths %v while hiding, want once at 1000", laid)
+	}
 	if got := within(app.Find("shell"), "sidebar-slot").Frame.Size.Width; got != 0 {
 		t.Fatalf("slot = %v, want closed", got)
 	}
@@ -308,16 +316,16 @@ func TestSidebarShellInset(t *testing.T) {
 	}
 }
 
-// TestSidebarShellTitleSlides slides the content's title with the
-// content, as the inset card's window controls and title bar follow it a
-// frame at a time, until it meets the toggle, where it stays, both ways:
-// the slide is laid out each frame, as the platform's layout animation
-// would cut short, the title jumping to its place.
+// TestSidebarShellTitleSlides slides the inset variant's title with the
+// content, as the card's window controls and title bar follow it a frame
+// at a time, until it meets the toggle, where it stays, both ways: the
+// slide is laid out each frame, as the platform's layout animation would
+// cut short, the title jumping to its place.
 func TestSidebarShellTitleSlides(t *testing.T) {
 	for _, c := range []struct {
 		e core.Environment
 		v SidebarShellVariant
-	}{{windowEnv, SidebarShellPlain}, {desktopEnv, SidebarShellPlain}, {windowEnv, SidebarShellInset}, {desktopEnv, SidebarShellInset}} {
+	}{{windowEnv, SidebarShellInset}, {desktopEnv, SidebarShellInset}} {
 		e := c.e
 		app, _ := shell(t, e, func(cx *core.Scope) core.Node {
 			o := core.NewSignal(cx, true)
@@ -370,6 +378,54 @@ func TestSidebarShellTitleSlides(t *testing.T) {
 		}
 		if got := title(); got != stop {
 			t.Fatalf("variant %d, title bar %v: title at %v once hidden again, want %v", c.v, e.TitleBar, got, stop)
+		}
+	}
+}
+
+// TestSidebarShellTitleGlides lets the platform glide the plain
+// variant's title between the content's start and its place after the
+// toggle, both ways: where it shows moves on every frame, and never over
+// the toggle.
+func TestSidebarShellTitleGlides(t *testing.T) {
+	for _, e := range []core.Environment{windowEnv, desktopEnv} {
+		var o *core.Signal[bool]
+		app, _ := shell(t, e, func(cx *core.Scope) core.Node {
+			o = core.NewSignal(cx, true)
+			return SidebarShell{TestID: "shell", ToggleLabel: "Toggle sidebar",
+				Open: o.Get, OnOpenChange: o.Set, Width: func() core.Points { return 240 },
+				Header:  []core.Node{core.Text{Content: "Inbox", TestID: "title"}},
+				Content: []core.Node{core.Text{Content: "Body"}}}
+		})
+		shown := func(selector string) core.Points {
+			top := app.Find("shell")
+			var out core.Points
+			for v := app.Find(selector); v != nil && v != top; v = v.Parent {
+				out += v.ShownFrame.Origin.X
+			}
+			return out
+		}
+		toggle := app.Find("role:button Toggle sidebar")
+		clear := shown("role:button Toggle sidebar") + toggle.Frame.Size.Width
+		open := shown("title")
+		for _, opening := range []bool{false, true} {
+			// Pressing would wait for the slide to rest.
+			app.Post(func() { o.Set(opening) })
+			from := shown("title")
+			for i := range 13 {
+				app.Advance(sidebarSlide / 13)
+				got := shown("title")
+				if got < clear {
+					t.Fatalf("title bar %v, opening %v, frame %d: title at %v, over the toggle ending at %v", e.TitleBar, opening, i, got, clear)
+				}
+				if i < 12 && got == from {
+					t.Fatalf("title bar %v, opening %v, frame %d: title stayed at %v", e.TitleBar, opening, i, got)
+				}
+				from = got
+			}
+			app.Advance(time.Second)
+		}
+		if got := shown("title"); got != open {
+			t.Fatalf("title bar %v: title at %v once shown again, want %v", e.TitleBar, got, open)
 		}
 	}
 }
@@ -884,11 +940,11 @@ func TestTabShellVerticalDrawnBar(t *testing.T) {
 					Selected:  sel.Get,
 					OnChange:  sel.Set,
 					Tabs: []ShellTab{
-						{Text: "Home", TestID: "home-sec", Content: func(cx *core.Scope) core.Node {
+						{Text: "Home", TestID: "tab-home", SectionTestID: "home-sec", Content: func(cx *core.Scope) core.Node {
 							cx.Effect(func() { sectionInsets = core.Insets(cx) })
 							return core.View{TestID: "body", Style: FillRest}
 						}},
-						{Text: "Search", Content: func(*core.Scope) core.Node { return core.View{} }},
+						{Text: "Search", TestID: "tab-search", Content: func(*core.Scope) core.Node { return core.View{} }},
 					},
 				}
 			})
@@ -1043,4 +1099,179 @@ func TestTabShellDrawnBadgeUpdatesItsAccessibleValue(t *testing.T) {
 	if got := app.Find("role:tab Inbox"); got != tab || got.Props.Value.Text != "" {
 		t.Fatalf("cleared badge kept accessible value %q", got.Props.Value.Text)
 	}
+}
+
+// TestTabShellButtonAndSectionTestID places ShellTab.TestID on the tab button (and system bar items) and ShellTab.SectionTestID on the section container.
+func TestTabShellButtonAndSectionTestID(t *testing.T) {
+	selected := 0
+	makeTabs := func(cx *core.Scope) core.Node {
+		sel := core.NewSignal(cx, 0)
+		return TabShell{
+			Label:    "Sections",
+			Selected: sel.Get,
+			OnChange: func(i int) { selected = i; sel.Set(i) },
+			Tabs: []ShellTab{
+				{Text: "Home", Icon: lucide.House, SystemIcon: "house", TestID: "tab-home", SectionTestID: "section-home",
+					Content: func(*core.Scope) core.Node { return core.Text{Content: "Home page"} }},
+				{Text: "Spaces", Icon: lucide.Layers, SystemIcon: "square.stack.3d.up", TestID: "tab-spaces", SectionTestID: "section-spaces",
+					Content: func(*core.Scope) core.Node { return core.Text{Content: "Spaces page"} }},
+			},
+		}
+	}
+
+	app, _ := shell(t, desktopEnv, makeTabs)
+	if home := app.Find("id:tab-home"); home.Props.Role != core.RoleTab || !home.Props.Selected {
+		t.Fatalf("tab-home role=%v selected=%v, want selected tab", home.Props.Role, home.Props.Selected)
+	}
+	if spaces := app.Find("id:tab-spaces"); spaces.Props.Role != core.RoleTab || spaces.Props.Selected {
+		t.Fatalf("tab-spaces role=%v selected=%v, want unselected tab", spaces.Props.Role, spaces.Props.Selected)
+	}
+	app.Find("id:section-home >> text:Home page")
+
+	app.Press("id:tab-spaces")
+	if selected != 1 {
+		t.Fatalf("selected = %d, want 1", selected)
+	}
+	if !app.Find("id:tab-spaces").Props.Selected || app.Find("id:tab-home").Props.Selected {
+		t.Fatal("tab selection state did not follow id:tab-spaces press")
+	}
+	app.Find("id:section-spaces >> text:Spaces page")
+	if app.Exists("id:section-home") {
+		t.Fatal("hidden section-home is still visible")
+	}
+
+	// System bars carry ShellTab.TestID on each item.
+	for _, env := range []core.Environment{phoneEnv, {OS: core.OSAndroid, Idiom: core.IdiomPhone}} {
+		t.Run(string(env.OS), func(t *testing.T) {
+			mobileApp, _ := shell(t, env, makeTabs)
+			bar := mobileApp.FindMounted("id:tab-bar")
+			if bar.Component != driver.TabBarComponent {
+				t.Fatalf("%s did not mount the system tab bar", env.OS)
+			}
+			items := bar.NativeProps["items"].([]any)
+			if items[0].(map[string]any)["testID"] != "tab-home" || items[1].(map[string]any)["testID"] != "tab-spaces" {
+				t.Fatalf("%s system bar item testIDs = %+v", env.OS, items)
+			}
+		})
+	}
+}
+
+// TestTabShellActionItem runs OnPress without changing Selected, exposes an accessibility button rather than a tab, supports ShellTabAccent, skips arrow-key tab roving, and falls back to the drawn bar on mobile targets.
+func TestTabShellActionItem(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  core.Environment
+		edge mobile.TabBarEdge
+	}{
+		{"desktop bottom", desktopEnv, mobile.TabBarBottom},
+		{"desktop leading", desktopEnv, mobile.TabBarLeading},
+		{"iOS fallback", core.Environment{OS: core.OSIOS, Idiom: core.IdiomPhone, SafeArea: core.Edges{Bottom: 34}}, mobile.TabBarBottom},
+		{"Android fallback", core.Environment{OS: core.OSAndroid, Idiom: core.IdiomPhone, SafeArea: core.Edges{Bottom: 34}}, mobile.TabBarBottom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected, changes, presses, quietPresses := 0, 0, 0, 0
+			var inset core.Points
+			var sectionInsets core.Edges
+			app, p := shell(t, tc.env, func(cx *core.Scope) core.Node {
+				sel := core.NewSignal(cx, 0)
+				return TabShell{
+					Label:    "Sections",
+					Edge:     tc.edge,
+					Selected: sel.Get,
+					OnChange: func(i int) { changes++; selected = i; sel.Set(i) },
+					Tabs: []ShellTab{
+						{Text: "Home", Icon: lucide.House, SystemIcon: "house", TestID: "tab-home", SectionTestID: "sec-home",
+							Content: func(cx *core.Scope) core.Node {
+								cx.Effect(func() {
+									inset = TabBarInset(cx)
+									sectionInsets = core.Insets(cx)
+								})
+								return core.Text{Content: "Home page"}
+							}},
+						{Icon: lucide.Plus, SystemIcon: "plus", Label: "Compose", Variant: ShellTabAccent, TestID: "tab-compose",
+							OnPress: func() { presses++ }},
+						{Text: "Quick", Icon: lucide.Sparkles, SystemIcon: "sparkles", TestID: "tab-quick",
+							OnPress: func() { quietPresses++ }},
+						{Text: "More", Icon: lucide.Menu, SystemIcon: "line.3.horizontal", TestID: "tab-more", SectionTestID: "sec-more",
+							Content: func(*core.Scope) core.Node { return core.Text{Content: "More page"} }},
+					},
+				}
+			})
+
+			// Presence of an action item always uses the drawn bar, so mobile targets fall back cleanly and clear their edge's safe area.
+			if bar := app.FindMounted("id:tab-bar"); bar.Component != "" {
+				t.Fatalf("mounted native component %q despite action item", bar.Component)
+			}
+			app.Find("role:tablist Sections")
+			if inset != 0 {
+				t.Fatalf("TabBarInset = %v, want 0 on drawn fallback", inset)
+			}
+			if tc.env.SafeArea.Bottom > 0 && sectionInsets.Bottom != 0 {
+				t.Fatalf("section bottom safe area = %v, want 0 above drawn bar", sectionInsets.Bottom)
+			}
+
+			compose := app.Find("id:tab-compose")
+			if compose.Props.Role != core.RoleButton || compose.Props.Label != "Compose" || compose.Props.Selected {
+				t.Fatalf("compose button role=%v label=%q selected=%v", compose.Props.Role, compose.Props.Label, compose.Props.Selected)
+			}
+			if compose.Style.Background != p.Accent {
+				t.Fatalf("ShellTabAccent background = %x, want accent %x", compose.Style.Background, p.Accent)
+			}
+			// Icon-only action renders only the icon, without an empty caption text node.
+			if len(compose.Children) != 1 || compose.Children[0].Kind == nsgotest.KindText {
+				t.Fatalf("icon-only action children = %d (kind %v), want single icon child", len(compose.Children), compose.Children[0].Kind)
+			}
+			quick := app.Find("id:tab-quick")
+			if quick.Props.Role != core.RoleButton || quick.Style.Background != 0 || quick.Props.Selected {
+				t.Fatalf("default action role=%v bg=%x selected=%v", quick.Props.Role, quick.Style.Background, quick.Props.Selected)
+			}
+
+			app.Press("id:tab-compose")
+			if presses != 1 || changes != 0 || selected != 0 || !app.Find("id:tab-home").Props.Selected || app.Find("id:tab-compose").Props.Selected {
+				t.Fatalf("after accent action: presses=%d changes=%d selected=%d", presses, changes, selected)
+			}
+			app.Press("id:tab-quick")
+			if quietPresses != 1 || changes != 0 || selected != 0 {
+				t.Fatalf("after default action: quietPresses=%d changes=%d selected=%d", quietPresses, changes, selected)
+			}
+
+			// Selecting a section after action items passes its Tabs index and shows its section.
+			app.Press("id:tab-more")
+			if selected != 3 || changes != 1 || !app.Find("id:tab-more").Props.Selected || app.Find("id:tab-home").Props.Selected {
+				t.Fatalf("after selecting More: selected=%d changes=%d", selected, changes)
+			}
+			app.Find("id:sec-more >> text:More page")
+
+			// Pressing the action button keeps More selected.
+			app.Press("role:button Compose")
+			if presses != 2 || selected != 3 || !app.Find("id:tab-more").Props.Selected {
+				t.Fatalf("after second action press: presses=%d selected=%d", presses, selected)
+			}
+
+			// Keyboard arrow roving moves between selectable tabs without triggering action buttons.
+			if tc.env.Idiom == core.IdiomDesktop {
+				app.Focus("id:tab-more")
+				app.Key("right")
+				if selected != 0 || presses != 2 || quietPresses != 1 {
+					t.Fatalf("arrow roving selected=%d presses=%d quietPresses=%d, want Home without triggering actions", selected, presses, quietPresses)
+				}
+			}
+		})
+	}
+}
+
+// TestTabShellDefaultSelectionSkipsLeadingAction selects the first section tab when Selected is nil and Tabs begins with an action item.
+func TestTabShellDefaultSelectionSkipsLeadingAction(t *testing.T) {
+	app, _ := shell(t, desktopEnv, func(cx *core.Scope) core.Node {
+		return TabShell{
+			Tabs: []ShellTab{
+				{Icon: lucide.Plus, Label: "Add", TestID: "tab-add", OnPress: func() {}},
+				{Text: "Home", TestID: "tab-home", Content: func(*core.Scope) core.Node { return core.Text{Content: "Home page"} }},
+			},
+		}
+	})
+	if app.Find("id:tab-add").Props.Selected || !app.Find("id:tab-home").Props.Selected {
+		t.Fatal("default selection did not skip leading action item")
+	}
+	app.Find("text:Home page")
 }

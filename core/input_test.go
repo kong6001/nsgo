@@ -39,7 +39,7 @@ func TestInputConfigCarriesProps(t *testing.T) {
 	var c *driver.InputConfig
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemInput {
-			c = it.Input
+			c = it.Input()
 		}
 	}
 	if c == nil {
@@ -79,7 +79,7 @@ func TestInputTakesItsThemesColors(t *testing.T) {
 		out := map[NodeID]*driver.InputConfig{}
 		for _, it := range b.Items {
 			if it.Kind == driver.ItemInput {
-				out[it.ID] = it.Input
+				out[it.ID] = it.Input()
 			}
 		}
 		return out
@@ -317,7 +317,7 @@ func TestInputPlaceholderFollowsItsSignal(t *testing.T) {
 	sent := func(b *driver.MountBatch) string {
 		for _, it := range b.Items {
 			if it.Kind == driver.ItemInput {
-				return it.Input.Placeholder
+				return it.Input().Placeholder
 			}
 		}
 		return ""
@@ -347,7 +347,7 @@ func TestInputLanguageInheritsAndUpdates(t *testing.T) {
 		out := map[NodeID]string{}
 		for _, it := range b.Items {
 			if it.Kind == driver.ItemInput {
-				out[it.ID] = it.Input.Style.Font.Language
+				out[it.ID] = it.Input().Style.Font.Language
 			}
 		}
 		return out
@@ -374,5 +374,28 @@ func TestInputLanguageInheritsAndUpdates(t *testing.T) {
 	}
 	if _, ok := got[h.find("inherited").id]; ok {
 		t.Errorf("inherited input unexpectedly re-sent when app locale changed")
+	}
+}
+
+func TestInputTextCommandDispatch(t *testing.T) {
+	var cmds []string
+	h := newHost(t, Size{Width: 300, Height: 200}, func(*Scope) Node {
+		return Input{TestID: "sink", OnTextCommand: func(cmd string) { cmds = append(cmds, cmd) }}
+	})
+	b := h.commit()
+	sink := h.find("sink")
+	var gotCfg *driver.InputConfig
+	for _, it := range b.Items {
+		if it.Kind == driver.ItemInput && it.ID == sink.id {
+			gotCfg = it.Input()
+		}
+	}
+	if gotCfg == nil || !gotCfg.ReportTextCommands {
+		t.Fatalf("InputConfig.ReportTextCommands = false, want true (%+v)", gotCfg)
+	}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventTextCommand, ID: sink.id, Text: "moveToBeginningOfParagraph:"})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventTextCommand, ID: sink.id, Text: "deleteToEndOfParagraph:"})
+	if len(cmds) != 2 || cmds[0] != "moveToBeginningOfParagraph:" || cmds[1] != "deleteToEndOfParagraph:" {
+		t.Fatalf("cmds = %v, want [moveToBeginningOfParagraph: deleteToEndOfParagraph:]", cmds)
 	}
 }

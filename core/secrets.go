@@ -37,7 +37,7 @@ const (
 type Secrets struct {
 	// Service names the items with the account: kSecAttrService on Apple platforms, the first part of the generic credential's target "Service/Account" on Windows, the service attribute on Linux. Scope.Secrets sets it to the app's ID (App().ID), else its executable's name.
 	Service string
-	// AccessGroup is the keychain access group of the items on Apple platforms, "" for the app's default. On macOS one keeps the items in the data protection keychain rather than the login keychain, which needs a signed app whose keychain-access-groups entitlement lists the group.
+	// AccessGroup is the keychain access group of the items on Apple platforms, "" for the app's default (the login keychain on macOS; the bundle's explicit application-identifier on iOS, tvOS and watchOS). On macOS setting one keeps the items in the data protection keychain rather than the login keychain, which needs a signed app whose keychain-access-groups entitlement lists the group.
 	AccessGroup string
 	// Accessible is when iOS, tvOS and watchOS, and macOS's data protection keychain (AccessGroup), let the app read an item it writes; macOS's login keychain ignores it, as other platforms do.
 	Accessible SecretAccessible
@@ -52,7 +52,7 @@ type Secrets struct {
 // secretsKey is where ProvideSecrets keeps an owner's partition.
 type secretsKey struct{}
 
-// ProvideSecrets gives the current owner and what it owns a partition of the app's secrets, name's: their Secrets keep their items under a service of their own, the app's own Service and the partition's name, and cannot name another service or access group. A host app gives code it did not write a partition of its own this way (tsx.View), as ProvideStorage does its storage.
+// ProvideSecrets gives the current owner and what it owns a partition of the app's secrets, name's: their Secrets keep their items under a service of their own, the app's own Service and the partition's name, and cannot name another service or access group. A host app gives code it did not write a partition of its own this way, as ProvideStorage does its storage.
 func (cx *Scope) ProvideSecrets(name string) {
 	o := cx.current()
 	if o.values == nil {

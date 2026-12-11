@@ -16,9 +16,23 @@ import (
 )
 
 var (
-	lineCaps  = map[driver.LineCap]string{driver.CapButt: "butt", driver.CapRound: "round", driver.CapSquare: "square"}
-	lineJoins = map[driver.LineJoin]string{driver.JoinMiter: "miter", driver.JoinRound: "round", driver.JoinBevel: "bevel"}
+	lineCaps         = map[driver.LineCap]string{driver.CapButt: "butt", driver.CapRound: "round", driver.CapSquare: "square"}
+	lineJoins        = map[driver.LineJoin]string{driver.JoinMiter: "miter", driver.JoinRound: "round", driver.JoinBevel: "bevel"}
+	canvasImageOp    driver.Service[func(*Player, *driver.DrawOp)]
+	canvasAtlasOp    driver.Service[func(*Player, *driver.DrawOp)]
+	canvasVerticesOp driver.Service[func(*Player, *driver.DrawOp)]
 )
+
+// EnableImages links DrawImage and DrawAtlas canvas image playback.
+func EnableImages() {
+	canvasImageOp.Enable((*Player).image)
+	canvasAtlasOp.Enable((*Player).atlas)
+}
+
+// EnableVertices links DrawVertices triangle-mesh rasterization (canvasmesh).
+func EnableVertices() {
+	canvasVerticesOp.Enable((*Player).vertices)
+}
 
 // Player plays a drawing into a 2D context, which draws as NSGo's: the
 // context already does what the ops say, so most map one to one.
@@ -54,6 +68,7 @@ type Player struct {
 	widths                 []float64
 	tintSource, tintCanvas js.Value
 	tintColor              driver.Color
+	tintColorSpace         driver.ImageColorSpace
 }
 
 // NewPlayer returns a player into ctx, whose canvas has ratio pixels per
@@ -188,15 +203,21 @@ func (p *Player) Play(op *driver.DrawOp) {
 		ctx.Call("clearRect", f(op.X), f(op.Y), f(op.W), f(op.H))
 	case driver.DrawImage:
 		if !p.shaded(op) {
-			p.image(op)
+			if draw, ok := canvasImageOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawVertices:
 		if !p.shaded(op) {
-			p.vertices(op)
+			if draw, ok := canvasVerticesOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawAtlas:
 		if !p.shaded(op) {
-			p.atlas(op)
+			if draw, ok := canvasAtlasOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawShader:
 		p.shaded(op)
@@ -319,8 +340,10 @@ func (p *Player) image(op *driver.DrawOp) {
 	if imgSrc == nil {
 		return
 	}
+	effSrc := *imgSrc
+	effSrc.ColorSpace = p.Drawing.ImageColorSpace(op)
 	tinted := op.Tinted && op.Color != 0xffffffff
-	img, density, ok := p.Image(*imgSrc, tinted)
+	img, density, ok := p.Image(effSrc, tinted)
 	if !ok {
 		return
 	}
@@ -335,7 +358,7 @@ func (p *Player) image(op *driver.DrawOp) {
 		return
 	}
 	if tinted {
-		img = p.tintedImage(img, int(nw), int(nh), op.Color)
+		img = p.tintedImage(img, int(nw), int(nh), op.Color, effSrc.ColorSpace)
 		if !img.Truthy() {
 			return
 		}
@@ -355,8 +378,8 @@ func (p *Player) image(op *driver.DrawOp) {
 
 // tintedImage multiplies source pixels in their own canvas, then draws
 // through the player's current transform, clip and composition state.
-func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color) (canvas js.Value) {
-	if p.tintCanvas.Truthy() && p.tintSource.Equal(img) && p.tintColor == tint {
+func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color, cs driver.ImageColorSpace) (canvas js.Value) {
+	if p.tintCanvas.Truthy() && p.tintSource.Equal(img) && p.tintColor == tint && p.tintColorSpace == cs {
 		return p.tintCanvas
 	}
 	// A browser raises a JS exception if a source denies pixel access.
@@ -369,7 +392,14 @@ func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color) (canvas 
 		}
 	}()
 	scratch := p.NewCanvas(w, h)
-	ctx := scratch.Call("getContext", "2d", map[string]any{"willReadFrequently": true})
+	opts := map[string]any{"willReadFrequently": true}
+	if cs == driver.ImageColorSpaceDisplayP3 {
+		opts["colorSpace"] = "display-p3"
+	}
+	ctx := scratch.Call("getContext", "2d", opts)
+	if !ctx.Truthy() && cs == driver.ImageColorSpaceDisplayP3 {
+		ctx = scratch.Call("getContext", "2d", map[string]any{"willReadFrequently": true})
+	}
 	if !ctx.Truthy() || ctx.Get("getImageData").Type() != js.TypeFunction || ctx.Get("putImageData").Type() != js.TypeFunction {
 		return js.Undefined()
 	}
@@ -381,7 +411,7 @@ func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color) (canvas 
 	driver.TintImagePixels(pixels, pixels, tint, false, false)
 	js.CopyBytesToJS(buf, pixels)
 	ctx.Call("putImageData", data, 0, 0)
-	p.tintSource, p.tintCanvas, p.tintColor = img, scratch, tint
+	p.tintSource, p.tintCanvas, p.tintColor, p.tintColorSpace = img, scratch, tint, cs
 	return scratch
 }
 

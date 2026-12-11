@@ -130,6 +130,7 @@ func (a *App) syncGPUViews(configured []*View, resized []*View) {
 					FramesInFlight:    driver.NormalizeFramesInFlight(st.cfg.FramesInFlight),
 					Limits:            driver.DefaultSoftwareGPULimits(),
 					Features:          a.gpuFeatures(),
+					Adapter:           driver.GPUAdapterInfo{API: driver.GPUAPISoftware, Vendor: "nsgo", Architecture: "software", Description: "NSGo Software Renderer"},
 				},
 			})
 		}
@@ -191,6 +192,8 @@ func (a *App) submitGPU(frame driver.GPUFrame) {
 			case driver.GPUCmdDrawInstanced, driver.GPUCmdDrawIndexedInstanced:
 				draws++
 				instances += uint64(c.U1)
+			case driver.GPUCmdDrawIndirect, driver.GPUCmdDrawIndexedIndirect:
+				draws++
 			case driver.GPUCmdDispatch, driver.GPUCmdDispatchIndirect:
 				dispatches++
 			}
@@ -249,6 +252,24 @@ func (a *App) submitGPU(frame driver.GPUFrame) {
 				ReadbackID: rb.ID,
 				Pixels:     rb.Pixels,
 				Message:    rb.Err,
+			},
+		})
+	}
+	for _, ts := range st.soft.LastTextureSources() {
+		model.postTo(model.tree, driver.Event{
+			Kind: driver.EventGPU,
+			ID:   frame.ViewID,
+			Data: &driver.GPUEvent{
+				Kind:       driver.GPUEventTextureSource,
+				Generation: st.generation,
+				RequestID:  ts.RequestID,
+				TextureID:  ts.TextureID,
+				Width:      int(ts.Width),
+				Height:     int(ts.Height),
+				MipLevels:  ts.MipLevels,
+				ErrorCode:  ts.ErrorCode,
+				ImageError: ts.ImageError,
+				Message:    ts.Message,
 			},
 		})
 	}
@@ -389,6 +410,7 @@ func (a *App) RestoreGPUDevice(selector string) {
 			FramesInFlight:    driver.NormalizeFramesInFlight(st.cfg.FramesInFlight),
 			Limits:            driver.DefaultSoftwareGPULimits(),
 			Features:          a.gpuFeatures(),
+			Adapter:           driver.GPUAdapterInfo{API: driver.GPUAPISoftware, Vendor: "nsgo", Architecture: "software", Description: "NSGo Software Renderer"},
 		},
 	})
 	a.Settle()

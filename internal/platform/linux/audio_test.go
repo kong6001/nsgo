@@ -599,6 +599,45 @@ looped:
 	}
 }
 
+// A playing player sought to or past its end ends once, as GStreamer's EOS can come in the same pass as the seek's async-done; one sought before its end plays on to it.
+func TestLinuxAudioPlayerSeeksToItsEnd(t *testing.T) {
+	_, cx := audioTestWindow(t)
+	const length = 1200 * time.Millisecond
+	for _, to := range []time.Duration{length, length + time.Second, length / 2} {
+		played, ended, paused := make(chan error, 1), make(chan struct{}, 4), make(chan struct{}, 4)
+		var p *core.AudioPlayer
+		cx.Post(func() {
+			p = cx.NewAudioPlayer(core.AudioSource{Data: audioTestWAV(length)}, core.AudioPlayerOptions{
+				OnEnd: func() { ended <- struct{}{} },
+				OnProgress: func(time.Duration, time.Duration) {
+					if p.State() == core.AudioPlayerPaused {
+						paused <- struct{}{}
+					}
+				},
+			})
+			p.SetVolume(0.01)
+			p.Play(func(err error) { played <- err })
+		})
+		if err := awaitAudio(t, played); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		cx.Post(func() { p.Seek(to) })
+		select {
+		case <-ended:
+		case <-paused:
+			t.Fatalf("seek to %v: the player paused rather than ended", to)
+		case <-time.After(length + 2*time.Second):
+			t.Fatalf("seek to %v: the player did not end", to)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if len(ended) != 0 || len(paused) != 0 {
+			t.Fatalf("seek to %v: %d more ends and %d pauses", to, len(ended), len(paused))
+		}
+		cx.Post(p.Close)
+	}
+}
+
 // A player closed while its seek runs keeps its stream until the seek ends: freed at once, GStreamer's streaming thread may still hold the pipeline's locks and abort the process.
 func TestLinuxAudioPlayerClosesWhileSeeking(t *testing.T) {
 	w, cx := audioTestWindow(t)
@@ -1208,5 +1247,108 @@ func TestLinuxAudioTrackDecoderDrainsItsBus(t *testing.T) {
 		kind := (*gstMessageHeader)(cPointer(message)).kind
 		gstMiniObjectUnref(message)
 		t.Fatalf("the decoder left a message of type %#x on its bus", kind)
+	}
+}
+
+func TestLinuxAudioMixerPauseResumeAndMono(t *testing.T) {
+	w, _ := audioTestWindow(t)
+	var mixer *soundMixer
+	var sink uintptr
+	ended := make(chan uint32, 16)
+	w.onLoop(t, func() {
+		mixer = soundMixerTo("appsink name=output max-buffers=4 drop=true")
+		if mixer != nil {
+			mixer.ended = func(_, playback uint32) { ended <- playback }
+			sink = gstBinGetByName(mixer.pipeline, cstr("output"))
+		}
+	})
+	if mixer == nil || sink == 0 {
+		t.Fatal("the native mixer did not open its test output")
+	}
+	defer w.onLoop(t, func() { gstObjectUnref(sink); mixer.close() })
+
+	// Left-only stereo PCM (L=0.5, R=0.0) panned fully left must measure equal in both channels with mono on.
+	pcm := make([]byte, soundRate*soundFrameBytes/2) // 500ms
+	for at := 0; at < len(pcm); at += soundFrameBytes {
+		binary.LittleEndian.PutUint32(pcm[at:], math.Float32bits(0.5))
+	}
+	w.onLoop(t, func() {
+		mixer.setMono(true)
+		mixer.play(soundPlayback{id: 1, playback: 1, pcm: pcm, volume: 1, rate: 1, pan: -1})
+	})
+	heardMono := false
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		w.onLoop(t, func() {
+			mixer.sweep(time.Now(), 0)
+			mixer.startPending()
+			mixer.feed(time.Now())
+		})
+		sample := gstAppSinkTryPullSample(sink, uint64(20*time.Millisecond))
+		if sample == 0 {
+			continue
+		}
+		b := gstSampleGetBuffer(sample)
+		var data [8]byte
+		copied := gstBufferExtract(b, 0, unsafe.Pointer(&data[0]), 8)
+		gstMiniObjectUnref(sample)
+		l := math.Float32frombits(binary.LittleEndian.Uint32(data[:4]))
+		r := math.Float32frombits(binary.LittleEndian.Uint32(data[4:]))
+		if copied == 8 && l > 0.1 && math.Abs(float64(l-r)) < 0.01 {
+			heardMono = true
+			break
+		}
+	}
+	if !heardMono {
+		t.Fatal("mono mixer did not output equal left and right samples for a left-only panned sound")
+	}
+
+	// Pause a 500ms voice, hold past its duration, verify it did not end, then resume and wait for end.
+	longPCM := make([]byte, soundRate*soundFrameBytes/2)
+	for at := 0; at < len(longPCM); at += soundFrameBytes {
+		binary.LittleEndian.PutUint32(longPCM[at:], math.Float32bits(0.25))
+		binary.LittleEndian.PutUint32(longPCM[at+4:], math.Float32bits(0.25))
+	}
+	w.onLoop(t, func() {
+		mixer.play(soundPlayback{id: 2, playback: 10, pcm: longPCM, volume: 1, rate: 1})
+		mixer.startPending()
+		mixer.control(2, &driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 10})
+	})
+	for deadline := time.Now().Add(700 * time.Millisecond); time.Now().Before(deadline); {
+		w.onLoop(t, func() {
+			mixer.sweep(time.Now(), 0)
+			mixer.feed(time.Now())
+		})
+		select {
+		case pb := <-ended:
+			if pb == 10 {
+				t.Fatal("paused Linux voice ended while paused")
+			}
+		default:
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	w.onLoop(t, func() {
+		mixer.control(2, &driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: 10})
+	})
+	resumedEnded := false
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		w.onLoop(t, func() {
+			mixer.sweep(time.Now(), 0)
+			mixer.feed(time.Now())
+		})
+		select {
+		case pb := <-ended:
+			if pb == 10 {
+				resumedEnded = true
+			}
+		default:
+		}
+		if resumedEnded {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !resumedEnded {
+		t.Fatal("resumed Linux voice did not finish")
 	}
 }

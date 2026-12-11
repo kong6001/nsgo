@@ -1,3 +1,5 @@
+//go:build !nsgo_noimagedecode
+
 // Package imagedecode decodes image bytes into premultiplied pixels for
 // the backends that decode images themselves: PNG, JPEG, GIF and WebP,
 // animated GIF and WebP with every frame composited, and SVG drawn by a
@@ -17,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
@@ -27,28 +30,29 @@ import (
 	"golang.org/x/image/webp"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/svgdecode"
 )
 
 // Bounds on what decoding one image takes, NSH's where it has them.
 const (
 	// MaxBytes is the largest SVG document read, in bytes, an .svgz once
 	// inflated.
-	MaxBytes = 16 << 20
+	MaxBytes = svgdecode.MaxBytes
 	// MaxSide is the longest side of an SVG raster, in pixels.
-	MaxSide = 8192
+	MaxSide = svgdecode.MaxSide
 	// MaxPixels is the most pixels of an SVG raster or an animation's
 	// canvas: a full-screen image on a 5K display fits. An SVG asked for
 	// larger is drawn smaller, keeping its aspect ratio.
-	MaxPixels = 1 << 24
+	MaxPixels = svgdecode.MaxPixels
 	// MaxBitmapPixels is the most pixels of a still bitmap: a
 	// 48-megapixel photo fits. Larger ones are refused.
 	MaxBitmapPixels = 1 << 26
 	// Oversample is how many pixels per point Decode draws an SVG at
 	// when Options asks for no size.
-	Oversample = 4
+	Oversample = svgdecode.Oversample
 	// MaxOversampledSide is the longest side of an oversampled SVG, in
 	// pixels.
-	MaxOversampledSide = 2048
+	MaxOversampledSide = svgdecode.MaxOversampledSide
 	// MaxFrames is the most frames of an animation decoded; longer ones
 	// stop at the last of them.
 	MaxFrames = 600
@@ -62,10 +66,10 @@ var (
 	ErrFormat = errors.New("imagedecode: unknown image format")
 	// ErrTooLarge is returned for an SVG document over MaxBytes or a
 	// bitmap over MaxBitmapPixels (an animation's canvas over MaxPixels).
-	ErrTooLarge = errors.New("imagedecode: image too large")
+	ErrTooLarge = svgdecode.ErrTooLarge
 	// ErrTooComplex is returned for an SVG whose drawing takes more work
 	// than a document may ask for.
-	ErrTooComplex = errors.New("imagedecode: SVG too complex to draw")
+	ErrTooComplex = svgdecode.ErrTooComplex
 )
 
 // Format is an image file format.
@@ -78,6 +82,7 @@ const (
 	GIF
 	WebP
 	SVG
+	KTX2
 )
 
 func (f Format) String() string {
@@ -92,6 +97,8 @@ func (f Format) String() string {
 		return "WebP"
 	case SVG:
 		return "SVG"
+	case KTX2:
+		return "KTX2"
 	}
 	return "unknown"
 }
@@ -110,6 +117,8 @@ const (
 // draws an SVG oversampled.
 type Options struct {
 	Layout Layout
+	// Straight, when true, preserves unpremultiplied (straight) RGB and alpha channels instead of premultiplying RGB by alpha.
+	Straight bool
 	// Cover, when positive, draws an SVG with its shorter side Cover
 	// pixels long: given a view's longer side in pixels, the raster is
 	// never enlarged however the view fits it (NSH's
@@ -163,6 +172,8 @@ func Sniff(data []byte) Format {
 		return GIF
 	case len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && string(data[8:12]) == "WEBP":
 		return WebP
+	case driver.IsKTX2(data):
+		return KTX2
 	case sniffSVG(data):
 		return SVG
 	}
@@ -178,14 +189,31 @@ func Decode(data []byte, opts Options) (img *Image, err error) {
 	}()
 	format := Sniff(data)
 	switch format {
-	case PNG, JPEG:
-		img, err = decodeStill(data, format)
+	case PNG:
+		img, err = decodePNG(data, opts.Straight)
+	case JPEG:
+		img, err = decodeStill(data, format, opts.Straight)
 	case GIF:
 		img, err = decodeGIF(data)
+		if err == nil && opts.Straight {
+			unpremultiplyFrames(img.Frames)
+		}
 	case WebP:
-		img, err = decodeWebP(data)
+		img, err = decodeWebP(data, opts.Straight)
+	case KTX2:
+		var comp *driver.CompressedImage
+		comp, err = driver.ParseKTX2(data)
+		if err == nil {
+			img, err = FromCompressed(comp, RGBA)
+			if err == nil && opts.Straight {
+				unpremultiplyFrames(img.Frames)
+			}
+		}
 	case SVG:
 		img, err = decodeSVG(data, opts)
+		if err == nil && opts.Straight {
+			unpremultiplyFrames(img.Frames)
+		}
 	default:
 		return nil, ErrFormat
 	}
@@ -220,6 +248,8 @@ func Size(data []byte) (size driver.Size, err error) {
 		cfg, err = gif.DecodeConfig(bytes.NewReader(data))
 	case WebP:
 		cfg, err = webp.DecodeConfig(bytes.NewReader(data))
+	case KTX2:
+		return driver.KTX2Size(data)
 	case SVG:
 		s, err := SVGSize(data)
 		if err != nil {
@@ -237,7 +267,7 @@ func Size(data []byte) (size driver.Size, err error) {
 }
 
 // decodeStill decodes a PNG or a JPEG.
-func decodeStill(data []byte, format Format) (*Image, error) {
+func decodeStill(data []byte, format Format, straight bool) (*Image, error) {
 	decodeConfig, decode := png.DecodeConfig, png.Decode
 	if format == JPEG {
 		decodeConfig, decode = jpeg.DecodeConfig, jpeg.Decode
@@ -253,7 +283,7 @@ func decodeStill(data []byte, format Format) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	return still(m), nil
+	return still(m, straight), nil
 }
 
 // checkBitmap refuses a bitmap without pixels or over MaxBitmapPixels.
@@ -268,14 +298,73 @@ func checkBitmap(w, h int) error {
 }
 
 // still makes a one-frame Image of m.
-func still(m image.Image) *Image {
-	rgba := premultiplied(m)
-	w, h := rgba.Rect.Dx(), rgba.Rect.Dy()
+func still(m image.Image, straight bool) *Image {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	var pix []byte
+	if straight {
+		pix = straightRGBA(m)
+	} else {
+		pix = premultiplied(m).Pix
+	}
 	return &Image{
 		Width:  w,
 		Height: h,
 		Size:   driver.Size{Width: driver.Points(w), Height: driver.Points(h)},
-		Frames: []Frame{{Pix: rgba.Pix}},
+		Frames: []Frame{{Pix: pix}},
+	}
+}
+
+func straightRGBA(m image.Image) []byte {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := make([]byte, w*h*4)
+	switch img := m.(type) {
+	case *image.NRGBA:
+		row := w * 4
+		for y := range h {
+			off := img.PixOffset(b.Min.X, b.Min.Y+y)
+			copy(out[y*row:(y+1)*row], img.Pix[off:off+row])
+		}
+		return out
+	case *image.NRGBA64:
+		for y := range h {
+			for x := range w {
+				off := img.PixOffset(b.Min.X+x, b.Min.Y+y)
+				di := (y*w + x) * 4
+				out[di+0] = img.Pix[off+0]
+				out[di+1] = img.Pix[off+2]
+				out[di+2] = img.Pix[off+4]
+				out[di+3] = img.Pix[off+6]
+			}
+		}
+		return out
+	default:
+		for y := range h {
+			for x := range w {
+				c := color.NRGBAModel.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+				di := (y*w + x) * 4
+				out[di+0] = c.R
+				out[di+1] = c.G
+				out[di+2] = c.B
+				out[di+3] = c.A
+			}
+		}
+		return out
+	}
+}
+
+func unpremultiplyFrames(frames []Frame) {
+	for _, f := range frames {
+		pix := f.Pix
+		for i := 0; i+3 < len(pix); i += 4 {
+			a := pix[i+3]
+			if a > 0 && a < 255 {
+				pix[i+0] = uint8(min((uint32(pix[i+0])*255+uint32(a)/2)/uint32(a), 255))
+				pix[i+1] = uint8(min((uint32(pix[i+1])*255+uint32(a)/2)/uint32(a), 255))
+				pix[i+2] = uint8(min((uint32(pix[i+2])*255+uint32(a)/2)/uint32(a), 255))
+			}
+		}
 	}
 }
 
@@ -292,11 +381,7 @@ func premultiplied(m image.Image) *image.RGBA {
 }
 
 // swapRB turns RGBA pixels into BGRA ones, or back.
-func swapRB(pix []byte) {
-	for i := 0; i+3 < len(pix); i += 4 {
-		pix[i], pix[i+2] = pix[i+2], pix[i]
-	}
-}
+func swapRB(pix []byte) { svgdecode.SwapRB(pix) }
 
 // frameDelay returns how long a frame of an animation shows, as browsers
 // time them.

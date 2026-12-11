@@ -1,8 +1,10 @@
 package richeditor
 
 import (
+	"sort"
+	"strings"
 	"time"
-	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -35,16 +37,19 @@ func (v *rv) sinkView() core.Node {
 	return core.Input{Ref: v.sinkRef, Label: v.p.Label, AutoFocus: v.p.AutoFocus, Value: v.sink.Get, HideCaret: true,
 		PasteBehavior: core.PasteReport, SubmitBehavior: core.SubmitBehaviorSubmit,
 		ReadonlyFunc: func() bool { v.rev.Get(); return !v.s.Editable() },
-		OnPaste:      v.pasted, OnEditAction: v.editAction, OnChange: v.sinkChanged,
+		OnPaste:      v.pasted, OnEditAction: v.editAction, OnTextCommand: v.textCommand, OnChange: v.sinkChanged,
 		OnSubmit: func(string) {
-			v.clearSink()
 			v.s.HandleKey("Enter")
 		},
+		// A Backspace at the sink's start deletes nothing there: the
+		// document takes it, joining or lifting the block.
 		OnKeyPress: func(key string) {
-			if key == "Backspace" && v.sink.GetUntracked() == "" {
+			if key == "Backspace" && v.composing.GetUntracked() == "" && v.sinkSel == (core.TextRange{}) {
 				v.s.HandleKey("Backspace")
 			}
 		},
+		OnSelectionChange: v.sinkMoved,
+		OnCaretDrag:       v.caretDragged,
 		OnCompositionChange: func(c core.Composition) {
 			if c.Composing {
 				v.setComposing(c.Text)
@@ -55,6 +60,7 @@ func (v *rv) sinkView() core.Node {
 		},
 		OnFocus: func() {
 			v.focused.Set(true)
+			v.syncSink()
 			if v.p.OnFocus != nil {
 				v.p.OnFocus()
 			}
@@ -62,6 +68,7 @@ func (v *rv) sinkView() core.Node {
 		OnBlur: func() {
 			v.focused.Set(false)
 			v.closeEditMenu()
+			v.clearSink()
 			if v.p.OnBlur != nil {
 				v.p.OnBlur()
 			}
@@ -71,8 +78,12 @@ func (v *rv) sinkView() core.Node {
 			v.geo.Get()
 			r, _ := v.CoordsAtPos(v.s.State().Selection.Head())
 			y := core.Points(r.Y) - v.scrollY.Get()
+			caret := v.looks.Get().Caret.Background
+			if caret == core.CurrentColor || caret&0xff == 0 {
+				caret = 0
+			}
 			return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(r.X)), Top: core.Pt(max(y, 0)), Width: core.Pt(1), Height: core.Pt(core.Points(max(r.Height, 1))),
-				Color: clear, Background: clear, SelectionColor: clear, Padding: core.Edges{}, BorderWidth: 0}
+				Color: clear, Background: clear, SelectionColor: clear, CaretColor: caret, Padding: core.Edges{}, BorderWidth: 0}
 		}}
 }
 
@@ -93,11 +104,14 @@ func (v *rv) pasted(p core.PasteEvent) {
 }
 
 func (v *rv) setComposing(text string) {
-	if v.composing.GetUntracked() == "" && text != "" {
+	starts := v.composing.GetUntracked() == "" && text != ""
+	// Composing first: the sink keeps what the input method composes in
+	// through the block a gap cursor opens.
+	v.composing.Set(text)
+	if starts {
 		v.compID++
 		v.s.OpenGap()
 	}
-	v.composing.Set(text)
 	if b := v.textblockAt(v.s.State().Selection.From()); b != nil {
 		v.buildText(b)
 	}
@@ -110,37 +124,208 @@ func (v *rv) sinkChanged(text string) {
 	}
 }
 
-// flushSink turns what the sink holds beyond what it held into typing: the
-// commit of a composition is one transaction, tagged for the history.
+// flushSink turns how the sink's text differs from what it held into
+// typing: the commit of a composition is one transaction, tagged for the
+// history. The change is the span between the texts' common start, which
+// goes no further than the caret was, and their common end.
+// Avoid resetting the sink mid-stream: programmatic replacement on a focused
+// native input (e.g. UIKit inputDelegate textWillChange:/replaceRange:) aborts
+// active iOS/iPadOS voice dictation and drops predictive-text revision context.
+// The sink is set again only when the document stops matching it: the caret
+// moving to another textblock, or a change that leaves the block's text
+// other than the sink's.
 func (v *rv) flushSink(composed bool) {
+	v.flushing, v.dirty = true, false
 	text, held := v.sink.GetUntracked(), v.typed
-	common := 0
-	for common < len(held) && common < len(text) && held[common] == text[common] {
-		common++
+	limit := min(len(held), len(text), byteAt(held, v.sinkSel.Start))
+	start := 0
+	for start < limit && held[start] == text[start] {
+		start++
 	}
-	for common > 0 && common < len(held) && !utf8.RuneStart(held[common]) {
-		common--
+	for start > 0 && start < len(held) && !utf8.RuneStart(held[start]) {
+		start--
 	}
-	for range utf8.RuneCountInString(held[common:]) {
-		v.s.HandleKey("Backspace")
+	end := 0
+	for end < min(len(held), len(text))-start && held[len(held)-1-end] == text[len(text)-1-end] {
+		end++
 	}
-	if added := text[common:]; added != "" && v.s.Editable() {
+	for end > 0 && !utf8.RuneStart(held[len(held)-end]) {
+		end--
+	}
+	removed, added := held[start:len(held)-end], text[start:len(text)-end]
+	st := v.s.State()
+	sel := st.Selection
+	mapped := v.held && st.Doc == v.sinkDoc && held == v.sinkText
+	from, to := 0, 0
+	if mapped {
+		from, to = v.sinkPos(utf16Len(held[:start])), v.sinkPos(utf16Len(held[:len(held)-end]))
+	}
+	switch {
+	case !mapped:
+		for range utf8.RuneCountInString(removed) {
+			v.s.HandleKey("Backspace")
+		}
+	// A Backspace of one character is the keymap's first, which may undo
+	// an input rule.
+	case added == "" && utf8.RuneCountInString(removed) == 1 && sel.Empty() && sel.Head() == to && v.s.HandleKey("Backspace"):
+	default:
+		if sel.From() != from || sel.To() != to {
+			v.s.Dispatch(st.Tr().SetSelection(TextSelectionAt(st.Doc, from, to)))
+		}
+		if added == "" {
+			v.s.Run(DeleteSelection)
+		}
+	}
+	if added != "" && v.s.Editable() {
 		var comp any
 		if composed {
 			comp = v.compID
 		}
 		v.s.TypeText(added, comp)
 	}
-	v.typed = text
-	if len(text) > 256 {
-		v.typed = ""
-		v.sink.Set("")
+	caret := utf16Len(text[:len(text)-end])
+	v.typed, v.sinkSel = text, core.TextRange{Start: caret, End: caret}
+	v.edits++
+	v.flushing = false
+	if v.dirty {
+		v.syncSink()
+	}
+}
+
+// sinkBlock places a textblock in the sink's text: the UTF-16 offset of
+// its text there, and the document position of its content.
+type sinkBlock struct {
+	at, pos int
+	atoms   wordAtoms
+}
+
+const sinkBreak, sinkAtom = "\u2029", "\u2063"
+
+var sinkReplacer = strings.NewReplacer("\n", sinkBreak, "\r", sinkBreak, "\ufffc", sinkAtom)
+var windowsSinkReplacer = strings.NewReplacer("\n", " ", "\r", " ", "\u2028", " ", "\u2029", " ", "\v", " ", "\ufffc", sinkAtom)
+
+// sinkTextOf joins doc's textblocks and preserves UTF-16 offsets within each one.
+func sinkTextOf(doc *Node, os core.OS) (string, []sinkBlock) {
+	separator, replacer := sinkBreak, sinkReplacer
+	if os == core.OSWindows {
+		// Single-line RichEdit truncates the field at a paragraph or line separator.
+		separator, replacer = " ", windowsSinkReplacer
+	}
+	var text strings.Builder
+	var blocks []sinkBlock
+	at := 0
+	doc.Descendants(func(n *Node, pos int, _ *Node, _ int) bool {
+		if !n.InlineContent() {
+			return true
+		}
+		if blocks != nil {
+			text.WriteString(separator)
+			at++
+		}
+		t, atoms := wordText(n)
+		t = replacer.Replace(t)
+		blocks = append(blocks, sinkBlock{at: at, pos: pos + 1, atoms: atoms})
+		text.WriteString(t)
+		at += utf16Len(t)
+		return false
+	})
+	return text.String(), blocks
+}
+
+// sinkPos is the document position at UTF-16 offset at of the sink's
+// text; a line's end is its textblock's.
+func (v *rv) sinkPos(at int) int {
+	i := sort.Search(len(v.sinkBlocks), func(i int) bool { return v.sinkBlocks[i].at > at }) - 1
+	b := v.sinkBlocks[i]
+	return b.pos + b.atoms.docOffset(at-b.at)
+}
+
+// sinkAt is the UTF-16 offset in the sink's text of pos, in a textblock.
+func (v *rv) sinkAt(pos int) int {
+	i := sort.Search(len(v.sinkBlocks), func(i int) bool { return v.sinkBlocks[i].pos > pos }) - 1
+	b := v.sinkBlocks[i]
+	return b.at + b.atoms.textOffset(pos-b.pos)
+}
+
+// sinkMoved follows the input method moving the sink's selection, as iOS's
+// space bar trackpad and Android keyboards' cursor swipes do. A move that
+// comes with an edit, which Android reports before the text, is the edit's.
+func (v *rv) sinkMoved(r core.TextRange) {
+	r = core.TextRange{Start: min(r.Start, r.End), End: max(r.Start, r.End)}
+	edits, doc := v.edits, v.sinkDoc
+	v.cx.Post(func() {
+		st := v.s.State()
+		if !v.held || edits != v.edits || doc != v.sinkDoc || st.Doc != v.sinkDoc || v.typed != v.sinkText || r == v.sinkSel || v.composing.GetUntracked() != "" || r.Start < 0 || r.End > utf16Len(v.typed) {
+			return
+		}
+		v.sinkSel = r
+		if sel := TextSelectionAt(st.Doc, v.sinkPos(r.Start), v.sinkPos(r.End)); !sel.Eq(st.Selection) {
+			v.s.Dispatch(st.Tr().SetSelection(sel))
+		}
+	})
+}
+
+// syncSink gives the sink, while the editor has the focus and no input
+// method composes, the text of the document's textblocks and the caret in
+// it, keeping its text when theirs is the same: input methods move the
+// caret from one line to the next. Any other selection leaves it empty,
+// so typing replaces the selection.
+func (v *rv) syncSink() {
+	if !v.focused.GetUntracked() || v.composing.GetUntracked() != "" {
+		return
+	}
+	st := v.s.State()
+	text, sel := "", core.TextRange{}
+	_, isText := st.Selection.(*TextSelection)
+	v.held = isText && st.Selection.Empty() && st.Doc.Resolve(st.Selection.Head()).Parent().InlineContent()
+	if v.held {
+		if st.Doc != v.sinkDoc {
+			v.sinkDoc = st.Doc
+			v.sinkText, v.sinkBlocks = sinkTextOf(st.Doc, v.cx.Env().OS())
+		}
+		text = v.sinkText
+		at := v.sinkAt(st.Selection.Head())
+		sel = core.TextRange{Start: at, End: at}
+	}
+	if text != v.typed {
+		v.typed = text
+		v.sink.Set(text)
+	} else if sel == v.sinkSel {
+		return
+	}
+	v.sinkSel = sel
+	v.sinkRef.SetSelection(sel.Start, sel.End)
+}
+
+// caretDragged moves the caret as a keyboard's caret control drags it,
+// through the editor's own lines: to where the caret was as the drag
+// began, moved by the drag's offset.
+func (v *rv) caretDragged(d core.CaretDrag) {
+	st := v.s.State()
+	switch d.Phase {
+	case core.GestureBegan:
+		r, ok := v.CoordsAtPos(st.Selection.Head())
+		v.dragging, v.dragX, v.dragY = ok, r.X, r.Y+r.Height/2
+	case core.GestureChanged:
+		if !v.dragging {
+			return
+		}
+		pos, ok := v.PosAtCoords(v.dragX+float64(d.Offset.X), v.dragY+float64(d.Offset.Y))
+		if head := st.Selection.Head(); ok && (pos != head || !st.Selection.Empty()) {
+			dir := 1
+			if pos < head {
+				dir = -1
+			}
+			v.s.setHead(pos, false, dir)
+		}
+	default:
+		v.dragging = false
 	}
 }
 
 func (v *rv) clearSink() {
-	if v.composing.GetUntracked() == "" && v.sink.GetUntracked() != "" {
-		v.typed = ""
+	if v.composing.GetUntracked() == "" {
+		v.typed, v.held, v.sinkSel = "", false, core.TextRange{}
 		v.sink.Set("")
 	}
 }
@@ -154,7 +339,6 @@ func (v *rv) keys(cx *core.Scope) {
 	apple := core.Untracked(cx, cx.Env().AppleKeys)
 	bind := func(key, name string, def func()) {
 		cx.OnKeyWith(key, core.KeyOptions{When: core.KeyAlways, Repeat: true}, func() {
-			v.clearSink()
 			if !v.s.HandleKey(name) && def != nil {
 				def()
 			}
@@ -283,32 +467,25 @@ func (v *rv) moveLine(dir int, extend bool) {
 			return
 		}
 	}
-	r, ok := v.CoordsAtPos(sel.Head())
+	head := sel.Head()
+	r, ok := v.CoordsAtPos(head)
 	if !ok {
 		return
 	}
 	if !v.hasGoal {
 		v.goalX, v.hasGoal = r.X, true
 	}
-	y := r.Y - 1
-	if dir > 0 {
-		y = r.Y + r.Height + 1
-	}
-	pos, ok := v.PosAtCoords(v.goalX, y)
+	pos, upstream, ok := v.adjacentLine(v.textblockAt(head), r, v.goalX, dir)
 	if !ok {
-		return
-	}
-	if pos == sel.Head() {
-		pos = 0
-		if dir > 0 {
-			pos = st.Doc.Content.Size
-		}
 		v.docEnd(dir, extend)
 		return
 	}
-	goal, had := v.goalX, v.hasGoal
-	v.s.setHead(pos, extend, dir)
-	v.goalX, v.hasGoal = goal, had
+	to := st.Doc.Resolve(pos)
+	from := to
+	if extend {
+		from = sel.AnchorPos()
+	}
+	v.s.Dispatch(st.Tr().SetSelection(TextSelectionBetween(from, to, dir)).SetMeta(keepGoal, upstream).ScrollIntoView())
 }
 
 func (v *rv) movePage(dir int, extend bool) {
@@ -322,23 +499,28 @@ func (v *rv) movePage(dir int, extend bool) {
 	}
 }
 
-// lineEnd goes to the visual line's start or end.
-func (v *rv) lineEnd(dir int, extend bool) {
+// lineEndPos returns the visual line's start or end position for the current caret.
+func (v *rv) lineEndPos(dir int) (int, bool) {
 	head := v.s.State().Selection.Head()
 	b := v.textblockAt(head)
 	if b == nil {
-		return
+		return 0, false
 	}
 	r, ok := v.CoordsAtPos(head)
 	if !ok {
-		return
+		return 0, false
 	}
 	frame, _ := v.boxOf(b)
 	x := frame.X - 1
 	if dir > 0 {
 		x = frame.X + frame.Width + 1
 	}
-	if pos, ok := v.PosAtCoords(x, r.Y+r.Height/2); ok {
+	return v.PosAtCoords(x, r.Y+r.Height/2)
+}
+
+// lineEnd goes to the visual line's start or end.
+func (v *rv) lineEnd(dir int, extend bool) {
+	if pos, ok := v.lineEndPos(dir); ok {
 		v.s.setHead(pos, extend, dir)
 	}
 }
@@ -352,30 +534,50 @@ func (v *rv) docEnd(dir int, extend bool) {
 	v.s.setHead(at, extend, dir)
 }
 
-// wordAround is the word at pos in its textblock.
-func wordAround(r *ResolvedPos) (int, int) {
-	parent := r.Parent()
-	text := []rune(parent.TextBetween(0, parent.Content.Size, "", "￼"))
-	at := len([]rune(parent.TextBetween(0, r.ParentOffset, "", "￼")))
-	word := func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' }
-	a, z := at, at
-	switch {
-	case at < len(text) && word(text[at]), at > 0 && word(text[at-1]):
-		for a > 0 && word(text[a-1]) {
-			a--
-		}
-		for z < len(text) && word(text[z]) {
-			z++
-		}
-	case at < len(text):
-		z++
-	}
+// wordAt is the word under content point pt in its textblock, pos the caret
+// PosAtCoords put there, by the platform's word breaker (Apple's dictionary
+// tokenizer) or Unicode word boundaries. The nearest caret stands after the
+// character a point is on when the point is on its trailing half, so the word
+// is that character's, as a native double click takes it.
+func (v *rv) wordAt(pt core.Point, pos int) (int, int) {
+	r := v.s.State().Doc.Resolve(pos)
+	text, atoms := wordText(r.Parent())
+	at := atoms.textOffset(r.ParentOffset)
 	start := r.Start(r.Depth)
-	return start + utf16Len(string(text[:a])), start + utf16Len(string(text[:z]))
+	if at > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(text[:byteAt(text, at)])
+		if n := utf16.RuneLen(prev); v.onRange(pt, start+atoms.docOffset(at-n), pos) {
+			at -= n
+		}
+	}
+	a, z := v.cx.WordRange(text, at)
+	return start + atoms.docOffset(a), start + atoms.docOffset(z)
+}
+
+// onRange reports whether content point pt is on the characters from from to
+// to of one textblock.
+func (v *rv) onRange(pt core.Point, from, to int) bool {
+	b := v.textblockAt(to)
+	if b == nil || from <= b.pos {
+		return false
+	}
+	frame, ok := v.boxOf(b)
+	if !ok {
+		return false
+	}
+	p := core.Point{X: pt.X - core.Points(frame.X), Y: pt.Y - core.Points(frame.Y)}
+	for _, box := range b.ref.TextRangeBoxes(b.textOf(from-b.pos-1), b.textOf(to-b.pos-1)) {
+		if box.Contains(p) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
-	v.sinkRef.Focus()
+	// Focus is applied after layout. Queue it during the press, while
+	// the click still lets a confined editor take focus.
+	defer v.sinkRef.Focus()
 	x, y := float64(pt.X), float64(pt.Y)
 	pos, ok := v.PosAtCoords(x, y)
 	if !ok {
@@ -409,7 +611,7 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 		v.press.from, v.press.to = v.press.anchor, v.press.anchor
 		sel = TextSelectionBetween(st.Selection.AnchorPos(), r, 0)
 	case clicks == 2:
-		a, z := wordAround(r)
+		a, z := v.wordAt(pt, pos)
 		v.press.from, v.press.to = a, z
 		sel = TextSelectionAt(st.Doc, a, z)
 	case clicks >= 3:
@@ -419,7 +621,6 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 	default:
 		sel = NewTextSelection(r, nil)
 	}
-	v.clearSink()
 	v.s.Dispatch(st.Tr().SetSelection(sel))
 }
 
@@ -435,13 +636,9 @@ func (v *rv) extendTo(pt core.Point) {
 	if v.press.unit > 1 && r.Parent().InlineContent() {
 		a, z := r.Start(r.Depth), r.End(r.Depth)
 		if v.press.unit == 2 {
-			a, z = wordAround(r)
+			a, z = v.wordAt(pt, pos)
 		}
-		if pos < from {
-			anchor, head = to, a
-		} else {
-			anchor, head = from, z
-		}
+		anchor, head = sweepSelection(from, to, a, z)
 	}
 	sel := TextSelectionBetween(st.Doc.Resolve(anchor), st.Doc.Resolve(head), 0)
 	if !sel.Eq(st.Selection) {

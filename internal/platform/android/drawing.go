@@ -52,7 +52,7 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 			continue
 		}
 		if op.Kind == driver.DrawVertices {
-			if draw, ok := op.ImageRect(); ok {
+			if draw, ok := d.ImageRect(op); ok {
 				op = &draw
 			}
 		}
@@ -156,7 +156,9 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 			var key string
 			var density float32 = 1
 			if img := d.Image(op); img != nil {
-				key, density = img.Key(), img.Density()
+				eff := *img
+				eff.ColorSpace = d.ImageColorSpace(op)
+				key, density = eff.Key(), eff.Density()
 			}
 			w.str(key)
 			w.float(density)
@@ -175,14 +177,13 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 		case driver.DrawVertices:
 			var key string
 			if img := d.Image(op); img != nil {
-				key = img.Key()
+				eff := *img
+				eff.ColorSpace = d.ImageColorSpace(op)
+				key = eff.Key()
 			}
 			w.str(key)
 			w.flags(op.Sampling == driver.ImageSamplingNearest)
-			var vertices []driver.CanvasVertex
-			if op.Mesh != nil {
-				vertices = op.Mesh.Vertices
-			}
+			vertices := d.MeshVertices(op)
 			w.u32(uint32(len(vertices)))
 			for _, v := range vertices {
 				w.points(v.Position.X)
@@ -235,7 +236,9 @@ func writeAtlas(w *writer, d *driver.Drawing, op *driver.DrawOp) {
 		w.u32(0)
 		return
 	}
-	w.str(img.Key())
+	eff := *img
+	eff.ColorSpace = d.ImageColorSpace(op)
+	w.str(eff.Key())
 	w.flags(op.Sampling == driver.ImageSamplingNearest)
 	w.u32(uint32(len(sprites)))
 	for _, sprite := range sprites {
@@ -244,7 +247,8 @@ func writeAtlas(w *writer, d *driver.Drawing, op *driver.DrawOp) {
 		w.points(b.Origin.Y)
 		w.points(b.Size.Width)
 		w.points(b.Size.Height)
-		w.floats(t.SCos, t.SSin, t.TX, t.TY, sprite.Alpha)
+		w.floats(t.A, t.B, t.C, t.D, t.TX, t.TY)
+		w.u32(uint32(sprite.Color))
 	}
 }
 

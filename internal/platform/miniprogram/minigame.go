@@ -45,11 +45,13 @@ func Run(app engine.App, opts Options) {
 	gm.kb = gm.newKeyboard()
 	gm.input.tapField = gm.tapField
 	s.m.scrollTo = gm.input.scrollTo
+	s.m.scrollBy = gm.input.scrollBy
 	s.m.scrollChanged = gm.input.scrollChanged
 	s.m.clock = func() time.Duration { return time.Since(s.started) }
 	s.m.focusChanged = gm.focusChanged
 	assets := gameAssets{bridge: bridge}
 	s.assetPath = assets.path
+	s.assetRoots = assets.roots
 	s.assetNeed = assets.need
 	s.assetReady = assets.ready
 	s.onImageLoad = gm.invalidate
@@ -57,6 +59,7 @@ func Run(app engine.App, opts Options) {
 	s.env = s.environment()
 	s.env.GPU = gm.openGL()
 	s.m.reduce = s.env.ReduceMotion
+	s.m.apple = s.env.AppleKeyboard
 	size := s.size()
 	s.m.viewport = size
 	id := opts.ID
@@ -68,7 +71,7 @@ func Run(app engine.App, opts Options) {
 	updater := s.initUpdates(opts)
 	gm.loadFonts(opts.Fonts, reader.read)
 	s.engine = engine.Start(gm, app, engine.Options{
-		Size: size, Environment: s.env, Appearance: opts.Appearance,
+		Size: size, Environment: s.env, Appearance: opts.Appearance, AuthoredFontSizes: opts.AuthoredFontSizes,
 		Updater:   updater,
 		Storage:   engine.NewStorage(&storage{api: s.api, prefix: "nsgo:" + id + ":"}),
 		Secrets:   s.secretsStore(),
@@ -90,6 +93,9 @@ func (gm *game) submit([]byte) {
 	gm.syncKeyboard()
 	gm.invalidate()
 }
+
+// loadAsset overrides surface.loadAsset: a mini game paints images directly on the screen canvas through surface.canvasImage, which handles subpackage loading itself, rather than emitting <image> ops.
+func (*game) loadAsset(driver.ImageSource, func(error)) bool { return true }
 
 // paint is a canvas's drawing changing, which the screen paints in place.
 func (gm *game) paint(driver.NodeID, *driver.Drawing, []driver.DrawOp, driver.Size, float64, bool) string {
@@ -139,12 +145,22 @@ func (gm *game) event(args []js.Value) {
 		gm.mu.Lock()
 		defer gm.unlock()
 		gm.keyboard(name, arg(2).String())
+	case "keydown":
+		gm.keyDown(arg(2).String(), arg(3).String(), arg(4).Float())
+	case "keyup":
+		gm.keyUp(arg(2).String(), arg(3).String())
 	default:
 		gm.surface.event(args)
 		if name == "device" || name == "lifecycle" {
 			gm.mu.Lock()
 			if name == "lifecycle" {
-				gm.speaker.lifecycle(arg(2).Truthy())
+				active := arg(2).Truthy()
+				if gm.speaker != nil {
+					gm.speaker.lifecycle(active)
+				}
+				if !active {
+					gm.m.releaseKeys(driver.Modifiers{}, true)
+				}
 			}
 			gm.invalidate()
 			gm.unlock()

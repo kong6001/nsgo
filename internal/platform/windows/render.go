@@ -51,6 +51,8 @@ func (p *painter) canvasImage(src driver.ImageSource) *imageSlot {
 // RenderDrawing plays a recording into owned premultiplied RGBA pixels without
 // opening a window. Its synchronous image resolver never touches window caches.
 func RenderDrawing(d *driver.Drawing, size driver.Size, scale float64) (*image.RGBA, error) {
+	driver.MaybeEnableCanvasImages((*window)(nil))
+	driver.MaybeEnableCanvasVertices((*window)(nil))
 	width, height, err := driver.RenderPixelSize(d, size, scale)
 	if err != nil {
 		return nil, fmt.Errorf("windows: %w", err)
@@ -180,9 +182,15 @@ func (r *drawingRenderer) image(src driver.ImageSource) *imageSlot {
 	}
 	pic := r.pics[srcKey]
 	if pic == nil {
-		data, err := imageload.Load(r.ctx, src, nil)
-		if err == nil {
-			pic, err = decode(r.ctx, data)
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+		} else {
+			var data []byte
+			data, err = imageload.Load(r.ctx, src, nil)
+			if err == nil {
+				pic, err = decode(r.ctx, data)
+			}
 		}
 		if err != nil {
 			r.err = fmt.Errorf("windows: render image: %w", err)

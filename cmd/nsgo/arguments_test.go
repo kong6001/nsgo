@@ -42,29 +42,31 @@ func TestCommandsRefuseTrailingArguments(t *testing.T) {
 		{[]string{"test", ".", "./cmd/...", "-target", "web"}, `directory: nsgo test -target "web" "." "./cmd/..."`},
 		{[]string{"test", "missing-app", "--", "-test.target=web"}, "directory: nsgo test -target=web"},
 		{[]string{"test", "--", "-target", "web"}, "directory: nsgo test -target"},
-		{[]string{"test", "missing.tsx", "-v", "./extra"}, `takes package patterns before its flags, not "./extra" after them`},
+		{[]string{"test", "missing.fake", "-v", "./extra"}, `takes package patterns before its flags, not "./extra" after them`},
 		{[]string{"test", "--", "-v", "./extra"}, `takes package patterns before its flags, not "./extra" after them`},
 		{[]string{"init", "missing-app", "-name", "Name"}, "directory: nsgo init -name"},
 		{[]string{"init", "-list", "app"}, "-list takes only -template"},
 		{[]string{"init", "platformer2d", "missing-app", "-name", "Name"}, `directory: nsgo init -name "Name" "platformer2d" "missing-app"`},
 		{[]string{"init", "platformer2d", "app", "extra"}, "init: takes at most 2 arguments, not \"extra\" as well"},
-		{[]string{"init", "-template", "tsx", "go", "app"}, "not both"},
+		{[]string{"init", "-template", "platformer2d", "go", "app"}, "not both"},
 		{[]string{"init", "-list", "-name", "Name"}, "-list takes only -template"},
 		{[]string{"init", "-list", "-module", "example.com/app"}, "-list takes only -template"},
 		{[]string{"i18n", "missing-app", "-source", "en"}, "directory: nsgo i18n -source"},
-		{[]string{"publish", "missing-app", "-entry", "App.tsx"}, "directory: nsgo publish -entry"},
 		{[]string{"publish", "missing-app", "-store", "all"}, "directory: nsgo publish -store"},
-		{[]string{"verify", "missing-app", "-root", "key"}, "directory: nsgo verify -root"},
+		{[]string{"publish", "vitals", "missing-app", "-store", "play"}, "directory: nsgo publish vitals -store"},
+		{[]string{"publish", "reports", "missing-app", "-store", "appstore"}, "directory: nsgo publish reports -store"},
+		{[]string{"publish", "release", "missing-app", "-store", "all"}, "directory: nsgo publish release -store"},
 		{[]string{"build", "first", "second"}, "takes one path"},
 		{[]string{"dev", "first", "second"}, "takes one path"},
 		{[]string{"mcp", "first", "second"}, "takes one path"},
 		{[]string{"check", "first", "second"}, "takes one path"},
 		{[]string{"doctor", "extra"}, "takes no positional arguments"},
+		{[]string{"keygen", "extra"}, "takes no positional arguments"},
+		{[]string{"certify", "-key", "k"}, "run nsgo tsx certify"},
+		{[]string{"verify", "app.nsgopkg"}, "run nsgo tsx verify"},
 		{[]string{"fetch", "-target", "linux_x64", "extra"}, "takes no positional arguments"},
 		{[]string{"fetch"}, "fetch: set -target"},
 		{[]string{"fetch", "-target", "linux_x64,unknown"}, `unknown target "unknown"`},
-		{[]string{"certify", "extra"}, "takes no positional arguments"},
-		{[]string{"revoke", "extra"}, "takes no positional arguments"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			cmd := exec.Command(exe, append([]string{"-test.run=^TestCLIProcess$", "--"}, tc.args...)...)
@@ -122,6 +124,8 @@ func TestTestArgumentsKeepGoTestFlags(t *testing.T) {
 		{[]string{"-target", "web", "app", "--", "-failfast"}, []string{"app"}, []string{"-failfast"}},
 		{[]string{"app", "--", "-failfast"}, []string{"app"}, []string{"-failfast"}},
 		{[]string{"--", "-failfast"}, nil, []string{"-failfast"}},
+		{[]string{"app", "--", "-v"}, []string{"app"}, []string{"-v"}},
+		{[]string{"--", "-v"}, nil, []string{"-v"}},
 	} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -131,6 +135,7 @@ func TestTestArgumentsKeepGoTestFlags(t *testing.T) {
 		fs.String("bench", "", "")
 		fs.Bool("failfast", false, "")
 		fs.Bool("trace", false, "")
+		fs.Bool("v", false, "")
 		fs.String("ldflags", "", "")
 		if err := parseCommand(fs, tc.args, -1); err != nil {
 			t.Fatal(err)
@@ -154,7 +159,7 @@ func TestTestTakesPackagePatterns(t *testing.T) {
 	}
 }
 
-// testEntry takes an app's directory, a TSX entry, or another Go module's directory whole, and leaves the current module's packages to their patterns.
+// testsOwnDir takes an app's directory, a plugin's entry, or another Go module's directory whole, and leaves the current module's packages to their patterns.
 func TestTestEntryTakesAnAppButNotAModule(t *testing.T) {
 	dir := t.TempDir()
 	outside := t.TempDir()
@@ -162,6 +167,8 @@ func TestTestEntryTakesAnAppButNotAModule(t *testing.T) {
 		"go.mod":            "module rootmod\n\ngo 1.26\n",
 		"pkg/pkg.go":        "package pkg\n",
 		"app/nsgo.yaml":     "name: App\n",
+		"app/App.fake":      "",
+		"pkg/pkg_test.go":   "package pkg\n",
 		"nested/go.mod":     "module nestedmod\n\ngo 1.26\n",
 		"nested/sub/sub.go": "package sub\n",
 	})
@@ -179,13 +186,15 @@ func TestTestEntryTakesAnAppButNotAModule(t *testing.T) {
 		{"./missing", false},
 		{"./app", true},
 		{"./app/...", true},
-		{"./app/App.tsx", true},
+		{"./app/App.fake", true},
+		{"./app/Missing.fake", false},
+		{"./pkg/pkg_test.go", false},
 		{"./nested", true},
 		{"./nested/sub", true},
 		{outside, true},
 	} {
-		if got := testEntry(tc.path); got != tc.want {
-			t.Errorf("testEntry(%q) = %v, want %v", tc.path, got, tc.want)
+		if got := testsOwnDir(tc.path); got != tc.want {
+			t.Errorf("testsOwnDir(%q) = %v, want %v", tc.path, got, tc.want)
 		}
 	}
 }
@@ -215,6 +224,70 @@ func TestShort(t *testing.T) {
 	}
 	if got, err := os.ReadFile(mark); err != nil || string(got) != "short" {
 		t.Fatalf("headless test did not run with -short: %q, %v", got, err)
+	}
+}
+
+func TestHeadlessCLITimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the test command")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module headlesstimeout\n\ngo 1.26\n",
+		"deadline_test.go": `package fixture
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+var started time.Time
+
+func TestMain(m *testing.M) {
+	started = time.Now()
+	os.Exit(m.Run())
+}
+
+func TestDeadline(t *testing.T) {
+	want, err := time.ParseDuration(os.Getenv("NSGO_WANT_TIMEOUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline, ok := t.Deadline()
+	if want == 0 {
+		if ok {
+			t.Fatalf("got deadline %v, want no deadline", deadline)
+		}
+	} else if !ok || deadline.Before(started.Add(want)) || deadline.After(time.Now().Add(want)) {
+		t.Fatalf("deadline = %v (%v), want %v from the start of testing", deadline, ok, want)
+	}
+}
+`,
+	})
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, goflags, want string
+		args                []string
+	}{
+		{"default", "", "10m", []string{"."}},
+		{"goflags", "-timeout=7m", "7m", []string{"."}},
+		{"explicit", "-timeout=7m", "3m", []string{"-timeout", "3m", "."}},
+		{"disabled", "", "0", []string{"-timeout=0", "."}},
+		{"forwarded override", "", "5m", []string{"-timeout", "2m", ".", "--", "-timeout=5m"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"-test.run=^TestCLIProcess$", "--", "test"}, tc.args...)
+			cmd := exec.CommandContext(t.Context(), exe, append(args, "-count=1")...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS="+tc.goflags, "NSGO_CLI_PROCESS=1", "NSGO_WANT_TIMEOUT="+tc.want)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("nsgo test %v: %v\n%s", tc.args, err, out)
+			}
+		})
 	}
 }
 
@@ -286,6 +359,115 @@ func TestTestCommandRegistersJSON(t *testing.T) {
 	}
 	if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, []string{"app"}) || len(rest) != 0 {
 		t.Fatalf("patterns=%q flags=%q, want app and no forwarded flags", patterns, rest)
+	}
+}
+
+// The test command registers -v itself so nsgo test -v <dir> parses before the directory, while still allowing -- -v headless (#2850).
+func TestTestCommandRegistersVerbose(t *testing.T) {
+	var o testOptions
+	fs := testFlagSet(&o)
+	if err := parseCommand(fs, []string{"-v", "app"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if !o.verbose {
+		t.Fatal("-v did not reach the test options")
+	}
+	if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, []string{"app"}) || len(rest) != 0 {
+		t.Fatalf("patterns=%q flags=%q, want app and no forwarded flags", patterns, rest)
+	}
+}
+
+func TestHeadlessCLIVerboseOutput(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the test command")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module verbosefixture\n\ngo 1.26\n",
+		"verbose_test.go": `package fixture
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestLogged(t *testing.T) {
+	t.Logf("frames=%d\navg=1.25ms", 120)
+	fmt.Println("stdout-metric=7")
+}
+
+func TestQuiet(t *testing.T) {}
+
+func TestSkipped(t *testing.T) {
+	t.Skip("needs hardware")
+}
+
+func BenchmarkSample(b *testing.B) {
+	for b.Loop() {
+	}
+	b.Logf("samples=%d", 42)
+}
+`,
+	})
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI := func(t *testing.T, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestCLIProcess$", "--", "test"}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=", "NSGO_CLI_PROCESS=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("nsgo test %q: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+
+	quietOut := runCLI(t, ".", "--", "-count=1")
+	for _, hidden := range []string{"frames=120", "stdout-metric=7", "needs hardware"} {
+		if strings.Contains(quietOut, hidden) {
+			t.Errorf("default output showed %q:\n%s", hidden, quietOut)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"flag before path", []string{"-v", ".", "--", "-count=1"}},
+		{"forwarded -v", []string{".", "--", "-v", "-count=1"}},
+		{"forwarded -test.v", []string{".", "--", "-test.v", "-count=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runCLI(t, tc.args...)
+			for _, want := range []string{"✓ TestLogged", "frames=120", "avg=1.25ms", "stdout-metric=7", "✓ TestQuiet", "- TestSkipped", "needs hardware"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("output misses %q:\n%s", want, out)
+				}
+			}
+			// Quiet passing tests print no empty indented line under them.
+			if strings.Contains(out, "\n"+margin+"    \n") {
+				t.Errorf("output has a blank indented line:\n%s", out)
+			}
+		})
+	}
+
+	// A later forwarded -v=false overrides an earlier -v without breaking go test -json.
+	overrideOut := runCLI(t, "-v", ".", "--", "-v=false", "-count=1")
+	if strings.Contains(overrideOut, "frames=120") || !strings.Contains(overrideOut, "✓ TestLogged") {
+		t.Errorf("-v overridden by -v=false:\n%s", overrideOut)
+	}
+
+	// Benchmarks print their result lines always, and b.Logf lines under each repetition with -v.
+	benchQuiet := runCLI(t, "-bench", "^BenchmarkSample$", ".", "--", "-benchtime=1x", "-count=2")
+	if strings.Count(benchQuiet, "✓ BenchmarkSample-") != 2 || strings.Contains(benchQuiet, "samples=42") {
+		t.Errorf("benchmark without -v:\n%s", benchQuiet)
+	}
+	benchVerbose := runCLI(t, "-v", "-bench", "^BenchmarkSample$", ".", "--", "-benchtime=1x", "-count=2")
+	if strings.Count(benchVerbose, "✓ BenchmarkSample-") != 2 || strings.Count(benchVerbose, "samples=42") != 2 {
+		t.Errorf("benchmark with -v:\n%s", benchVerbose)
 	}
 }
 

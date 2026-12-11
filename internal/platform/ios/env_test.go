@@ -14,6 +14,7 @@ func TestApplyCapabilitiesTVOSAndIOS(t *testing.T) {
 		camera:        true,
 		signInApple:   true,
 		purchases:     true,
+		ageRange:      true,
 		notifications: true,
 		gpu:           true,
 	}
@@ -47,6 +48,9 @@ func TestApplyCapabilitiesTVOSAndIOS(t *testing.T) {
 	if !tv.Purchases {
 		t.Error("tvOS: Purchases = false, want true")
 	}
+	if tv.AgeRange {
+		t.Error("tvOS: AgeRange = true, want false (tvOS has no DeclaredAgeRange)")
+	}
 	if tv.ScheduledNotifications {
 		t.Error("tvOS: ScheduledNotifications = true, want false")
 	}
@@ -63,11 +67,61 @@ func TestApplyCapabilitiesTVOSAndIOS(t *testing.T) {
 	applyCapabilities(&phone, driver.IdiomPhone, allProbed)
 
 	if !phone.Speech || !phone.Speak || !phone.Audio || !phone.Camera || !phone.ScanCode ||
-		!phone.HasWebView || !phone.SignInWithApple || !phone.Purchases || !phone.ScheduledNotifications ||
+		!phone.HasWebView || !phone.SignInWithApple || !phone.Purchases || !phone.AgeRange || !phone.ScheduledNotifications ||
 		!phone.GPU || !phone.AudioPlaybackControls || !phone.CanSendInput {
 		t.Errorf("iOS phone capabilities = %+v, want all probed iOS capabilities true", phone)
 	}
 	if phone.CustomCursor {
 		t.Error("iOS phone: CustomCursor = true, want false")
+	}
+	if phone.HardwareKeyboard {
+		t.Error("iOS phone without keyboard: HardwareKeyboard = true, want false")
+	}
+
+	var pad driver.Environment
+	pad.OS = driver.OSIOS
+	pad.Idiom = driver.IdiomTablet
+	withKB := allProbed
+	withKB.hardwareKeyboard = true
+	applyCapabilities(&pad, driver.IdiomTablet, withKB)
+	if !pad.HardwareKeyboard {
+		t.Error("iPad with keyboard: HardwareKeyboard = false, want true")
+	}
+	applyCapabilities(&pad, driver.IdiomTablet, allProbed)
+	if pad.HardwareKeyboard {
+		t.Error("iPad after detach: HardwareKeyboard = true, want false")
+	}
+
+	var onMac driver.Environment
+	onMac.OS = driver.OSIOS
+	onMac.Idiom = driver.IdiomMac
+	applyCapabilities(&onMac, driver.IdiomMac, allProbed)
+	if !onMac.HardwareKeyboard {
+		t.Error("IdiomMac: HardwareKeyboard = false, want true")
+	}
+}
+
+func TestTypeScaleForIdiom(t *testing.T) {
+	tests := []struct {
+		name     string
+		idiom    driver.Idiom
+		authored bool
+		want     float32
+	}{
+		{"phone default", driver.IdiomPhone, false, 17.0 / 13},
+		{"phone authored", driver.IdiomPhone, true, 1},
+		{"tablet default", driver.IdiomTablet, false, 1},
+		{"tablet authored", driver.IdiomTablet, true, 1},
+		{"mac default", driver.IdiomMac, false, 1},
+		{"mac authored", driver.IdiomMac, true, 1},
+		{"tv default", driver.IdiomTV, false, 1},
+		{"tv authored", driver.IdiomTV, true, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := typeScaleForIdiom(tt.idiom, tt.authored); got != tt.want {
+				t.Errorf("typeScaleForIdiom(%v, %v) = %v, want %v", tt.idiom, tt.authored, got, tt.want)
+			}
+		})
 	}
 }

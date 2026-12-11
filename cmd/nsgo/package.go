@@ -2,11 +2,13 @@ package main
 
 import (
 	"archive/zip"
+	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -27,6 +29,23 @@ func writeIPA(app, dst string) error {
 	return writeZip(app, dst, "Payload/"+filepath.Base(app))
 }
 
+// registerBestDeflate configures zw to use flate.BestCompression for deflated entries.
+func registerBestDeflate(zw *zip.Writer) {
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, flate.BestCompression)
+	})
+}
+
+// zipMethodFor returns zip.Store for extensions that are already compressed and
+// zip.Deflate for everything else.
+func zipMethodFor(name string) uint16 {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".br", ".brotli", ".gz", ".gzip", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".woff2":
+		return zip.Store
+	}
+	return zip.Deflate
+}
+
 // writeZip packs dir as the zip archive at dst, its files under prefix, or
 // at the top without one.
 func writeZip(dir, dst, prefix string) error {
@@ -36,6 +55,7 @@ func writeZip(dir, dst, prefix string) error {
 	}
 	defer f.Close()
 	zw := zip.NewWriter(f)
+	registerBestDeflate(zw)
 	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -59,7 +79,7 @@ func writeZip(dir, dst, prefix string) error {
 			_, err = zw.CreateHeader(h)
 			return err
 		}
-		h.Method = zip.Deflate
+		h.Method = zipMethodFor(name)
 		w, err := zw.CreateHeader(h)
 		if err != nil {
 			return err
@@ -103,8 +123,11 @@ type webManifest struct {
 	// other languages, by BCP 47 tag.
 	NameLocalized      map[string]string `json:"name_localized,omitempty"`
 	ShortNameLocalized map[string]string `json:"short_name_localized,omitempty"`
+	Description        string            `json:"description,omitempty"`
+	Lang               string            `json:"lang,omitempty"`
 	StartURL           string            `json:"start_url"`
 	Display            string            `json:"display"`
+	Orientation        string            `json:"orientation,omitempty"`
 	BackgroundColor    string            `json:"background_color,omitempty"`
 	ThemeColor         string            `json:"theme_color,omitempty"`
 	Icons              []webIcon         `json:"icons,omitempty"`
@@ -127,11 +150,39 @@ func appearanceColor(appearance string) string {
 	return ""
 }
 
+// webThemeColors returns the light and dark theme-color values for p's page:
+// appearanceColor when appearance is pinned, else launch_screen's background
+// colors (dark is returned only when it differs from light).
+func (p *project) webThemeColors() (light, dark string) {
+	if color := appearanceColor(p.Appearance); color != "" {
+		return color, ""
+	}
+	if s := p.LaunchScreen; s != nil && s.Background != "" {
+		if s.Dark.Background != "" && !strings.EqualFold(s.Dark.Background, s.Background) {
+			return s.Background, s.Dark.Background
+		}
+		return s.Background, ""
+	}
+	return "", ""
+}
+
 // writeWebManifest writes dir/manifest.webmanifest for p with its icons.
 func writeWebManifest(p *project, dir string, icons []webIcon) error {
 	color := appearanceColor(p.Appearance)
-	m := webManifest{ID: p.ID, Name: p.Name, ShortName: p.Name, StartURL: ".", Display: "standalone",
-		BackgroundColor: color, ThemeColor: color, Icons: icons}
+	themeColor, _ := p.webThemeColors()
+	m := webManifest{
+		ID:              p.ID,
+		Name:            p.Name,
+		ShortName:       p.Name,
+		Description:     strings.TrimSpace(p.Web.Description),
+		Lang:            p.I18n.Source,
+		StartURL:        ".",
+		Display:         "standalone",
+		Orientation:     p.Web.Orientation,
+		BackgroundColor: color,
+		ThemeColor:      themeColor,
+		Icons:           icons,
+	}
 	// An installed app's splash screen is its launch screen.
 	if s := p.LaunchScreen; s != nil && s.Background != "" {
 		m.BackgroundColor = s.Background

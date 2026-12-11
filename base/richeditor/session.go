@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"unicode"
+
+	"github.com/nsgo-dev/nsgo/core"
 )
 
 // SessionConfig makes a Session: Extensions make its schema and plugins, or
@@ -34,6 +37,8 @@ type Session struct {
 	DispatchTransaction func(tr *Transaction)
 	subs                []*func(*State, []*Transaction)
 	views               []*viewHandle
+	killParts           []*Slice
+	killAppend          bool
 }
 
 // viewHandle is what a mounted view gives its session.
@@ -44,6 +49,7 @@ type viewHandle struct {
 	dragBlock   func(pos int, x, y float64) bool
 	dragTo      func(x, y float64)
 	endDrag     func() bool
+	nextWord    func(text string, offset, dir int) int
 }
 
 // pageGeometry answers Geometry's questions in surface points.
@@ -134,6 +140,18 @@ func (v *Session) Apply(tr *Transaction) error {
 		return err
 	}
 	if n != v.state {
+		part, killed := tr.Meta(killPartMeta).(killPart)
+		if killed {
+			switch {
+			case !v.killAppend:
+				v.killParts = []*Slice{part.slice}
+			case part.prepend:
+				v.killParts = append([]*Slice{part.slice}, v.killParts...)
+			default:
+				v.killParts = append(v.killParts, part.slice)
+			}
+		}
+		v.killAppend = killed
 		v.state = n
 		v.notify(trs)
 	}
@@ -143,6 +161,7 @@ func (v *Session) Apply(tr *Transaction) error {
 // UpdateState replaces the state.
 func (v *Session) UpdateState(s *State) {
 	if s != v.state {
+		v.killAppend = false
 		v.state = s
 		v.notify(nil)
 	}
@@ -394,7 +413,14 @@ func looksLikeMarkdown(text string) bool { return markdownHint.MatchString(text)
 // Copy is the selection as text and HTML, as it goes to the clipboard.
 func (v *Session) Copy() (text, html string) {
 	slice := v.state.Selection.Content()
-	return SliceToText(slice), WriteHTML(&Node{Type: v.state.Schema.TopNode, Content: slice.Content})
+	serialize := SliceToText
+	for _, plugin := range v.state.Plugins {
+		if plugin.ClipboardTextSerializer != nil {
+			serialize = plugin.ClipboardTextSerializer
+			break
+		}
+	}
+	return serialize(slice), WriteHTML(&Node{Type: v.state.Schema.TopNode, Content: slice.Content})
 }
 
 // Cut copies and deletes the selection.
@@ -408,16 +434,18 @@ func (v *Session) Cut() (text, html string) {
 
 // MoveChar moves the head a grapheme by dir, extending with extend.
 func (v *Session) MoveChar(dir int, extend bool) {
-	v.setHead(v.charFrom(v.state.Selection.HeadPos(), dir), extend, dir)
+	v.setHead(v.charFrom(v.state.Selection.HeadPos(), dir, extend), extend, dir)
 }
 
-func (v *Session) charFrom(r *ResolvedPos, dir int) int {
+func (v *Session) charFrom(r *ResolvedPos, dir int, extend bool) int {
 	sel := v.state.Selection
-	if _, ok := sel.(*NodeSelection); ok || !sel.Empty() {
-		if dir < 0 {
-			return sel.From()
+	if !extend {
+		if _, ok := sel.(*NodeSelection); ok || !sel.Empty() {
+			if dir < 0 {
+				return sel.From()
+			}
+			return sel.To()
 		}
-		return sel.To()
 	}
 	if !r.Parent().InlineContent() {
 		return r.Pos
@@ -488,34 +516,79 @@ func (v *Session) MoveWord(dir int, extend bool) {
 	if !r.Parent().InlineContent() {
 		return
 	}
-	text := []rune(r.Parent().TextBetween(0, r.Parent().Content.Size, "", "￼"))
-	at := len([]rune(r.Parent().TextBetween(0, r.ParentOffset, "", "￼")))
-	word := func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' }
-	i := at
-	if dir < 0 {
-		if i == 0 {
-			v.setHead(SelectionPosNext(r, -1), extend, dir)
-			return
-		}
-		for i > 0 && !word(text[i-1]) {
-			i--
-		}
-		for i > 0 && word(text[i-1]) {
-			i--
-		}
-	} else {
-		if i == len(text) {
-			v.setHead(SelectionPosNext(r, 1), extend, dir)
-			return
-		}
-		for i < len(text) && !word(text[i]) {
-			i++
-		}
-		for i < len(text) && word(text[i]) {
-			i++
-		}
+	parent := r.Parent()
+	if dir < 0 && r.ParentOffset == 0 {
+		v.setHead(SelectionPosNext(r, -1), extend, dir)
+		return
 	}
-	v.setHead(r.Start(r.Depth)+utf16Len(string(text[:i])), extend, dir)
+	if dir > 0 && r.ParentOffset == parent.Content.Size {
+		v.setHead(SelectionPosNext(r, 1), extend, dir)
+		return
+	}
+	text, atoms := wordText(parent)
+	nextWord := (*core.Scope)(nil).NextWord
+	if h := v.view(); h != nil && h.nextWord != nil {
+		nextWord = h.nextWord
+	}
+	next := nextWord(text, atoms.textOffset(r.ParentOffset), dir)
+	v.setHead(r.Start(r.Depth)+atoms.docOffset(next), extend, dir)
+}
+
+type wordAtom struct {
+	doc, text, size int
+}
+
+type wordAtoms []wordAtom
+
+// wordText gives every non-text child one word boundary, even when its
+// document node occupies more than one position.
+func wordText(parent *Node) (string, wordAtoms) {
+	if parent.ChildCount() == 1 && parent.FirstChild().IsText() {
+		return parent.FirstChild().Text, nil
+	}
+	var text strings.Builder
+	var atoms wordAtoms
+	doc, offset := 0, 0
+	for _, child := range parent.Content.Content {
+		size := child.NodeSize()
+		if child.IsText() {
+			text.WriteString(child.Text)
+			offset += size
+		} else {
+			if size > 1 {
+				atoms = append(atoms, wordAtom{doc: doc, text: offset, size: size})
+			}
+			text.WriteRune('\ufffc')
+			offset++
+		}
+		doc += size
+	}
+	return text.String(), atoms
+}
+
+func (atoms wordAtoms) textOffset(doc int) int {
+	offset := doc
+	for _, a := range atoms {
+		if doc <= a.doc {
+			break
+		}
+		if doc < a.doc+a.size {
+			return a.text
+		}
+		offset -= a.size - 1
+	}
+	return offset
+}
+
+func (atoms wordAtoms) docOffset(text int) int {
+	offset := text
+	for _, a := range atoms {
+		if text <= a.text {
+			break
+		}
+		offset += a.size - 1
+	}
+	return offset
 }
 
 // setHead moves the head to pos.

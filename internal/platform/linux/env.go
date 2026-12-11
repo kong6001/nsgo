@@ -5,9 +5,11 @@ package linux
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -26,9 +28,71 @@ const (
 	xftDPIUnit = 1024
 )
 
-// environment reads what GTK and the session say about where the app
-// runs. There is no software keyboard, so its inset stays 0.
+// linuxProbed records which deferred capability groups have been probed at
+// least once so subsequent environmentLazy snapshots include their values.
+var linuxProbed atomic.Uint32
+
+type linuxEnvProbe struct {
+	appID string
+}
+
+func (p linuxEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environment) {
+	if group&driver.EnvLazyDevice != 0 {
+		env.DeviceName, env.DeviceModel = deviceIdentity()
+		env.HardwareConcurrency = runtime.NumCPU()
+		env.DeviceMemoryGB = physicalMemoryGB()
+		linuxProbed.Or(uint32(driver.EnvLazyDevice))
+	}
+	if group&driver.EnvLazyScreenColor != 0 {
+		probeScreenColorPortal(p.appID)
+		env.ScreenColor = screenColorPortalReady.Load()
+		linuxProbed.Or(uint32(driver.EnvLazyScreenColor))
+	}
+	if group&driver.EnvLazySpeech != 0 {
+		env.Speak = speakAvailable()
+		linuxProbed.Or(uint32(driver.EnvLazySpeech))
+	}
+	if group&driver.EnvLazyCamera != 0 {
+		cam := scanCameraAvailable()
+		env.Camera = cam
+		env.ScanCode = cam
+		linuxProbed.Or(uint32(driver.EnvLazyCamera))
+	}
+	if group&driver.EnvLazyAudio != 0 {
+		ok := loadSound()
+		env.Audio = ok
+		env.AudioSchedule = ok
+		env.AudioPlaybackControls = ok
+		linuxProbed.Or(uint32(driver.EnvLazyAudio))
+	}
+	if group&driver.EnvLazyGPU != 0 {
+		env.GPU = loadGPU()
+		linuxProbed.Or(uint32(driver.EnvLazyGPU))
+	}
+	if group&driver.EnvLazyNotifications != 0 {
+		caps := notifyCapabilities()
+		env.ScheduledNotifications = true
+		env.NotificationActions = caps["actions"]
+		env.NotificationReply = caps["actions"] && caps["inline-reply"]
+		env.NotificationSound = true
+		linuxProbed.Or(uint32(driver.EnvLazyNotifications))
+	}
+}
+
+// environment reads what GTK and the session say about where the app runs,
+// resolving all capabilities eagerly (used directly by unit tests).
 func (w *window) environment() driver.Environment {
+	return w.buildEnvironment(false)
+}
+
+// environmentLazy reads what GTK and the session say about where the app runs
+// while deferring GStreamer, OpenGL/GLES, D-Bus portals/notifications and
+// speech-dispatcher probes until the app first reads them.
+func (w *window) environmentLazy() driver.Environment {
+	return w.buildEnvironment(true)
+}
+
+func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	dark, reduce, contrast, dpi := false, false, false, int32(96*xftDPIUnit)
 	theme := ""
 	if settings := gtkSettingsGetDefault(); settings != 0 {
@@ -69,11 +133,72 @@ func (w *window) environment() driver.Environment {
 		fontScale = float32(float64(dpi) / float64(96*xftDPIUnit))
 	}
 	locale := sessionLocale()
-	deviceName, deviceModel := deviceIdentity()
+	probed := driver.EnvLazy(linuxProbed.Load())
+	var lazyMask driver.EnvLazy
+
+	var deviceName, deviceModel string
+	var hardwareConcurrency int
+	var deviceMemoryGB float32
+	if lazy && probed&driver.EnvLazyDevice == 0 {
+		lazyMask |= driver.EnvLazyDevice
+	} else {
+		deviceName, deviceModel = deviceIdentity()
+		hardwareConcurrency = runtime.NumCPU()
+		deviceMemoryGB = physicalMemoryGB()
+	}
+
+	var screenColorOK bool
+	if lazy && probed&driver.EnvLazyScreenColor == 0 {
+		lazyMask |= driver.EnvLazyScreenColor
+	} else {
+		screenColorOK = w.screenColorAvailable()
+	}
+
+	var speakOK bool
+	if lazy && probed&driver.EnvLazySpeech == 0 {
+		lazyMask |= driver.EnvLazySpeech
+	} else {
+		speakOK = speakAvailable()
+	}
+
+	var camOK bool
+	if lazy && probed&driver.EnvLazyCamera == 0 {
+		lazyMask |= driver.EnvLazyCamera
+	} else {
+		camOK = scanCameraAvailable()
+	}
+
+	var soundOK bool
+	if lazy && probed&driver.EnvLazyAudio == 0 {
+		lazyMask |= driver.EnvLazyAudio
+	} else {
+		soundOK = loadSound()
+	}
+
+	var gpuOK bool
+	if lazy && probed&driver.EnvLazyGPU == 0 {
+		lazyMask |= driver.EnvLazyGPU
+	} else {
+		gpuOK = loadGPU()
+	}
+
+	var notifActions, notifReply bool
+	if lazy && probed&driver.EnvLazyNotifications == 0 {
+		lazyMask |= driver.EnvLazyNotifications
+	} else {
+		caps := notifyCapabilities()
+		notifActions = caps["actions"]
+		notifReply = caps["actions"] && caps["inline-reply"]
+	}
+
 	var frame driver.WindowFrame
 	if w.win != 0 {
 		var width, height int32
-		gtkWindowGetDefaultSize(w.win, &width, &height)
+		if w.kind == driver.SurfacePanel {
+			width, height = w.panelSize()
+		} else {
+			gtkWindowGetDefaultSize(w.win, &width, &height)
+		}
 		frame.Width, frame.Height = driver.Points(width), driver.Points(height)
 		if position, ok := w.framePosition(); ok {
 			frame.X, frame.Y, frame.Move = position.X, position.Y, true
@@ -86,54 +211,67 @@ func (w *window) environment() driver.Environment {
 		}
 	}
 	front, followed := frontmostApp()
+	native := w.nativeWindow()
+	caps := w.windowCapabilities()
 	return driver.Environment{
-		LaunchedAtLogin:   w.opts.LaunchedAtLogin,
-		DeviceName:        deviceName,
-		DeviceModel:       deviceModel,
-		Dark:              dark,
-		FontScale:         fontScale,
-		ReduceMotion:      reduce,
-		IncreaseContrast:  contrast,
-		ScreenColor:       w.screenColorAvailable(),
-		RTL:               systemDirection() == gtkTextDirRTL || rightToLeft(locale),
-		PixelRatio:        float32(scale),
-		Locale:            locale,
-		KeyCodeNames:      w.keyboardCodeNames(),
-		LocaleSettings:    localeSettings(),
-		Displays:          displays(),
-		DisplayID:         w.currentDisplayID(),
-		OS:                driver.OSLinux,
-		CanLockPointer:    w.canLockPointer(),
-		CanRenderDrawings: true,
-		HasWebView:        true,
-		CanSendInput:      w.canSendWebInput(),
-		OSVersion:         osVersion(),
-		Idiom:             driver.IdiomDesktop,
-		TitleBar:          w.titleBarArea(),
-		Maximized:         w.win != 0 && gtkWindowIsMaximized(w.win) != 0,
-		FullScreen:        w.chrome.fullScreen,
-		Minimized:         minimized,
-		WindowFrame:       frame,
-		NativeWindow:      w.nativeWindow(),
-		CanDockPanels:     w.canDockPanels(),
-		Lifecycle:         w.lifecycle(),
-		LowPowerMode:      lowPowerMode(),
-		Battery:           battery(),
-		Speak:             speakAvailable(),
-		ScanCode:          scanCameraAvailable(),
-		Camera:            scanCameraAvailable(),
-		Gamepads:          true,
-		ClipboardFiles:    true,
-		Audio:             loadSound(),
-		DiscoverServices:  true,
-		AudioSchedule:     loadSound(),
-		GPU:               loadGPU(),
+		LaunchedAtLogin:     w.opts.LaunchedAtLogin,
+		DeviceName:          deviceName,
+		DeviceModel:         deviceModel,
+		HardwareConcurrency: hardwareConcurrency,
+		DeviceMemoryGB:      deviceMemoryGB,
+		Dark:                dark,
+		FontScale:           fontScale,
+		ReduceMotion:        reduce,
+		IncreaseContrast:    contrast,
+		ScreenColor:         screenColorOK,
+		RTL:                 systemDirection() == gtkTextDirRTL || rightToLeft(locale),
+		PixelRatio:          float32(scale),
+		Locale:              locale,
+		KeyCodeNames:        w.keyboardCodeNames(),
+		LocaleSettings:      localeSettings(),
+		Displays:            displays(),
+		DisplayID:           w.currentDisplayID(),
+		OS:                  driver.OSLinux,
+		DisplayServer:       displayServer(),
+		CanLockPointer:      w.canLockPointer(),
+		CanRenderDrawings:   true,
+		HasWebView:          true,
+		CanSendInput:        w.canSendWebInput(),
+		WebInputFeatures:    driver.WebInputFeaturesAll,
+		OSVersion:           osVersion(),
+		Idiom:               driver.IdiomDesktop,
+		TitleBar:            w.titleBarArea(),
+		Maximized:           w.win != 0 && gtkWindowIsMaximized(w.win) != 0,
+		FullScreen:          w.chrome.fullScreen,
+		CanFullScreen:       w.ownWindow(),
+		Minimized:           minimized,
+		WindowFrame:         frame,
+		NativeWindow:        native,
+		PortalParent:        w.portalParent(native),
+		CanDockPanels:       caps.DockPanels,
+		WindowCapabilities:  caps,
+		Lifecycle:           w.lifecycle(),
+		LowPowerMode:        lowPowerMode(),
+		Battery:             battery(),
+		Speak:               speakOK,
+		ScanCode:            camOK,
+		Camera:              camOK,
+		Gamepads:            true,
+		ClipboardFiles:      true,
+		Audio:               soundOK,
+		DiscoverServices:    true,
+		AudioSchedule:       soundOK,
+		GPU:                 gpuOK,
 
-		AudioPlaybackControls: loadSound(),
+		AudioPlaybackControls: soundOK,
 		CanQuickLook:          w.canQuickLook(),
 
 		// org.freedesktop.Notifications has no schedule, so scheduled notifications are kept while the app runs.
 		ScheduledNotifications: true,
+		NotificationActions:    notifActions,
+		NotificationReply:      notifReply,
+		// Its sound-file and sound-name hints, which servers that play sounds follow.
+		NotificationSound: true,
 
 		// X11 positions windows and asks its window manager for stacking; a Wayland compositor chooses both for an ordinary toplevel.
 		CanPlaceWindows:        w.canPlace(),
@@ -147,10 +285,55 @@ func (w *window) environment() driver.Environment {
 		// Only an X11 session says which window is in front.
 		CanReadFrontmostApp: followed,
 		CanReadIdleTime:     canReadIdleTime(),
+		CanWatchPointer:     canWatchPointer(),
 		CustomCursor:        true,
+		HardwareKeyboard:    true,
 
 		// A window or panel cleared of its background shows through only while the display composites (look.go).
 		WindowTransparent: w.transparent && displayComposites(),
+		Lazy:              lazyMask,
+	}
+}
+
+// displayServer reports which display server GDK draws on: "x11" (Xwayland included), "wayland", or "" when no display is open or GDK uses another backend.
+func displayServer() string {
+	if gdkDisplayGetDefault == nil || gTypeIsA == nil {
+		return ""
+	}
+	return displayServerFor(gdkDisplayGetDefault(), gTypeIsA, gdkX11DisplayType, gdkWaylandDisplayType)
+}
+
+func displayServerFor(display uintptr, isA func(uintptr, uintptr) int32, x11Type, waylandType func() uintptr) string {
+	if display == 0 || isA == nil {
+		return ""
+	}
+	if x11Type != nil {
+		if t := x11Type(); t != 0 && isA(display, t) != 0 {
+			return "x11"
+		}
+	}
+	if waylandType != nil {
+		if t := waylandType(); t != 0 && isA(display, t) != 0 {
+			return "wayland"
+		}
+	}
+	return ""
+}
+
+// windowCapabilities reports what desktop windows and panels the app opens can do on this Linux session (X11 vs Wayland, compositing and layer-shell), known from startup even in the app's own hidden surface or a tray icon's; zero for a host-embedded view.
+func (w *window) windowCapabilities() driver.WindowCapabilities {
+	if w.embedded || gdkDisplayGetDefault() == 0 {
+		return driver.WindowCapabilities{}
+	}
+	x11 := drawsOnX11()
+	return driver.WindowCapabilities{
+		Place:              x11 && bindX11Frames(),
+		Level:              x11,
+		Transparent:        displayComposites(),
+		ExcludeFromCapture: false,
+		SkipTaskbar:        skipTaskbarHint(),
+		Workspaces:         desktopScreen() != 0,
+		DockPanels:         w.canDockPanels(),
 	}
 }
 
@@ -164,6 +347,14 @@ func deviceIdentity() (name, model string) {
 	}
 	return name, hardwareModel()
 }
+
+var physicalMemoryGB = sync.OnceValue(func() float32 {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0
+	}
+	return parseMemInfoGB(string(data))
+})
 
 // prettyHostname reads PRETTY_HOSTNAME from machine-info, an environment-like file whose values may be quoted as a shell quotes them.
 func prettyHostname(machineInfo string) string {
@@ -186,17 +377,27 @@ func prettyHostname(machineInfo string) string {
 }
 
 // hardwareModel is the firmware's product name, or a device tree's model on boards without DMI, such as a Raspberry Pi; empty when neither names one. It never changes while the app runs.
-var hardwareModel = sync.OnceValue(func() string {
-	if data, err := os.ReadFile("/sys/devices/virtual/dmi/id/product_name"); err == nil {
-		if model := firmwareModel(string(data)); model != "" {
-			return model
-		}
-	}
-	if data, err := os.ReadFile("/proc/device-tree/model"); err == nil {
-		return firmwareModel(string(data))
-	}
-	return ""
-})
+var (
+	hardwareModelOnce sync.Once
+	hardwareModelVal  string
+)
+
+func hardwareModel() string {
+	hardwareModelOnce.Do(func() {
+		hardwareModelVal = func() string {
+			if data, err := os.ReadFile("/sys/devices/virtual/dmi/id/product_name"); err == nil {
+				if model := firmwareModel(string(data)); model != "" {
+					return model
+				}
+			}
+			if data, err := os.ReadFile("/proc/device-tree/model"); err == nil {
+				return firmwareModel(string(data))
+			}
+			return ""
+		}()
+	})
+	return hardwareModelVal
+}
 
 // firmwareModel trims a firmware string and drops the placeholders board makers leave in it, which name no model.
 func firmwareModel(s string) string {
@@ -439,7 +640,9 @@ func mappedCallback(widget, data uintptr) {
 	if w == nil || w.closing {
 		return
 	}
-	if gtkWidgetGetMapped(w.surface) != 0 && w.watchedRoot == 0 {
+	if gtkWidgetGetMapped(w.surface) == 0 {
+		w.clearWaylandParent()
+	} else if w.watchedRoot == 0 {
 		if root := w.rootWindow(); root != 0 {
 			w.watchedRoot = root
 			// The host's window may outlive this surface. GTK disconnects these broadcasts when either endpoint goes.
@@ -450,7 +653,9 @@ func mappedCallback(widget, data uintptr) {
 		}
 	}
 	if !w.canHoldPointer() {
-		w.releasePointer(true)
+		if rel, ok := linuxPointerRelease.Get(); ok {
+			rel(w, true)
+		}
 	}
 	w.syncOwnedVisibility()
 	w.updateEnvironment()
@@ -465,17 +670,24 @@ func activityCallback(object, pspec, data uintptr) {
 	windowHandles.Range(func(_, v any) bool {
 		if w := v.(*window); !w.closing {
 			if lockedPointer.owner == w && !w.canHoldPointer() {
-				w.releasePointer(true)
+				if rel, ok := linuxPointerRelease.Get(); ok {
+					rel(w, true)
+				}
 			}
 			w.syncOwnedVisibility()
 			active := windowActive(w.win)
 			if active {
 				w.focused = true
+			} else if !windowActive(w.rootWindow()) {
+				// Another window or app took the focus: a press beyond the
+				// overlays shown past this window.
+				w.pressBeyond()
 			}
 			// Keys and mouse buttons held come up in another window once this one is no longer active: an embedded surface's is the host's.
 			if !windowActive(w.rootWindow()) {
 				w.releaseKeys()
 				w.releaseMouseButtons()
+				w.cancelPan()
 			}
 			if w.kind == driver.SurfacePanel && w.hideOnBlur && w.visible && w.focused && !active {
 				w.visible = false
@@ -493,11 +705,12 @@ func activityCallback(object, pspec, data uintptr) {
 // updateEnvironment reads the environment again and reports it when it
 // changed.
 func (w *window) updateEnvironment() {
-	env := w.environment()
+	env := w.environmentLazy()
 	w.devFrame.record(w, env)
 	if w.engine != nil {
 		w.reportFrameWindow(env)
 	}
+	defer w.followCaptionLook()
 	if env.Equal(w.env) {
 		return
 	}

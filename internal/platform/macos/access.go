@@ -44,6 +44,7 @@ var (
 	selSetAccessibilityHidden       = sel("setAccessibilityHidden:")
 	selSetAccessibilityHelp         = sel("setAccessibilityHelp:")
 	selSetAccessibilityExpanded     = sel("setAccessibilityExpanded:")
+	selSetAppearance                = sel("setAppearance:")
 	selAccessibilityDisclosureLevel = sel("accessibilityDisclosureLevel")
 	selAccessibilityIndex           = sel("accessibilityIndex")
 	selAccessibilityRowCount        = sel("accessibilityRowCount")
@@ -63,15 +64,26 @@ var (
 )
 
 // axPost is NSAccessibilityPostNotificationWithUserInfo.
-var axPost = sync.OnceValue(func() func(element, name, info objc.ID) {
-	lib, err := purego.Dlopen(appKitPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		return func(_, _, _ objc.ID) {}
-	}
-	var post func(element, name, info objc.ID)
-	purego.RegisterLibFunc(&post, lib, "NSAccessibilityPostNotificationWithUserInfo")
-	return post
-})
+var (
+	axPost     = loadAxPost
+	axPostOnce sync.Once
+	axPostVal  func(element, name, info objc.ID)
+)
+
+func loadAxPost() func(element, name, info objc.ID) {
+	axPostOnce.Do(func() {
+		axPostVal = func() func(element, name, info objc.ID) {
+			lib, err := purego.Dlopen(appKitPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			if err != nil {
+				return func(_, _, _ objc.ID) {}
+			}
+			var post func(element, name, info objc.ID)
+			purego.RegisterLibFunc(&post, lib, "NSAccessibilityPostNotificationWithUserInfo")
+			return post
+		}()
+	})
+	return axPostVal
+}
 
 // accessMethods are what every view answers VoiceOver's actions and attributes with.
 func accessMethods() []objc.MethodDef {
@@ -91,7 +103,7 @@ func accessMethods() []objc.MethodDef {
 		}},
 		{Cmd: sel("accessibilityAttributeValue:"), Fn: func(self objc.ID, cmd objc.SEL, name objc.ID) objc.ID {
 			if v := views[self]; v != nil && v.axElement && apple.GoString(name) == axAttrInvalid {
-				return axInvalidValue(v.props.Invalid)
+				return axInvalidValue(v.viewProps().Invalid)
 			}
 			return apple.SendSuper[objc.ID](self, cmd, name)
 		}},
@@ -102,22 +114,22 @@ func accessMethods() []objc.MethodDef {
 			return apple.SendSuper[bool](self, cmd, name)
 		}},
 		{Cmd: selAccessibilityDisclosureLevel, Fn: func(self objc.ID, _ objc.SEL) int {
-			if v := views[self]; v != nil && v.props.Role != driver.RoleHeader && v.props.Level > 0 {
-				return v.props.Level - 1
+			if v := views[self]; v != nil && v.viewProps().Role != driver.RoleHeader && v.viewProps().Level > 0 {
+				return v.viewProps().Level - 1
 			}
 			return 0
 		}},
 		// A row's index and a table's row count, as WebKit gives ARIA's
 		// aria-rowindex and aria-rowcount: AXIndex and AXRowCount.
 		{Cmd: selAccessibilityIndex, Fn: func(self objc.ID, _ objc.SEL) int {
-			if v := views[self]; v != nil && v.props.Position.RowIndex > 0 {
-				return v.props.Position.RowIndex - 1
+			if v := views[self]; v != nil && v.viewProps().Position.RowIndex > 0 {
+				return v.viewProps().Position.RowIndex - 1
 			}
 			return 0
 		}},
 		{Cmd: selAccessibilityRowCount, Fn: func(self objc.ID, _ objc.SEL) int {
 			if v := views[self]; v != nil {
-				return v.props.Position.RowCount
+				return v.viewProps().Position.RowCount
 			}
 			return 0
 		}},
@@ -134,8 +146,8 @@ func accessMethods() []objc.MethodDef {
 			}
 			var targets []objc.ID
 			for _, target := range v.surface.views {
-				if target != nil && target.props.LabelledBy != nil {
-					for _, id := range *target.props.LabelledBy {
+				if target != nil && target.viewProps().LabelledBy != nil {
+					for _, id := range *target.viewProps().LabelledBy {
 						if id == v.id {
 							targets = append(targets, target.accessElement())
 						}
@@ -207,7 +219,7 @@ var roles = map[driver.Role][2]string{
 
 // axRole returns the AppKit role of v, or none.
 func (v *view) axRole() [2]string {
-	p := &v.props
+	p := v.viewProps()
 	if len(v.axNodes) > 0 {
 		// A canvas with named parts holds them.
 		return [2]string{"AXGroup", ""}
@@ -275,7 +287,7 @@ func (v *view) accessElement() objc.ID {
 
 // invalidElement is the exposed element that answers AXInvalid and takes AXInvalidStatusChanged, or 0 when v exposes none.
 func (v *view) invalidElement() objc.ID {
-	if v.props.ElementsHidden {
+	if v.viewProps().ElementsHidden {
 		return 0
 	}
 	if s, ok := v.component.(*nsSwitch); ok {
@@ -298,8 +310,8 @@ func (v *view) invalidElement() objc.ID {
 
 // AppKit and UI Automation expose one naming element. Label carries the complete resolved name when the app supplies several.
 func (v *view) titleUIElement() objc.ID {
-	if v.surface != nil && v.props.LabelledBy != nil {
-		for _, id := range *v.props.LabelledBy {
+	if v.surface != nil && v.viewProps().LabelledBy != nil {
+		for _, id := range *v.viewProps().LabelledBy {
 			if int(id) < len(v.surface.views) {
 				if label := v.surface.views[id]; label != nil {
 					return label.accessElement()
@@ -323,13 +335,16 @@ func nsArray(items []objc.ID) objc.ID {
 
 // setProps applies new props, announcing a live region's new label.
 func (v *view) setProps(p *driver.ViewProps) {
-	old := v.props
-	v.props = *p
+	old := v.viewProps()
+	if p == nil {
+		p = &driver.ZeroViewProps
+	}
+	v.props = p
 	if p.TestID != old.TestID {
-		v.native.Send(selSetAccessibilityIdentifier, nsOrNil(p.TestID))
+		apple.Msg(v.native, selSetAccessibilityIdentifier, uintptr(nsOrNil(p.TestID)))
 	}
 	if p.Appearance != old.Appearance {
-		v.native.Send(sel("setAppearance:"), nsAppearance(p.Appearance))
+		apple.Msg(v.native, selSetAppearance, uintptr(nsAppearance(p.Appearance)))
 	}
 	v.updateAccessibility()
 	if v.propsSet && p.Invalid != old.Invalid {
@@ -345,10 +360,13 @@ func (v *view) setProps(p *driver.ViewProps) {
 
 // setLabel is ItemAccessibilityLabel.
 func (v *view) setLabel(label string) {
-	if label == v.props.Label {
+	p := v.viewProps()
+	if label == p.Label {
 		return
 	}
-	v.props.Label = label
+	cp := *p
+	cp.Label = label
+	v.props = &cp
 	if switchViewOf(v.component) != 0 {
 		v.updateAccessibility()
 	}
@@ -357,10 +375,11 @@ func (v *view) setLabel(label string) {
 
 // label is what VoiceOver reads for v: its label, else a text's text.
 func (v *view) label() string {
-	if v.props.Label == "" && v.kind == driver.KindText {
+	p := v.viewProps()
+	if p.Label == "" && v.kind == driver.KindText {
 		return v.plain
 	}
-	return v.props.Label
+	return p.Label
 }
 
 // spokenLabel is what VoiceOver reads for v: its label, a text's text,
@@ -410,15 +429,25 @@ func accessibilityChildren(self objc.ID, cmd objc.SEL) objc.ID {
 }
 
 // axRoleDescription is NSAccessibilityRoleDescription.
-var axRoleDescription = sync.OnceValue(func() func(role, subrole objc.ID) objc.ID {
-	lib, err := purego.Dlopen(appKitPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
-	if err != nil {
-		return func(_, _ objc.ID) objc.ID { return 0 }
-	}
-	var describe func(role, subrole objc.ID) objc.ID
-	purego.RegisterLibFunc(&describe, lib, "NSAccessibilityRoleDescription")
-	return describe
-})
+var (
+	axRoleDescriptionOnce sync.Once
+	axRoleDescriptionVal  func(role, subrole objc.ID) objc.ID
+)
+
+func axRoleDescription() func(role, subrole objc.ID) objc.ID {
+	axRoleDescriptionOnce.Do(func() {
+		axRoleDescriptionVal = func() func(role, subrole objc.ID) objc.ID {
+			lib, err := purego.Dlopen(appKitPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			if err != nil {
+				return func(_, _ objc.ID) objc.ID { return 0 }
+			}
+			var describe func(role, subrole objc.ID) objc.ID
+			purego.RegisterLibFunc(&describe, lib, "NSAccessibilityRoleDescription")
+			return describe
+		}()
+	})
+	return axRoleDescriptionVal
+}
 
 // editorAccessMethods are what an input's editor, a field's cell (cell) or a text view, answers VoiceOver with. AppKit's text classes answer through accessibilityAttributeValue:, which reads none of the attributes set on them, and a field's element is its cell rather than the field, so the editor answers here for its input's view, which is no element: the input's label, help, test ID, value text and standard actions, for RoleCombobox the role of an editable combobox and the popup's state, for RoleSpinButton the role of an incrementor, whose AXIncrement and AXDecrement step the input, and for RoleSearchField a search field's subrole. Its text, value and selection stay its class's.
 func editorAccessMethods(cell bool) []objc.MethodDef {
@@ -482,7 +511,7 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 				names = nsArray(nil)
 			}
 			for _, name := range []string{"AXIncrement", "AXDecrement", "AXCancel"} {
-				if !v.props.HasAction(axActions[name]) {
+				if !v.viewProps().HasAction(axActions[name]) {
 					continue
 				}
 				if ns := apple.NSString(name); !objc.Send[bool](names, sel("containsObject:"), ns) {
@@ -504,7 +533,7 @@ func editorAccessMethods(cell bool) []objc.MethodDef {
 
 // editorAttribute is what the editor of v, an input whose view is no element, answers for an attribute, or false for what its class answers.
 func (v *view) editorAttribute(name string) (objc.ID, bool) {
-	p := &v.props
+	p := v.viewProps()
 	combobox := p.Role == driver.RoleCombobox
 	role, subrole := "", ""
 	switch p.Role {
@@ -572,19 +601,20 @@ func (v *view) textChanged(text string) {
 		return
 	}
 	for p := v; p != nil; p = p.up {
-		if p.props.LiveRegion != driver.LiveRegionNone {
-			if p.props.Role == driver.RoleStatus {
+		pp := p.viewProps()
+		if pp.LiveRegion != driver.LiveRegionNone {
+			if pp.Role == driver.RoleStatus {
 				text = p.spokenLabel()
 			}
-			announceWith(text, p.props.LiveRegion)
+			announceWith(text, pp.LiveRegion)
 			return
 		}
 	}
 }
 
 func (v *view) announceLive(text string) {
-	if v.props.LiveRegion != driver.LiveRegionNone && v.kind != driver.KindText && text != "" {
-		announceWith(text, v.props.LiveRegion)
+	if p := v.viewProps(); p.LiveRegion != driver.LiveRegionNone && v.kind != driver.KindText && text != "" {
+		announceWith(text, p.LiveRegion)
 	}
 }
 
@@ -618,7 +648,7 @@ func boolArg(b bool) uintptr {
 // updateAccessibility sets v's attributes from its props, events and text,
 // sending AppKit only those that changed since the last call (axSet).
 func (v *view) updateAccessibility() {
-	native, p := v.native, &v.props
+	native, p := v.native, v.viewProps()
 	if sw := switchViewOf(v.component); sw != 0 {
 		if !v.axSet || v.axElement {
 			apple.Msg(native, selSetAccessibilityElement, 0)
@@ -732,7 +762,7 @@ func (v *view) updateAccessibility() {
 
 // action reports the accessibility action name if v offers it.
 func (v *view) action(name string) bool {
-	if !v.props.HasAction(name) || !v.events.Has(driver.EventAccessibilityAction) {
+	if !v.viewProps().HasAction(name) || !v.events.Has(driver.EventAccessibilityAction) {
 		return false
 	}
 	v.report(driver.Event{Kind: driver.EventAccessibilityAction, Text: name})
@@ -757,19 +787,19 @@ func accessibilityPress(self objc.ID, _ objc.SEL) bool {
 func accessibilityAllowed(self objc.ID, cmd objc.SEL, selector objc.SEL) bool {
 	if selector == selAccessibilityDisclosureLevel {
 		v := views[self]
-		return v != nil && v.props.Role != driver.RoleHeader && v.props.Level > 0
+		return v != nil && v.viewProps().Role != driver.RoleHeader && v.viewProps().Level > 0
 	}
 	switch selector {
 	case selAccessibilityIndex:
 		v := views[self]
-		return v != nil && v.props.Position.RowIndex > 0
+		return v != nil && v.viewProps().Position.RowIndex > 0
 	case selAccessibilityRowCount:
 		v := views[self]
-		return v != nil && v.props.Position.RowCount > 0
+		return v != nil && v.viewProps().Position.RowCount > 0
 	}
 	if name, ok := axPerform[selector]; ok {
 		v := views[self]
-		return v != nil && v.props.HasAction(name)
+		return v != nil && v.viewProps().HasAction(name)
 	}
 	return apple.SendSuper[bool](self, cmd, selector)
 }
@@ -781,7 +811,7 @@ func accessibilityCustom(self objc.ID, _ objc.SEL, action objc.ID) bool {
 	if v == nil {
 		return false
 	}
-	return apple.CustomAccessibilityAction(action, v.props.ActionList(), v.action)
+	return apple.CustomAccessibilityAction(action, v.viewProps().ActionList(), v.action)
 }
 
 // focusAccessibility moves VoiceOver to v, and keyboard focus to its stop.

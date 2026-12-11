@@ -2,9 +2,11 @@ package web
 
 import (
 	"bytes"
+	"encoding/binary"
 	"go/constant"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/webgl"
@@ -84,6 +86,18 @@ func TestWebGPUDescriptorMappings(t *testing.T) {
 		{driver.GPUFormatDepth24Plus, "depth24plus"},
 		{driver.GPUFormatDepth24PlusStencil8, "depth24plus-stencil8"},
 		{driver.GPUFormatDepth32Float, "depth32float"},
+		{driver.GPUFormatBC1RGBAUnorm, "bc1-rgba-unorm"},
+		{driver.GPUFormatBC1RGBAUnormSRGB, "bc1-rgba-unorm-srgb"},
+		{driver.GPUFormatBC3RGBAUnorm, "bc3-rgba-unorm"},
+		{driver.GPUFormatBC3RGBAUnormSRGB, "bc3-rgba-unorm-srgb"},
+		{driver.GPUFormatBC7RGBAUnorm, "bc7-rgba-unorm"},
+		{driver.GPUFormatBC7RGBAUnormSRGB, "bc7-rgba-unorm-srgb"},
+		{driver.GPUFormatETC2RGB8Unorm, "etc2-rgb8unorm"},
+		{driver.GPUFormatETC2RGB8UnormSRGB, "etc2-rgb8unorm-srgb"},
+		{driver.GPUFormatETC2RGBA8Unorm, "etc2-rgba8unorm"},
+		{driver.GPUFormatETC2RGBA8UnormSRGB, "etc2-rgba8unorm-srgb"},
+		{driver.GPUFormatASTC4x4Unorm, "astc-4x4-unorm"},
+		{driver.GPUFormatASTC4x4UnormSRGB, "astc-4x4-unorm-srgb"},
 	}
 	for _, tc := range formats {
 		if got := wgslTextureFormat(tc.f); got != tc.s {
@@ -100,6 +114,9 @@ func TestWebGPUDescriptorMappings(t *testing.T) {
 	}
 	if u := webgpuBufferUsage(driver.GPUBufferIndex | driver.GPUBufferStorage | driver.GPUBufferCopySrc); u != (webgpuBufIndex | webgpuBufStorage | webgpuBufCopySrc | webgpuBufCopyDst) {
 		t.Errorf("webgpuBufferUsage storage = 0x%x, unexpected", u)
+	}
+	if u := webgpuBufferUsage(driver.GPUBufferIndirect); u != (webgpuBufIndirect | webgpuBufCopyDst) {
+		t.Errorf("webgpuBufferUsage indirect = 0x%x, want 0x%x", u, webgpuBufIndirect|webgpuBufCopyDst)
 	}
 
 	// Single-sample color texture gets COPY_SRC|COPY_DST; MSAA and depth textures do not.
@@ -342,5 +359,90 @@ func TestCompileSeparateStageShaders(t *testing.T) {
 	}
 	if wgpu.SharedModule || wgpu.VertexWGSL == "" || wgpu.FragmentWGSL == "" {
 		t.Fatalf("expected non-shared WGSL modules, got %+v", wgpu)
+	}
+}
+
+func TestWebGPUFragmentTargets(t *testing.T) {
+	// Depth-only pipeline (Targets empty, DepthStencil set) must NOT inject a synthetic surface color target.
+	depthOnly := webgpuFragmentTargets(driver.GPUPipelineDesc{
+		DepthStencil: &driver.GPUDepthStencilState{
+			Format:       driver.GPUFormatDepth32Float,
+			DepthWrite:   true,
+			DepthCompare: driver.GPUCompareLess,
+		},
+	}, "bgra8unorm")
+	if len(depthOnly) != 0 {
+		t.Fatalf("depth-only targets = %v, want empty slice", depthOnly)
+	}
+
+	// Pipeline with neither Targets nor DepthStencil falls back to the surface color target.
+	fallback := webgpuFragmentTargets(driver.GPUPipelineDesc{}, "bgra8unorm")
+	if len(fallback) != 1 {
+		t.Fatalf("fallback targets len = %d, want 1", len(fallback))
+	}
+	if m, _ := fallback[0].(map[string]any); m["format"] != "bgra8unorm" {
+		t.Fatalf("fallback target format = %v, want bgra8unorm", m["format"])
+	}
+
+	// Explicit color targets are preserved with format and writeMask.
+	explicit := webgpuFragmentTargets(driver.GPUPipelineDesc{
+		Targets: []driver.GPUColorTargetState{{
+			Format:    driver.GPUFormatRGBA8Unorm,
+			WriteMask: driver.GPUColorWriteRed | driver.GPUColorWriteAlpha,
+		}},
+		DepthStencil: &driver.GPUDepthStencilState{Format: driver.GPUFormatDepth24Plus},
+	}, "bgra8unorm")
+	if len(explicit) != 1 {
+		t.Fatalf("explicit targets len = %d, want 1", len(explicit))
+	}
+	if m, _ := explicit[0].(map[string]any); m["format"] != "rgba8unorm" || m["writeMask"] != int(driver.GPUColorWriteRed|driver.GPUColorWriteAlpha) {
+		t.Fatalf("explicit target = %v", m)
+	}
+}
+
+func TestCompileWebGPUVoidFragmentShader(t *testing.T) {
+	ir := samplePipelineIR()
+	ir.FragmentVoid = true
+	ir.FragmentEntry = "fs_shadow"
+	ir.FragmentFunc = shaderir.FragmentFunc{
+		Block: &shaderir.Block{
+			Stmts: []shaderir.Stmt{{Type: shaderir.Discard}},
+		},
+	}
+	wgpu, err := compileWebGPUShaders(
+		driver.GPUShaderStage{IR: ir, EntryPoint: "vs_main"},
+		driver.GPUShaderStage{IR: ir, EntryPoint: "fs_shadow"},
+	)
+	if err != nil {
+		t.Fatalf("compileWebGPUShaders void fragment: %v", err)
+	}
+	if !strings.Contains(wgpu.FragmentWGSL, "@fragment fn fs_shadow(") || strings.Contains(wgpu.FragmentWGSL, "-> @location(0)") {
+		t.Errorf("unexpected void-fragment WGSL:\n%s", wgpu.FragmentWGSL)
+	}
+}
+
+func TestDecodeWebGPUTimestamps(t *testing.T) {
+	raw := make([]byte, 32)
+	binary.LittleEndian.PutUint64(raw[0:8], 10_000)
+	binary.LittleEndian.PutUint64(raw[8:16], 160_000)
+	binary.LittleEndian.PutUint64(raw[16:24], 500_000)
+	binary.LittleEndian.PutUint64(raw[24:32], 400_000) // backwards clamps to 0
+
+	passes := []webgpuTimedPass{
+		{label: "pass-a", passIndex: 0, queryID: 0},
+		{label: "pass-b", passIndex: 2, queryID: 55},
+	}
+	got := decodeWebGPUTimestamps(raw, passes)
+	if len(got) != 2 {
+		t.Fatalf("decodeWebGPUTimestamps len = %d, want 2", len(got))
+	}
+	if got[0].Label != "pass-a" || got[0].PassIndex != 0 || got[0].QueryID != 0 || got[0].Duration != 150*time.Microsecond {
+		t.Errorf("got[0] = %+v, want pass-a@0 150us", got[0])
+	}
+	if got[1].Label != "pass-b" || got[1].PassIndex != 2 || got[1].QueryID != 55 || got[1].Duration != 0 {
+		t.Errorf("got[1] = %+v, want pass-b@2 q=55 0", got[1])
+	}
+	if short := decodeWebGPUTimestamps(raw[:16], passes); short != nil {
+		t.Errorf("truncated buffer decoded %+v, want nil", short)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -541,7 +542,7 @@ func TestAttachOpenedSurfaces(t *testing.T) {
 	}), Options{Windows: &core.WindowOptions{Width: 300, Height: 200}})
 	defer e.Close()
 	app.wait(t, "the main window to open", func() bool { return len(app.items(driver.ItemOpenSurface)) == 1 })
-	cfg := app.items(driver.ItemOpenSurface)[0].Surface
+	cfg := app.items(driver.ItemOpenSurface)[0].Surface()
 	if cfg.ID != 1 || cfg.Width != 300 {
 		t.Fatalf("opened %+v", cfg)
 	}
@@ -558,7 +559,7 @@ func TestAttachOpenedSurfaces(t *testing.T) {
 	we.Dispatch(driver.Event{Kind: driver.EventWindowClose})
 	win.wait(t, "the window to be destroyed", func() bool {
 		for _, it := range win.items(driver.ItemWindow) {
-			if it.Window.Action == driver.WindowDestroy {
+			if it.Window().Action == driver.WindowDestroy {
 				return true
 			}
 		}
@@ -778,6 +779,58 @@ func TestDisplaySwitchShowsItsEnvironmentWithItsSize(t *testing.T) {
 	}
 }
 
+func TestRotationShowsInterfaceOrientationWithSizeAndSafeArea(t *testing.T) {
+	portraitSize := driver.Size{Width: 390, Height: 844}
+	landscapeSize := driver.Size{Width: 844, Height: 390}
+	portraitEnv := driver.Environment{
+		SafeArea:             driver.Edges{Top: 59, Bottom: 34},
+		InterfaceOrientation: driver.OrientationPortrait,
+	}
+	leftEnv := driver.Environment{
+		SafeArea:             driver.Edges{Right: 59, Bottom: 21},
+		InterfaceOrientation: driver.OrientationLandscapeLeft,
+	}
+	rightEnv := driver.Environment{
+		SafeArea:             driver.Edges{Left: 59, Bottom: 21},
+		InterfaceOrientation: driver.OrientationLandscapeRight,
+	}
+	type seen struct {
+		size   driver.Size
+		safe   driver.Edges
+		orient driver.Orientation
+	}
+	var mu sync.Mutex
+	var runs []seen
+	p := &recorder{mounted: make(chan struct{}, 1)}
+	e := Start(p, func(cx *core.Scope) core.Node {
+		cx.Effect(func() {
+			s := seen{cx.Env().Window(), cx.Env().SafeArea(), cx.Env().InterfaceOrientation()}
+			mu.Lock()
+			runs = append(runs, s)
+			mu.Unlock()
+		})
+		return core.View{}
+	}, Options{Size: portraitSize, Environment: portraitEnv})
+	defer e.Close()
+	<-p.mounted
+
+	e.ResizeWithEnvironment(landscapeSize, driver.Geometry{}, leftEnv)
+	e.Sync()
+	e.ResizeWithEnvironment(landscapeSize, driver.Geometry{}, rightEnv)
+	e.Sync()
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []seen{
+		{portraitSize, portraitEnv.SafeArea, driver.OrientationPortrait},
+		{landscapeSize, leftEnv.SafeArea, driver.OrientationLandscapeLeft},
+		{landscapeSize, rightEnv.SafeArea, driver.OrientationLandscapeRight},
+	}
+	if !slices.Equal(runs, want) {
+		t.Errorf("runs %+v, want %+v", runs, want)
+	}
+}
+
 func TestStartLaysOutWithItsGeometry(t *testing.T) {
 	// An app started on a half-open foldable: its first commit has the two regions the start's size came with, not one replaced by them in the next.
 	p := &recorder{mounted: make(chan struct{}, 1)}
@@ -879,7 +932,7 @@ func TestFrameRequestsStayOnTheirSurface(t *testing.T) {
 	for _, b := range app.batches {
 		for _, item := range b.Items {
 			if item.Kind == driver.ItemOpenSurface {
-				ids = append(ids, item.Surface.ID)
+				ids = append(ids, item.Surface().ID)
 			}
 		}
 	}
@@ -917,5 +970,98 @@ func TestFrameRequestsStayOnTheirSurface(t *testing.T) {
 	e.Sync()
 	if len(seen) != 2 || <-seen != 30 || <-seen != 0 {
 		t.Fatal("the first surface's frame did not reach it and the app")
+	}
+}
+
+type probeFunc func(surface uint32, group driver.EnvLazy, env *driver.Environment)
+
+func (f probeFunc) ProbeEnv(surface uint32, group driver.EnvLazy, env *driver.Environment) {
+	f(surface, group, env)
+}
+
+func TestEnvProbeAppliesPinAndUpdatesRaw(t *testing.T) {
+	p := &recorder{}
+	probed := 0
+	var pinGPU atomic.Bool
+	pinGPU.Store(false)
+	var seenGPU []bool
+	e := Start(p, func(cx *core.Scope) core.Node {
+		cx.Effect(func() {
+			seenGPU = append(seenGPU, cx.Env().SupportsGPU())
+		})
+		return core.View{}
+	}, Options{
+		Environment: driver.Environment{OS: driver.OSMacOS, Lazy: driver.EnvLazyGPU},
+		EnvProbe: probeFunc(func(_ uint32, group driver.EnvLazy, env *driver.Environment) {
+			if group&driver.EnvLazyGPU != 0 {
+				probed++
+				env.GPU = true
+			}
+		}),
+		Pin: func(env driver.Environment) driver.Environment {
+			if !pinGPU.Load() {
+				env.GPU = false
+			}
+			return env
+		},
+	})
+	defer e.Close()
+	e.Sync()
+	if probed != 1 {
+		t.Fatalf("probed = %d, want 1", probed)
+	}
+	if len(seenGPU) != 1 || seenGPU[0] {
+		t.Fatalf("pinned GPU = %v, want [false]", seenGPU)
+	}
+	// Lifting the pin and repinning must reflect the probed raw value (true) without re-probing.
+	pinGPU.Store(true)
+	e.Repin()
+	e.Sync()
+	if probed != 1 {
+		t.Fatalf("after Repin, probed = %d, want 1", probed)
+	}
+	if len(seenGPU) != 2 || !seenGPU[1] {
+		t.Fatalf("after Repin, seenGPU = %v, want [false true]", seenGPU)
+	}
+}
+
+func TestAuthoredFontSizesIgnoresPlatformTypeScale(t *testing.T) {
+	p := &recorder{}
+	var seenFontScales []float32
+	e := Start(p, func(cx *core.Scope) core.Node {
+		cx.Effect(func() {
+			seenFontScales = append(seenFontScales, cx.Env().FontScale())
+		})
+		return core.Text{Content: "Aa", Style: core.Style{FontSize: 13}}
+	}, Options{
+		Size:              driver.Size{Width: 100, Height: 100},
+		Environment:       driver.Environment{OS: driver.OSAndroid, Idiom: driver.IdiomPhone, TypeScale: 17.0 / 13},
+		AuthoredFontSizes: true,
+	})
+	defer e.Close()
+	e.Sync()
+	lastFontSize := func() driver.Points {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		var size driver.Points
+		for _, b := range p.batches {
+			for _, it := range b.Items {
+				if it.Kind == driver.ItemText {
+					size = it.Text.Style.Font.Size
+				}
+			}
+		}
+		return size
+	}
+	if got := lastFontSize(); got != 13 {
+		t.Fatalf("initial font size = %v, want authored 13", got)
+	}
+	e.SetEnvironment(driver.Environment{OS: driver.OSAndroid, Idiom: driver.IdiomPhone, TypeScale: 17.0 / 13, FontScale: 2})
+	e.Sync()
+	if got := lastFontSize(); got != 26 {
+		t.Fatalf("scaled font size = %v, want 26 (authored 13 * FontScale 2)", got)
+	}
+	if len(seenFontScales) != 2 || seenFontScales[0] != 1 || seenFontScales[1] != 2 {
+		t.Fatalf("FontScale = %v, want [1 2]", seenFontScales)
 	}
 }

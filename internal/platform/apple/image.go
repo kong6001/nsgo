@@ -16,31 +16,34 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
-	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
+	"github.com/nsgo-dev/nsgo/internal/platform/svgdecode"
 )
 
 var (
-	cfDataCreate                 func(alloc uintptr, bytes *byte, n int) uintptr
-	cfDictionaryGetValue         func(dict, key uintptr) uintptr
-	cfNumberGetValue             func(num uintptr, kind int, value unsafe.Pointer) bool
-	cgImageGetWidth              func(uintptr) int
-	cgImageGetHeight             func(uintptr) int
-	cgImageGetAlphaInfo          func(uintptr) uint32
-	cgImageSourceCreateWithData  func(data, options uintptr) uintptr
-	cgImageSourceCopyProperties  func(src uintptr, i int, options uintptr) uintptr
-	cgImageSourceCreateThumbnail func(src uintptr, i int, options uintptr) uintptr
-	cgImageSourceGetCount        func(src uintptr) int
-	cgColorSpaceCreateWithName   func(name uintptr) uintptr
-	cgDataProviderCreateWithData func(data uintptr) uintptr
-	cgImageCreate                func(w, h, bits, pixelBits, row int, space uintptr, info uint32, provider, decode uintptr, interpolate bool, intent int32) uintptr
-	srgb                         uintptr
-	cgExtendedLinearSRGB         uintptr
-	cgITUR2100PQ                 uintptr
-	cgITUR2100HLG                uintptr
-	cgDisplayP3                  uintptr
-	cfTrue                       uintptr
+	cfDataCreate                    func(alloc uintptr, bytes *byte, n int) uintptr
+	cfDictionaryGetValue            func(dict, key uintptr) uintptr
+	cfNumberGetValue                func(num uintptr, kind int, value unsafe.Pointer) bool
+	cgImageGetWidth                 func(uintptr) int
+	cgImageGetHeight                func(uintptr) int
+	cgImageGetAlphaInfo             func(uintptr) uint32
+	cgImageGetColorSpace            func(uintptr) uintptr
+	cgImageCreateCopyWithColorSpace func(image, space uintptr) uintptr
+	cgImageSourceCreateWithData     func(data, options uintptr) uintptr
+	cgImageSourceCopyProperties     func(src uintptr, i int, options uintptr) uintptr
+	cgImageSourceCreateImage        func(src uintptr, i int, options uintptr) uintptr
+	cgImageSourceCreateThumbnail    func(src uintptr, i int, options uintptr) uintptr
+	cgImageSourceGetCount           func(src uintptr) int
+	cgColorSpaceCreateWithName      func(name uintptr) uintptr
+	cgDataProviderCreateWithData    func(data uintptr) uintptr
+	cgImageCreate                   func(w, h, bits, pixelBits, row int, space uintptr, info uint32, provider, decode uintptr, interpolate bool, intent int32) uintptr
+	srgb                            uintptr
+	cgExtendedLinearSRGB            uintptr
+	cgITUR2100PQ                    uintptr
+	cgITUR2100HLG                   uintptr
+	cgDisplayP3                     uintptr
+	cfTrue                          uintptr
 	// The dictionaries of the animated formats, each with its delay keys
 	// (unclamped first) and loop count.
 	animatedKeys                  [][4]uintptr
@@ -50,6 +53,9 @@ var (
 
 	ciOnce    sync.Once
 	ciContext objc.ID
+
+	imageIOOnce        sync.Once
+	hdrColorSpacesOnce sync.Once
 
 	selNew, selRelease    = sel("new"), sel("release")
 	selSetFrame           = sel("setFrame:")
@@ -62,7 +68,6 @@ var (
 )
 
 func loadImage(cf, cg uintptr) {
-	io := load("/System/Library/Frameworks/ImageIO.framework/ImageIO")
 	reg := purego.RegisterLibFunc
 	reg(&cfDataCreate, cf, "CFDataCreate")
 	reg(&cfDictionaryGetValue, cf, "CFDictionaryGetValue")
@@ -70,49 +75,68 @@ func loadImage(cf, cg uintptr) {
 	reg(&cgImageGetWidth, cg, "CGImageGetWidth")
 	reg(&cgImageGetHeight, cg, "CGImageGetHeight")
 	reg(&cgImageGetAlphaInfo, cg, "CGImageGetAlphaInfo")
-	reg(&cgImageSourceCreateWithData, io, "CGImageSourceCreateWithData")
-	reg(&cgImageSourceCopyProperties, io, "CGImageSourceCopyPropertiesAtIndex")
-	reg(&cgImageSourceCreateThumbnail, io, "CGImageSourceCreateThumbnailAtIndex")
-	reg(&cgImageSourceGetCount, io, "CGImageSourceGetCount")
+	reg(&cgImageGetColorSpace, cg, "CGImageGetColorSpace")
+	reg(&cgImageCreateCopyWithColorSpace, cg, "CGImageCreateCopyWithColorSpace")
 	reg(&cgColorSpaceCreateWithName, cg, "CGColorSpaceCreateWithName")
 	reg(&cgDataProviderCreateWithData, cg, "CGDataProviderCreateWithCFData")
 	reg(&cgImageCreate, cg, "CGImageCreate")
 	srgb = cgColorSpaceCreateWithName(constant(cg, "kCGColorSpaceSRGB"))
-	loadColorSpace := func(name string) uintptr {
-		if sym, err := purego.Dlsym(cg, name); err == nil && sym != 0 {
-			if ref := **(**uintptr)(unsafe.Pointer(&sym)); ref != 0 {
-				return cgColorSpaceCreateWithName(ref)
-			}
-		}
-		return 0
-	}
-	cgExtendedLinearSRGB = loadColorSpace("kCGColorSpaceExtendedLinearSRGB")
-	cgITUR2100PQ = loadColorSpace("kCGColorSpaceITUR_2100_PQ")
-	cgITUR2100HLG = loadColorSpace("kCGColorSpaceITUR_2100_HLG")
-	cgDisplayP3 = loadColorSpace("kCGColorSpaceDisplayP3")
-	for _, k := range [][4]string{
-		{"kCGImagePropertyGIFDictionary", "kCGImagePropertyGIFUnclampedDelayTime", "kCGImagePropertyGIFDelayTime", "kCGImagePropertyGIFLoopCount"},
-		{"kCGImagePropertyWebPDictionary", "kCGImagePropertyWebPUnclampedDelayTime", "kCGImagePropertyWebPDelayTime", "kCGImagePropertyWebPLoopCount"},
-		{"kCGImagePropertyPNGDictionary", "kCGImagePropertyAPNGUnclampedDelayTime", "kCGImagePropertyAPNGDelayTime", "kCGImagePropertyAPNGLoopCount"},
-	} {
-		var keys [4]uintptr
-		for i, name := range k {
-			if sym, err := purego.Dlsym(io, name); err == nil && sym != 0 {
-				keys[i] = **(**uintptr)(unsafe.Pointer(&sym))
-			}
-		}
-		if keys[0] != 0 {
-			animatedKeys = append(animatedKeys, keys)
-		}
-	}
 	cfTrue = constant(cf, "kCFBooleanTrue")
-	keyWidth = constant(io, "kCGImagePropertyPixelWidth")
-	keyHeight = constant(io, "kCGImagePropertyPixelHeight")
-	keyTurn = constant(io, "kCGImagePropertyOrientation")
-	keyAlways = constant(io, "kCGImageSourceCreateThumbnailFromImageAlways")
-	keyUpright = constant(io, "kCGImageSourceCreateThumbnailWithTransform")
-	keyMax = constant(io, "kCGImageSourceThumbnailMaxPixelSize")
-	keyDecodeNow = constant(io, "kCGImageSourceShouldCacheImmediately")
+}
+
+// ensureImageIO loads ImageIO.framework and binds its symbols and property
+// keys once, on first raster image decode or encode, rather than in init().
+func ensureImageIO() {
+	imageIOOnce.Do(func() {
+		io := load("/System/Library/Frameworks/ImageIO.framework/ImageIO")
+		reg := purego.RegisterLibFunc
+		reg(&cgImageSourceCreateWithData, io, "CGImageSourceCreateWithData")
+		reg(&cgImageSourceCopyProperties, io, "CGImageSourceCopyPropertiesAtIndex")
+		reg(&cgImageSourceCreateImage, io, "CGImageSourceCreateImageAtIndex")
+		reg(&cgImageSourceCreateThumbnail, io, "CGImageSourceCreateThumbnailAtIndex")
+		reg(&cgImageSourceGetCount, io, "CGImageSourceGetCount")
+		for _, k := range [][4]string{
+			{"kCGImagePropertyGIFDictionary", "kCGImagePropertyGIFUnclampedDelayTime", "kCGImagePropertyGIFDelayTime", "kCGImagePropertyGIFLoopCount"},
+			{"kCGImagePropertyWebPDictionary", "kCGImagePropertyWebPUnclampedDelayTime", "kCGImagePropertyWebPDelayTime", "kCGImagePropertyWebPLoopCount"},
+			{"kCGImagePropertyPNGDictionary", "kCGImagePropertyAPNGUnclampedDelayTime", "kCGImagePropertyAPNGDelayTime", "kCGImagePropertyAPNGLoopCount"},
+		} {
+			var keys [4]uintptr
+			for i, name := range k {
+				if sym, err := purego.Dlsym(io, name); err == nil && sym != 0 {
+					keys[i] = **(**uintptr)(unsafe.Pointer(&sym))
+				}
+			}
+			if keys[0] != 0 {
+				animatedKeys = append(animatedKeys, keys)
+			}
+		}
+		keyWidth = constant(io, "kCGImagePropertyPixelWidth")
+		keyHeight = constant(io, "kCGImagePropertyPixelHeight")
+		keyTurn = constant(io, "kCGImagePropertyOrientation")
+		keyAlways = constant(io, "kCGImageSourceCreateThumbnailFromImageAlways")
+		keyUpright = constant(io, "kCGImageSourceCreateThumbnailWithTransform")
+		keyMax = constant(io, "kCGImageSourceThumbnailMaxPixelSize")
+		keyDecodeNow = constant(io, "kCGImageSourceShouldCacheImmediately")
+	})
+}
+
+// ensureHDRColorSpaces creates the wide-gamut and HDR color spaces used by
+// Metal GPU views once, on first use, instead of during package init().
+func ensureHDRColorSpaces() {
+	hdrColorSpacesOnce.Do(func() {
+		loadColorSpace := func(name string) uintptr {
+			if sym, err := purego.Dlsym(cgLib, name); err == nil && sym != 0 {
+				if ref := **(**uintptr)(unsafe.Pointer(&sym)); ref != 0 {
+					return cgColorSpaceCreateWithName(ref)
+				}
+			}
+			return 0
+		}
+		cgExtendedLinearSRGB = loadColorSpace("kCGColorSpaceExtendedLinearSRGB")
+		cgITUR2100PQ = loadColorSpace("kCGColorSpaceITUR_2100_PQ")
+		cgITUR2100HLG = loadColorSpace("kCGColorSpaceITUR_2100_HLG")
+		cgDisplayP3 = loadColorSpace("kCGColorSpaceDisplayP3")
+	})
 }
 
 // request is how an image view shows what it loads.
@@ -123,6 +147,7 @@ type request struct {
 	scale    float64 // the image's pixels per point at its natural size
 	blur     float64 // points
 	sampling driver.ImageSampling
+	limit    int  // the longest side to decode at, in pixels; 0 for none
 	still    bool // decode only the first frame
 }
 
@@ -147,14 +172,20 @@ func (r request) pointsPerPixel(w, h float64) float64 {
 // maxPixels returns the longer side to decode a w×h image at so it stays
 // sharp in the view, or 0 to decode all of it.
 func (r request) maxPixels(w, h float64) float64 {
-	ppp := r.pointsPerPixel(w, h)
-	if r.sampling == driver.ImageSamplingNearest || ppp == 0 {
+	long := max(w, h)
+	if r.sampling == driver.ImageSamplingNearest || long <= 0 {
 		return 0
 	}
-	if m := math.Ceil(max(w, h) * ppp * r.ratio); m < max(w, h) {
-		return m
+	m := 0.0
+	if ppp := r.pointsPerPixel(w, h); ppp != 0 {
+		if v := math.Ceil(long * ppp * r.ratio); v < long {
+			m = v
+		}
 	}
-	return 0
+	if limit := float64(r.limit); limit > 0 && limit < long && (m == 0 || limit < m) {
+		return limit
+	}
+	return m
 }
 
 // decoded is a CGImage ImageIO decoded, released by its holder, and the
@@ -174,8 +205,32 @@ type decoded struct {
 	alpha  map[uintptr]imageAlpha
 }
 
-// maxFrames bounds the frames of an animated image, as NSH's iOS does.
-const maxFrames = 600
+const (
+	// maxFrames bounds the frames of an animated image, as NSH's iOS does.
+	maxFrames = 600
+	// maxAnimationBytes bounds the total decoded pixel buffer of an animated
+	// image, matching imagedecode.MaxAnimationBytes (48 MiB): larger animations
+	// decode their first frame only.
+	maxAnimationBytes = 48 << 20
+)
+
+// animatedFrameLimit returns how many frames of a w×h animation fit within
+// budget bytes, matching imagedecode's rule: all frames when they fit, or 1
+// still frame when they exceed budget.
+func animatedFrameLimit(frames, w, h int, budget int64) int {
+	if frames <= 1 || budget <= 0 || w <= 0 || h <= 0 {
+		return min(max(frames, 0), 1)
+	}
+	maxPixels := budget / 4
+	if int64(w) > maxPixels/int64(h) {
+		return 1
+	}
+	frameBytes := int64(w) * int64(h) * 4
+	if int64(frames) > budget/frameBytes {
+		return 1
+	}
+	return frames
+}
 
 // release releases the images d holds.
 func (d *decoded) release() {
@@ -225,14 +280,22 @@ func decode(ctx context.Context, data []byte, r request) (decoded, error) {
 	if len(data) == 0 {
 		return decoded{}, errors.New("apple: empty image data")
 	}
-	done, err := imagedecode.Wait(ctx)
+	done, err := svgdecode.Wait(ctx)
 	if err != nil {
 		return decoded{}, err
 	}
 	defer done()
-	if imagedecode.Sniff(data) == imagedecode.SVG {
+	if svgdecode.Sniff(data) {
 		return decodeSVG(data, r)
 	}
+	if driver.IsKTX2(data) {
+		comp, err := driver.ParseKTX2(data)
+		if err != nil {
+			return decoded{}, err
+		}
+		return decodeCompressed(comp, r)
+	}
+	ensureImageIO()
 	cfData := cfDataCreate(0, &data[0], len(data))
 	defer Release(cfData)
 	src := cgImageSourceCreateWithData(cfData, 0)
@@ -265,17 +328,23 @@ func decode(ctx context.Context, data []byte, r request) (decoded, error) {
 	}
 	// An animated image plays unblurred, as NSH's does.
 	if !r.still && r.blur <= 0 {
-		if delays, loops, ok := animation(src); ok {
-			d := decoded{image: img, width: w, height: h, scale: r.scale, points: pointsOf(w, h, r.scale), frames: []uintptr{img}, loops: loops}
-			for i := 1; i < len(delays); i++ {
-				f := cgImageSourceCreateThumbnail(src, i, opts)
-				if f == 0 {
-					break
+		n := min(cgImageSourceGetCount(src), maxFrames)
+		if animatedFrameLimit(n, cgImageGetWidth(img), cgImageGetHeight(img), maxAnimationBytes) > 1 {
+			if delays, loops, ok := animation(src); ok {
+				d := decoded{image: img, width: w, height: h, scale: r.scale, points: pointsOf(w, h, r.scale), frames: make([]uintptr, 1, len(delays)), loops: loops}
+				d.frames[0] = img
+				for i := 1; i < len(delays); i++ {
+					f := cgImageSourceCreateThumbnail(src, i, opts)
+					if f == 0 {
+						break
+					}
+					d.frames = append(d.frames, f)
 				}
-				d.frames = append(d.frames, f)
+				if len(d.frames) > 1 {
+					d.delays = delays[:len(d.frames)]
+					return d, nil
+				}
 			}
-			d.delays = delays[:len(d.frames)]
-			return d, nil
 		}
 	}
 	if r.blur > 0 {
@@ -299,6 +368,12 @@ func LoadStillImage(ctx context.Context, src driver.ImageSource) (uintptr, CGSiz
 	var img decoded
 	if src.Pixels != nil {
 		img = pixelsImage(src, r)
+	} else if src.Compressed != nil {
+		var err error
+		img, err = decodeCompressed(src.Compressed, r)
+		if err != nil {
+			return 0, CGSize{}
+		}
 	} else {
 		data, err := imageload.Load(ctx, src, nil)
 		if err != nil || ctx.Err() != nil {
@@ -317,29 +392,119 @@ func LoadStillImage(ctx context.Context, src driver.ImageSource) (uintptr, CGSiz
 // resize mode enlarges the raster; at its own size for the screen before
 // layout. Its size is the document's, in points.
 func decodeSVG(data []byte, r request) (decoded, error) {
-	opts := imagedecode.Options{Layout: imagedecode.RGBA, Scale: float32(max(r.ratio, 1))}
+	cover := 0
 	if r.view.Width > 0 && r.view.Height > 0 && r.mode != driver.Center {
-		opts.Cover = int(math.Ceil(max(r.view.Width, r.view.Height) * max(r.ratio, 1)))
+		cover = int(math.Ceil(max(r.view.Width, r.view.Height) * max(r.ratio, 1)))
 	}
-	img, err := imagedecode.Decode(data, opts)
+	pix, w, h, size, err := svgdecode.Decode(data, cover, float32(max(r.ratio, 1)))
 	if err != nil {
 		return decoded{}, err
 	}
-	cg := rgbaImage(img.Frames[0].Pix, img.Width, img.Height)
+	cg := rgbaImage(pix, w, h)
 	if cg == 0 {
 		return decoded{}, errors.New("apple: cannot make the SVG's image")
 	}
 	// Points per pixel of the raster: the contents scale that shows it at
 	// the document's size.
-	scale := float64(img.Width) / max(float64(img.Size.Width), 1)
+	scale := float64(w) / max(float64(size.Width), 1)
 	if r.blur > 0 {
 		if out := blur(cg, r.blur*scale); out != 0 {
 			Release(cg)
 			cg = out
 		}
 	}
-	return decoded{image: cg, width: math.Round(float64(img.Size.Width)), height: math.Round(float64(img.Size.Height)),
-		scale: scale, points: img.Size}, nil
+	return decoded{image: cg, width: math.Round(float64(size.Width)), height: math.Round(float64(size.Height)),
+		scale: scale, points: size}, nil
+}
+
+// StillRGBA is a single decoded premultiplied RGBA bitmap for macOS cursors and
+// menu icons, decoded with CoreGraphics for raster images and svgdecode for SVG.
+type StillRGBA struct {
+	Pix    []byte
+	Width  int
+	Height int
+	Size   driver.Size
+	IsSVG  bool
+}
+
+// DecodeStillRGBA decodes data into a premultiplied sRGB RGBA bitmap, using
+// svgdecode for SVG and CoreGraphics for raster formats.
+func DecodeStillRGBA(data []byte, cover int, scale float32) (*StillRGBA, error) {
+	if len(data) == 0 {
+		return nil, errors.New("apple: empty image data")
+	}
+	if svgdecode.Sniff(data) {
+		pix, w, h, size, err := svgdecode.Decode(data, cover, scale)
+		if err != nil {
+			return nil, err
+		}
+		return &StillRGBA{Pix: pix, Width: w, Height: h, Size: size, IsSVG: true}, nil
+	}
+	r := request{scale: 1, ratio: 1, still: true}
+	d, err := decode(context.Background(), data, r)
+	if err != nil {
+		return nil, err
+	}
+	if d.image == 0 {
+		return nil, errors.New("apple: cannot decode the image")
+	}
+	defer Release(d.image)
+	w, h := int(cgImageGetWidth(d.image)), int(cgImageGetHeight(d.image))
+	if w <= 0 || h <= 0 {
+		return nil, errors.New("apple: image has no pixels")
+	}
+	bitmapsLoaded.Do(loadBitmaps)
+	const premultipliedLast = 1
+	ctx := cgBitmapContextCreate(0, uintptr(w), uintptr(h), 8, uintptr(w*4), srgb, premultipliedLast)
+	if ctx == 0 {
+		return nil, errors.New("apple: cannot allocate RGBA bitmap")
+	}
+	defer Release(ctx)
+	cgContextDrawImage(ctx, Rect(0, 0, float64(w), float64(h)), d.image)
+	ptr := cgBitmapContextGetData(ctx)
+	pix := make([]byte, w*h*4)
+	copy(pix, unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&ptr))), w*h*4))
+	return &StillRGBA{
+		Pix:    pix,
+		Width:  w,
+		Height: h,
+		Size:   driver.Size{Width: driver.Points(w), Height: driver.Points(h)},
+	}, nil
+}
+
+// cgColorSpace returns the CoreGraphics CGColorSpaceRef for cs, defaulting to
+// sRGB for ImageColorSpaceSRGB or if the requested named space is unavailable.
+func cgColorSpace(cs driver.ImageColorSpace) uintptr {
+	switch cs {
+	case driver.ImageColorSpaceDisplayP3:
+		ensureHDRColorSpaces()
+		if cgDisplayP3 != 0 {
+			return cgDisplayP3
+		}
+	case driver.ImageColorSpaceExtendedLinearSRGB:
+		ensureHDRColorSpaces()
+		if cgExtendedLinearSRGB != 0 {
+			return cgExtendedLinearSRGB
+		}
+	}
+	return srgb
+}
+
+// retagColorSpace returns a CGImage re-tagged with cs (releasing img when a
+// copy is created), or img unchanged when cs is sRGB or retagging fails.
+func retagColorSpace(img uintptr, cs driver.ImageColorSpace) uintptr {
+	if img == 0 || cs == driver.ImageColorSpaceSRGB {
+		return img
+	}
+	space := cgColorSpace(cs)
+	if space == 0 || cgImageGetColorSpace(img) == space {
+		return img
+	}
+	if tagged := cgImageCreateCopyWithColorSpace(img, space); tagged != 0 {
+		Release(img)
+		return tagged
+	}
+	return img
 }
 
 // RGBAImage returns a CGImage of a copy of pix, premultiplied RGBA rows of w
@@ -348,22 +513,33 @@ func RGBAImage(pix []byte, w, h int) uintptr { return rgbaImage(pix, w, h) }
 
 // rgbaImage returns a CGImage of a copy of pix, premultiplied RGBA rows of w pixels, or 0.
 func rgbaImage(pix []byte, w, h int) uintptr {
+	return rgbaImageWithSpace(pix, w, h, srgb)
+}
+
+func rgbaImageInSpace(pix []byte, w, h int, cs driver.ImageColorSpace) uintptr {
+	return rgbaImageWithSpace(pix, w, h, cgColorSpace(cs))
+}
+
+func rgbaImageWithSpace(pix []byte, w, h int, space uintptr) uintptr {
 	if w <= 0 || h <= 0 || len(pix) < w*h*4 {
 		return 0
+	}
+	if space == 0 {
+		space = srgb
 	}
 	cfData := cfDataCreate(0, &pix[0], w*h*4)
 	defer Release(cfData)
 	provider := cgDataProviderCreateWithData(cfData)
 	defer Release(provider)
 	const premultipliedLast = 1
-	return cgImageCreate(w, h, 8, 32, w*4, srgb, premultipliedLast, provider, 0, true, 0)
+	return cgImageCreate(w, h, 8, 32, w*4, space, premultipliedLast, provider, 0, true, 0)
 }
 
 // pixelsImage makes a CGImage of src's pixels, as the core copied them, blurred as r asks: at once, on the main thread, with no load or decode. Its natural size is the one src declares, else a point a pixel.
 func pixelsImage(src driver.ImageSource, r request) decoded {
 	p := src.Pixels
 	w, h := p.Rect.Dx(), p.Rect.Dy()
-	img := rgbaImage(p.Pix, w, h)
+	img := rgbaImageInSpace(p.Pix, w, h, src.ColorSpace)
 	if img == 0 {
 		return decoded{}
 	}
@@ -403,9 +579,21 @@ func imageSize(data []byte) (driver.Size, error) {
 	if len(data) == 0 {
 		return driver.Size{}, errors.New("apple: empty image data")
 	}
-	if imagedecode.Sniff(data) == imagedecode.SVG {
-		return imagedecode.Size(data)
+	if svgdecode.Sniff(data) {
+		return svgdecode.Size(data)
 	}
+	if driver.IsKTX2(data) {
+		return driver.KTX2Size(data)
+	}
+	return cgImageSize(data)
+}
+
+// cgImageSize returns the pixel dimensions of raster image bytes via ImageIO.
+func cgImageSize(data []byte) (driver.Size, error) {
+	if len(data) == 0 {
+		return driver.Size{}, errors.New("apple: empty image data")
+	}
+	ensureImageIO()
 	cfData := cfDataCreate(0, &data[0], len(data))
 	defer Release(cfData)
 	src := cgImageSourceCreateWithData(cfData, 0)
@@ -477,7 +665,7 @@ func hasSource(s driver.ImageSource) bool { return !s.Empty() }
 
 func sameSource(a, b driver.ImageSource) bool {
 	return a.URI == b.URI && len(a.Data) == len(b.Data) && (len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) &&
-		a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
+		a.Compressed.Same(b.Compressed) && a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
 }
 
 // ImageView shows an image view's source, and its placeholder until the
@@ -549,6 +737,8 @@ func (iv *ImageView) Configure(c *driver.ImageConfig) {
 		iv.pending, iv.quiet = true, iv.source
 	} else if old.ResizeMode != c.ResizeMode && iv.source && iv.reduced {
 		iv.pending, iv.quiet = true, true // the mode may show more pixels
+	} else if old.MaxPixels != c.MaxPixels && iv.source {
+		iv.pending, iv.quiet = true, true
 	}
 	iv.render(0)
 }
@@ -578,12 +768,13 @@ func (iv *ImageView) setCorners() {
 }
 
 // Layout fits the image to the view's new size, decoding the source
-// again when the view outgrows the size it was decoded at.
+// again when the view outgrows or shrinks well below the size it was
+// decoded at.
 func (iv *ImageView) Layout(size CGSize) {
 	iv.bounds = size
 	iv.setCorners()
 	iv.render(0)
-	if !iv.source || !iv.reduced || iv.pending {
+	if !iv.source || iv.pending {
 		return
 	}
 	r, w, h := iv.request(iv.ratio), iv.shown.width, iv.shown.height
@@ -592,14 +783,28 @@ func (iv *ImageView) Layout(size CGSize) {
 	}
 	// maxPixels is 0 when the view needs all of the source.
 	have := max(float64(cgImageGetWidth(iv.image)), float64(cgImageGetHeight(iv.image)))
-	if m := r.maxPixels(w, h); m == 0 || m > have*1.25 {
+	// A frame the app draws shows at its own size, so only a decoded
+	// source shrinks.
+	src := iv.config.Source
+	if redecode(iv.reduced, src.Pixels == nil && src.Offscreen == nil && src.Compressed == nil, r.maxPixels(w, h), have) {
 		iv.pending, iv.quiet = true, true
 	}
 }
 
+// redecode reports whether an image decoded with have pixels along its
+// longer side decodes again for a view that needs m (0: all of the
+// source): when the view outgrows a reduced decode, or, for a source that
+// decodes smaller, shrinks well below it.
+func redecode(reduced, shrinks bool, m, have float64) bool {
+	if reduced && (m == 0 || m > have*1.25) {
+		return true
+	}
+	return shrinks && m > 0 && m <= have*0.75
+}
+
 func (iv *ImageView) request(ratio float64) request {
 	return request{mode: iv.config.ResizeMode, view: iv.bounds, ratio: ratio,
-		scale: uriScale(iv.config.Source.URI), blur: float64(iv.config.BlurRadius), sampling: iv.config.Sampling}
+		scale: uriScale(iv.config.Source.URI), blur: float64(iv.config.BlurRadius), sampling: iv.config.Sampling, limit: iv.config.MaxPixels}
 }
 
 // Start loads what Configure or Layout changed, for a screen of ratio
@@ -637,14 +842,56 @@ func (iv *ImageView) Start(ratio float64) {
 		}
 		return
 	}
-	n := iv.load
-	ctx, cancel := context.WithCancel(context.Background())
-	iv.cancel = cancel
+	if src := iv.config.Source; src.Compressed != nil {
+		iv.cancel = nil
+		img, err := decodeCompressed(src.Compressed, iv.request(ratio))
+		if err != nil {
+			if iv.Dispatch != nil {
+				iv.Dispatch(driver.Event{Kind: driver.EventError, Text: err.Error()})
+				iv.Dispatch(driver.Event{Kind: driver.EventLoadEnd})
+			}
+			return
+		}
+		if iv.testsAlpha() {
+			img.prepareAlpha()
+		}
+		iv.show(img, true, 0)
+		if iv.Dispatch != nil {
+			iv.Dispatch(driver.Event{Kind: driver.EventLoad, Size: driver.Size{Width: driver.Points(img.width), Height: driver.Points(img.height)}})
+			iv.Dispatch(driver.Event{Kind: driver.EventLoadEnd})
+		}
+		return
+	}
 	c := iv.config
 	r := iv.request(ratio)
 	alpha := iv.testsAlpha()
 	quiet := iv.quiet
 	iv.quiet = false
+	n := iv.load
+	if !alpha && hasSource(c.Source) {
+		if key, ok := makeDecodedKey(c.Source, r); ok {
+			if hit, found := decodedCache.get(key); found {
+				iv.cancel = nil
+				if !quiet && iv.Dispatch != nil {
+					iv.Dispatch(driver.Event{Kind: driver.EventLoadStart})
+				}
+				iv.show(hit, true, 0)
+				if !quiet && iv.Dispatch != nil {
+					size := driver.Size{Width: driver.Points(hit.width), Height: driver.Points(hit.height)}
+					OnMain(func() {
+						if iv.load != n || iv.closed {
+							return
+						}
+						iv.Dispatch(driver.Event{Kind: driver.EventLoad, Size: size})
+						iv.Dispatch(driver.Event{Kind: driver.EventLoadEnd})
+					})
+				}
+				return
+			}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	iv.cancel = cancel
 	if !quiet {
 		iv.show(decoded{}, false, 0)
 		if hasSource(c.Placeholder) {
@@ -686,8 +933,15 @@ func (iv *ImageView) fetch(ctx context.Context, n int, src driver.ImageSource, r
 	var img decoded
 	if err == nil {
 		img, err = decode(ctx, data, r)
-		if err == nil && alpha {
-			img.prepareAlpha()
+		if err == nil {
+			if source {
+				if key, ok := makeDecodedKey(src, r); ok {
+					decodedCache.put(key, img)
+				}
+			}
+			if alpha {
+				img.prepareAlpha()
+			}
 		}
 	}
 	OnMain(func() {

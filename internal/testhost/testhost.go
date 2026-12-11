@@ -55,9 +55,10 @@ type Options struct {
 	DiskSpace driver.DiskSpaceResult
 	// UserDirs pins core.Scope.UserDir's folders, one left out unavailable; nil gives each a directory of the test's temporary one.
 	UserDirs map[core.StandardDir]string
-	// Observe sees every batch the engine sends, on the engine's goroutine, before the platform applies it; Event every event the platform reports to the engine, on the goroutine it reports from. Each comes with the number of its surface: 0 for the first, the one Open opens, else the window or panel the app opened (driver.SurfaceConfig.ID). Neither may block.
-	Observe func(surface uint32, b *driver.MountBatch)
-	Event   func(surface uint32, ev driver.Event)
+	// Observe sees every batch the engine sends, on the engine's goroutine, before the platform applies it; Event every event the platform reports to the engine, on the goroutine it reports from; FrameRate every preferred frame rate change the app requests (core.Scope.SetPreferredFrameRate). Each comes with the number of its surface: 0 for the first, the one Open opens, else the window or panel the app opened (driver.SurfaceConfig.ID). None may block.
+	Observe   func(surface uint32, b *driver.MountBatch)
+	Event     func(surface uint32, ev driver.Event)
+	FrameRate func(surface uint32, rate core.FrameRateRange)
 	// Host is the channel of the test's embedding host, nil without one.
 	Host *core.Host
 	// Clock is the test's, which the app's timers run on in place of the
@@ -71,6 +72,10 @@ type Options struct {
 	FPS bool
 	// PickImages, when set, answers the photo picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
 	PickImages func(driver.PickRequest, func([]driver.PickedFile))
+	// PickFiles, when set, answers the file picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
+	PickFiles func(driver.FilesRequest, func([]driver.File))
+	// PickDirectories, when set, answers the folder picks the app asks for in place of the system's picker: done takes the folders picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
+	PickDirectories func(driver.DirectoriesRequest, func([]driver.Directory))
 	// TakePhoto, when set, answers the camera requests the app asks for in place of the system's camera: done takes the photo, an error, or nil for a cancellation, and may be called on any goroutine. Tests use it on every target.
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, when set, answers the codes the app asks to scan in place of the platform's camera, on every target: done takes the code read, nil when the user closes the scanner, or why it failed, and may be called on any goroutine.
@@ -124,10 +129,10 @@ type Surface interface {
 	// Animating reports whether the platform is still delivering input, applying
 	// batches or running a finite animation, such as a transition or scroll glide.
 	Animating() bool
-	// Resize resizes the surface; SetEnvironment changes what it reports,
-	// as a system setting does.
+	// Resize resizes the surface.
 	Resize(size driver.Size) error
-	SetEnvironment(env driver.Environment) error
+	// SetEnvironment replaces the test's overrides of the system environment.
+	SetEnvironment(pin EnvironmentPin) error
 	// Sync returns once the app's engine ran what was posted to it before and handed the resulting commits to the platform.
 	Sync()
 }
@@ -216,6 +221,13 @@ type PointerLockSurface interface {
 	PointerDelta(dx, dy float64)
 }
 
+// TraySurface clicks a tray icon on a desktop target through the platform's
+// native tray click path. button is MouseButtonLeft for a primary click or
+// MouseButtonRight for a secondary click.
+type TraySurface interface {
+	ClickTray(id uint32, button driver.MouseButton) error
+}
+
 // ScreenshotResult is a surface screenshot with metadata about how the host captured it.
 type ScreenshotResult struct {
 	PNG      []byte
@@ -233,6 +245,10 @@ var host Host
 // native menus: a phone's, or the web's.
 var ErrNoMenu = errors.New("the platform shows no native menus")
 
+// ErrNoTray is a tray step's answer where the machine has no tray host
+// available for the test, such as Linux without a D-Bus session bus.
+var ErrNoTray = errors.New("no tray host is available on this machine")
+
 // ErrNoInputMethod is a composition step's answer where the machine has no
 // input method to compose with, as Windows without an IME.
 var ErrNoInputMethod = errors.New("no input method composes on this machine")
@@ -247,16 +263,16 @@ func Register(h Host) { host = h }
 // Current returns the test host, or nil when the backend linked has none.
 func Current() Host { return host }
 
-// PostToTest queues fn on the goroutine of the test running app, an *nsgotest.App, to run as its next step or wait settles, also on a target, where nsgotest.App.Post runs fn on the engine's goroutine: tsx/tsxtest runs its test VM's work there, as the VM is the test's. nsgotest sets it.
-var PostToTest func(app any, fn func())
-
-// EnvironmentPin keeps a full Environment option distinct from options that
-// pin individual fields. The zero value leaves the platform's environment alone.
+// EnvironmentPin keeps a whole environment distinct from overrides of
+// individual fields. The zero value leaves the platform's environment alone.
 type EnvironmentPin struct {
 	Full *driver.Environment
 	// VerticalBarEdge takes precedence over Full's edge, including when
 	// explicitly Unspecified to keep the platform's edge.
 	VerticalBarEdge *driver.VerticalBarEdge
+	// InterfaceOrientation takes precedence over Full's orientation, including
+	// when explicitly 0 to keep the platform's orientation.
+	InterfaceOrientation *driver.Orientation
 	// Locale, the Locale option's, takes precedence over Full's locale.
 	Locale *string
 }
@@ -265,12 +281,16 @@ type EnvironmentPin struct {
 // The OS, idiom, safe area and other fields not pinned stay the platform's.
 func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 	edge := driver.VerticalBarUnspecified
+	var orientation driver.Orientation
 	if pin := p.Full; pin != nil {
 		env.Dark, env.ReduceMotion, env.IncreaseContrast = pin.Dark, pin.ReduceMotion, pin.IncreaseContrast
+		env.Captions, env.MonoAudio, env.DifferentiateWithoutColor = pin.Captions, pin.MonoAudio, pin.DifferentiateWithoutColor
+		env.DimFlashingLights, env.SwitchControl = pin.DimFlashingLights, pin.SwitchControl
 		env.Camera, env.ScanCode, env.CameraPreview = pin.Camera, pin.ScanCode, pin.CameraPreview
 		env.ThermalState, env.LowPowerMode = pin.ThermalState, pin.LowPowerMode
 		env.Battery = pin.Battery
 		env.HapticPatterns = pin.HapticPatterns
+		env.HardwareKeyboard = pin.HardwareKeyboard
 		env.LaunchedAtLogin, env.FrontmostApp, env.CanReadFrontmostApp = pin.LaunchedAtLogin, pin.FrontmostApp, pin.CanReadFrontmostApp
 		if pin.Network != nil {
 			env.Network = pin.Network
@@ -294,6 +314,7 @@ func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 			env.DeviceModel = pin.DeviceModel
 		}
 		edge = pin.VerticalBarEdge
+		orientation = driver.SingleOrientation(pin.InterfaceOrientation)
 	}
 	if p.Locale != nil {
 		env.Locale = *p.Locale
@@ -303,6 +324,12 @@ func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 	}
 	if edge != driver.VerticalBarUnspecified {
 		env.VerticalBarEdge = edge
+	}
+	if p.InterfaceOrientation != nil {
+		orientation = driver.SingleOrientation(*p.InterfaceOrientation)
+	}
+	if orientation != 0 {
+		env.InterfaceOrientation = orientation
 	}
 	return env
 }

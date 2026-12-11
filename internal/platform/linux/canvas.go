@@ -84,13 +84,23 @@ var (
 // geometricFontOptions are Cairo's font options for glyphs placed exactly:
 // no hinting of their outlines or metrics. They live as long as the
 // process.
-var geometricFontOptions = sync.OnceValue(func() uintptr {
-	const hintStyleNone, hintMetricsOff = 1, 2
-	o := cairoFontOptionsCreate()
-	cairoFontOptionsSetHintStyle(o, hintStyleNone)
-	cairoFontOptionsSetHintMetrics(o, hintMetricsOff)
-	return o
-})
+var (
+	geometricFontOptionsOnce sync.Once
+	geometricFontOptionsVal  uintptr
+)
+
+func geometricFontOptions() uintptr {
+	geometricFontOptionsOnce.Do(func() {
+		geometricFontOptionsVal = func() uintptr {
+			const hintStyleNone, hintMetricsOff = 1, 2
+			o := cairoFontOptionsCreate()
+			cairoFontOptionsSetHintStyle(o, hintStyleNone)
+			cairoFontOptionsSetHintMetrics(o, hintMetricsOff)
+			return o
+		}()
+	})
+	return geometricFontOptionsVal
+}
 
 func bindCanvas(cairoLib, pangocairoLib uintptr) {
 	reg := purego.RegisterLibFunc
@@ -363,15 +373,21 @@ func (p *canvasPlayer) play(op *driver.DrawOp) {
 		p.text(op)
 	case driver.DrawImage:
 		if !p.shaded(op) {
-			p.image(op)
+			if draw, ok := linuxCanvasImageOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawVertices:
 		if !p.shaded(op) {
-			p.vertices(op)
+			if draw, ok := linuxCanvasVerticesOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawAtlas:
 		if !p.shaded(op) {
-			p.atlas(op)
+			if draw, ok := linuxCanvasAtlasOp.Get(); ok {
+				draw(p, op)
+			}
 		}
 	case driver.DrawShader:
 		p.shaded(op)
@@ -837,10 +853,19 @@ func (w *window) canvasImage(src driver.ImageSource, v *view) *imageSlot {
 	ld := &imageLoad{cancel: cancel}
 	s.load = ld
 	go func() {
-		data, err := imageload.Load(ctx, src, nil)
 		var pic *picture
-		if err == nil {
-			pic, err = decode(ctx, data)
+		var nbytes int64
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+			nbytes = src.Compressed.ByteSize()
+		} else {
+			var data []byte
+			data, err = imageload.Load(ctx, src, nil)
+			if err == nil {
+				pic, err = decode(ctx, data)
+				nbytes = int64(len(data))
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -858,7 +883,7 @@ func (w *window) canvasImage(src driver.ImageSource, v *view) *imageSlot {
 				return
 			}
 			s.pic = pic
-			s.bytes = int64(len(data))
+			s.bytes = nbytes
 			w.redrawWaiting(waiting)
 			if _, unkeptBytes := w.unkeptCanvasStats(); unkeptBytes > w.canvasImageBytesLimit() {
 				w.evictCanvasImages(0)
@@ -873,6 +898,8 @@ func (w *window) redrawWaiting(waiting []*view) {
 	for _, v := range waiting {
 		switch {
 		case v.deleted:
+		case v.fx != nil && v.fx.gl != nil:
+			gtkGLAreaQueueRender(v.fx.gl.area)
 		case v.shader != nil:
 			gtkGLAreaQueueRender(v.shader.area)
 		default:
@@ -895,6 +922,7 @@ func (w *window) canvasImageBytesLimit() int64 {
 }
 
 func (w *window) setCanvasImageCacheLimit(maxBytes int64) {
+	imageload.SetCacheLimit(maxBytes)
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -906,10 +934,32 @@ func (w *window) setCanvasImageCacheLimit(maxBytes int64) {
 		if v != nil && v.shader != nil {
 			v.shader.trimTextures(w, true, maxBytes)
 		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.trimTextures(w, true, maxBytes)
+		}
+	}
+}
+
+func (w *window) trimCanvasImages() {
+	w.canvasPass = w.canvasImageUse
+	for key, slot := range w.canvasImages {
+		if w.canvasKept[key] == 0 && slot.load == nil {
+			slot.reset(driver.ImageSource{})
+			delete(w.canvasImages, key)
+		}
+	}
+	for _, v := range w.views {
+		if v != nil && v.shader != nil {
+			v.shader.trimAllUnkeptTextures(w)
+		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.trimAllUnkeptTextures(w)
+		}
 	}
 }
 
 func (w *window) keepCanvasImage(key string) {
+	imageload.Keep(w, key)
 	if w.canvasClosed || key == "" {
 		return
 	}
@@ -920,6 +970,7 @@ func (w *window) keepCanvasImage(key string) {
 }
 
 func (w *window) releaseCanvasImage(key string) {
+	imageload.Release(w, key)
 	if w.canvasClosed || key == "" {
 		return
 	}
@@ -936,6 +987,9 @@ func (w *window) releaseCanvasImage(key string) {
 	for _, v := range w.views {
 		if v != nil && v.shader != nil {
 			v.shader.trimTextures(w, false, 0)
+		}
+		if v != nil && v.fx != nil && v.fx.gl != nil {
+			v.fx.gl.trimTextures(w, false, 0)
 		}
 	}
 }
@@ -1014,7 +1068,8 @@ func pixelCount(p *image.RGBA) int { return p.Rect.Dx() * p.Rect.Dy() }
 func (w *window) canvasFrame(src driver.ImageSource) *imageSlot {
 	for i, s := range w.canvasFrames {
 		if s.src.Pixels == src.Pixels {
-			w.canvasFrames = append(append(w.canvasFrames[:i:i], w.canvasFrames[i+1:]...), s)
+			copy(w.canvasFrames[i:], w.canvasFrames[i+1:])
+			w.canvasFrames[len(w.canvasFrames)-1] = s
 			return s
 		}
 	}

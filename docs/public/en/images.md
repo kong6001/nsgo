@@ -1,13 +1,13 @@
 ---
 title: Images and icons
-description: Show a picture from a URL, the app's resources, bytes or pixels the app draws, and draw Lucide icons and SVGs.
+description: Show pictures from URLs, resources, bytes or pixels, and draw icons.
 group: Core concepts
-order: 54
+order: 24
 ---
 
 ## A picture
 
-`core.Image` shows a bitmap or an SVG: a URL, a file, an `asset:` path in the app's resources, or bytes the app holds. The platform loads, decodes and caches it off the main thread, and the main thread draws the result.
+`core.Image` shows a bitmap or SVG from a URL, a file, the app's resources or bytes. The platform loads, decodes and caches it in the background.
 
 ```go
 core.Image{
@@ -17,17 +17,32 @@ core.Image{
 }
 ```
 
-`core.Cover` fills the box and crops what overflows; `core.Contain` fits the whole picture, `core.Center` keeps its natural size, and `core.ScaleDown` keeps it unless it is larger than the box. `BlurRadius` blurs the picture in points, `TintColor` recolors its opaque pixels, and `ObjectPosition` places it in the box.
+- `ResizeMode`: `core.Cover` fills and crops, `core.Contain` fits, `core.Center` keeps the natural size.
+- `TintColor` recolors, `BlurRadius` blurs, `ObjectPosition` aligns.
+- `Sampling: core.ImageSamplingNearest` keeps pixel art crisp.
+- Give the image a size, or a size in its source: without one it is 0 by 0.
+- GIF and WebP animations play; SVGs stay sharp at any size.
 
-Scaled bitmaps use smooth sampling by default. Set `Sampling: core.ImageSamplingNearest` in Go or `sampling="nearest"` in TSX to keep the hard edges of pixel art and pixel buffers. Apple platforms, Windows, Linux, Android and the web support this setting; HarmonyOS and mini programs apply it too, though their output is not yet checked on devices. For exact pixel edges in a browser using CSS `pixelated`, scale to a whole number of device pixels per source pixel.
+## Resources
 
-`Source` declares the size layout uses: one dimension derives the other, and an image without one is 0 by 0 until its style sizes it. `core.ImageSource{Data: data, Size: core.Size{Width: 24, Height: 24}}` shows bytes embedded with `go:embed`, and `Size` gives an SVG its intrinsic size.
+Files under `resources/` ship with the app. Load one with `asset:`; `Scales` picks `@2x` and `@3x` files for the screen:
 
-With [`desktop.WindowPointerPainted`](services.md), `HitTestAlpha: 0.5` lets the pointer through pixels less than half opaque on macOS and Windows. TSX sets the same threshold with `hitTestAlpha`.
+```go
+core.Image{Source: core.ImageSource{
+	URI:    "asset:images/cover.png",
+	Scales: core.ScalesOf(1, 2, 3),
+}}
+```
+
+- `Placeholder` shows while loading, and `FadeDuration` fades the picture in.
+- `OnLoad` and `OnError` follow the load.
+- `cx.PrefetchImage` downloads ahead; `cx.ImageSize` reads a size without showing.
+- `cx.SetImageCacheLimit` sets the memory cache, 32 MiB by default.
+- `MaxPixels` caps the longer side an image decodes at, in pixels, on Apple targets (`0` leaves it to the view's size).
 
 ## Frames the app draws
 
-`Pixels` shows an `*image.RGBA` the app draws, a video player's or an emulator's frames, with nothing encoded, loaded or decoded. Write each frame into the same buffer and bump `Version`: the view shows it with no load events and no fade, its alpha kept, and on macOS, iOS, tvOS, watchOS, Android, Windows and Linux swaps it in place with no blank frame in between. Without `Size` it measures its pixels in points.
+`Pixels` shows an `*image.RGBA` the app writes, such as a video decoder's or emulator's frames, with no encoding. Write into the same buffer and bump `Version` for each frame:
 
 ```go
 frame := image.NewRGBA(image.Rect(0, 0, 960, 540))
@@ -46,46 +61,46 @@ core.Image{ResizeMode: core.Contain, SourceFunc: func() core.ImageSource {
 }}
 ```
 
-NSGo copies the pixels when the commit that carries a new `Version` runs, so the app may write the next frame from its next `RequestAnimationFrame` callback; a decoder on a goroutine of its own writes into a second buffer and posts the swap. The same `Version` is not drawn again. `cx.ImageSize` answers a pixel source at once with its buffer's size. A `core.Canvas` draws pixels with `DrawImage`, copied the same way, on every platform; mini programs require a WeChat 2D canvas. A `core.Shader`'s `Images` take pixels the same way, so a shader can filter a frame the app writes, such as an emulator's screen, on every platform that draws shaders.
+`core.Canvas` and `core.Shader` take pixels the same way.
 
-Apple platforms, Android, Windows, Linux and the web update pixel images directly, and WeChat mini programs use a 2D canvas. HarmonyOS makes a `PixelMap` of each version, checked on a device, and its copies cross a string bridge, so large buffers rewritten every frame run well below 60 fps there ([pixel buffers](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/images.md#pixel-buffers)).
+## Compressed textures
+
+`core.ImageSource.Compressed` carries a block-compressed texture (`BC1`, `BC3`, `BC7`, `ETC2` RGB8/RGBA8 linear and sRGB, or `ASTC` 4×4 linear and sRGB) with optional mip levels, and `ImageSource.Data` or `URI` also recognizes Khronos KTX 2.0 (`.ktx2`) containers with uncompressed or zlib-compressed payloads:
+
+```go
+atlas := core.ImageSource{
+	Compressed: &core.CompressedImage{
+		Format: core.CompressedASTC4x4UnormSRGB,
+		Width:  2048,
+		Height: 2048,
+		Data:   astcBlocks,
+	},
+}
+```
+
+- `core.Image`, `core.Canvas` (`DrawImage*`, `DrawTintedImage*`, `DrawAtlas`, `DrawVertices`), `core.Shader` and `gpu.Device.CreateTextureFromImage` accept compressed sources like any other image.
+- Backends whose GPU supports the format upload the blocks natively (Metal on Apple targets, OpenGL ES 3.0 on Android, WebGL 2 for shaders and shaded canvas ops on the web), avoiding a full RGBA expansion in memory; unsupported formats and CPU-drawn backends decode level 0 to RGBA once and cache it.
+- `cx.ImageSize` answers a `Compressed` source immediately from its dimensions, and `cx.KeepImage` pins it in the backend's image caches.
 
 ## Capture a view
 
-Call `cx.Capture(&ref, done)` with a mounted view's `core.Ref`, or `cx.Capture(nil, done)` for the current surface. The callback receives PNG bytes at the surface's pixel scale or an error on the engine goroutine. Use `core.ImageSource{Data: png}` to display the result. To share it, write the bytes to a `.png` file in the app's cache directory and pass its path in `core.ShareOptions.Files`. [Sharing files](services.md#opening-links-and-files)
+`cx.Capture(&ref, done)` gives PNG bytes of a mounted view, or of the whole window with `nil`. It includes canvases, shaders and native views, on every platform but mini programs, HarmonyOS and watchOS. To share it, write it to a file in the cache folder and pass it to `core.ShareOptions.Files`.
 
-Capture takes the visible surface pixels within the view's bounds, including `core.Canvas`, `core.ShaderEffect`, native views and `gpu.View` content. It is available on macOS, iOS, tvOS, Windows, Linux, Android (activity and overlay windows) and the web. Web capture paints the app's DOM into a canvas, including NSGo shader and GPU view output, and omits embedded frames, images it cannot read and some CSS effects.
-
-## Resources and scales
-
-Files under `resources/` ship with the app. `core.Src("asset:images/cover.png")` loads one, and `Scales: core.ScalesOf(1, 2, 3)` picks `cover.png`, `cover@2x.png` or `cover@3x.png` for the screen's pixel ratio. `cx.ResolveImage(src)` returns the source core mounts at the screen's current pixel ratio, so a tool can act on the file really shown; `core.PickImageScale(src, ratio)` is the same rule for a ratio the caller has.
-
-```go
-core.Image{Source: core.ImageSource{
-	URI:    "asset:images/cover.png",
-	Scales: core.ScalesOf(1, 2, 3),
-}}
-```
-
-`Placeholder` shows a source while the picture loads, and `FadeDuration` fades the loaded picture in over it; 0 lets the platform choose, and a nanosecond shows it at once. `OnLoadStart`, `OnProgress`, `OnLoad`, `OnError` and `OnLoadEnd` follow the load. `cx.ImageSize` reads a source's size in pixels without showing it, `cx.PrefetchImage` downloads one into the cache, `cx.SetImageCacheLimit` sets the in-memory encoded image byte budget (default `core.DefaultImageCacheLimit`, 32 MiB; negative values clamp to 0), and `cx.KeepImage` pins an atlas or texture out of cache eviction until its returned `release` runs or its scope disposes. The limit applies to each cache, excluding pins, loads under way and the current drawing pass; it does not cap decoded pixels, process memory or browser caching. Zero disables unkept retention. Native backends keep remote images in a disk cache of their own.
-
-## Animated and vector images
-
-GIF and WebP animations play in the view, each frame for its own delay, and loop as the file says. SVG documents load as images and stay sharp at any size; a one-color SVG can be tinted with `TintColor`.
+A web view's `Ref.Snapshot(core.WebSnapshot{FullPage: true}, done)` renders its whole page, even when it is off screen.
 
 ## Icons
 
-`core.Icon` draws an SVG in the text color it inherits, as high as the font size unless its style sizes it. Its box keeps the SVG's aspect ratio, so a square box does not stretch it.
+`core.Icon` draws an SVG in the current text color, as tall as the font size:
 
 ```go
 core.Icon{SVG: lucide.Search, Style: core.Style{FontSize: 20}, Label: "Search"}
 ```
 
-`icons/lucide` has an accessor per Lucide icon, named in PascalCase (`lucide.ArrowUpRight`). An icon is decoration to assistive technology unless `Label` names it. `ui.Icon` is the same with `ui`'s defaults, and `core.SVG` and `core.SVGView` draw paths the app builds itself.
+`icons/lucide` has every Lucide icon, such as `lucide.ArrowUpRight`. An icon is hidden from screen readers unless `Label` names it.
 
 ## The styled image
 
-`ui.Image` is a picture in a rounded well, with a placeholder while it loads and a faint picture icon when it fails. It keeps the source's aspect ratio, or 3:2 without one, unless its style sizes both sides.
+`ui.Image` puts a picture in a rounded frame, with a placeholder while loading and an icon if it fails:
 
 ```go
 ui.Image{
@@ -97,8 +112,6 @@ ui.Image{
 }
 ```
 
-## Next
+## GPU textures
 
-- [Text](text.md): images inside a line, as spans.
-- [Styles and themes](styles.md): corners, shadows and tints.
-- [Lists and scrolling](lists.md): rows of pictures that recycle.
+`gpu.Device.CreateTextureFromSource(cx, src, desc, done)` decodes an `asset:`, URL, file or `Data` image with the platform's decoder off the frame loop (using `createImageBitmap` on the web so pixels never enter the wasm heap, `CGImageSource` on Apple, `BitmapFactory` on Android, and `imagedecode` on Windows and Linux), uploads it to a 2D texture, and invokes `done` on the engine goroutine. Set `Format` to `gpu.FormatRGBA8UnormSRGB` for sRGB sampling, `AlphaMode` to `gpu.AlphaPremultiplied` (default) or `gpu.AlphaStraight`, and `GenerateMipmaps: true` for mipmaps. Fetch and decode failures wrap `core.ImageNetwork` and `core.ImageDecode`.

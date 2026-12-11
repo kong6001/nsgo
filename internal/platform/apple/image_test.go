@@ -4,13 +4,20 @@ package apple
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"testing"
+	"time"
 
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
 
 func TestImageSizeReadsTheHeader(t *testing.T) {
@@ -130,6 +137,128 @@ func TestCanvasFramesKeepTheLatest(t *testing.T) {
 	}
 }
 
+func TestCanvasFrameCacheHitZeroAllocs(t *testing.T) {
+	runMain()
+	savedFrames := canvasFrames
+	savedPixels := canvasFramePixels
+	savedUse := canvasImageUse
+	savedPass := canvasPass
+	savedLastPass := canvasLastPass
+	savedPosted := canvasPassPosted
+	canvasFrames = nil
+	canvasFramePixels = 0
+	canvasPassPosted = false
+	t.Cleanup(func() {
+		runMain()
+		for _, f := range canvasFrames {
+			f.image.release()
+		}
+		canvasFrames = savedFrames
+		canvasFramePixels = savedPixels
+		canvasImageUse = savedUse
+		canvasPass = savedPass
+		canvasLastPass = savedLastPass
+		canvasPassPosted = savedPosted
+	})
+
+	frames := make([]*image.RGBA, 4)
+	srcs := make([]driver.ImageSource, len(frames))
+	for i := range frames {
+		frames[i] = image.NewRGBA(image.Rect(0, 0, 4, 4))
+		frames[i].SetRGBA(0, 0, color.RGBA{R: uint8(40 * (i + 1)), A: 255})
+		srcs[i] = driver.ImageSource{Pixels: frames[i]}
+	}
+
+	// Draw the pixel images on a canvas over several passes and verify their cached images stay alive.
+	ctx, _ := bitmap(4, 4)
+	defer Release(ctx)
+	d := &driver.Drawing{}
+	for _, src := range srcs {
+		d.DrawImageIn(src, 0, 0, 4, 4)
+	}
+	var cached [4]*loadedImage
+	for pass := range 3 {
+		Play(ctx, d, d.Ops, CanvasHost{Ratio: 1})
+		if len(canvasFrames) != len(frames) {
+			t.Fatalf("pass %d: len(canvasFrames) = %d, want %d", pass, len(canvasFrames), len(frames))
+		}
+		for i, f := range canvasFrames {
+			if f.pixels != frames[i] {
+				t.Fatalf("pass %d: slot %d holds wrong pixels", pass, i)
+			}
+			if pass == 0 {
+				cached[i] = f.image
+			} else if f.image != cached[i] {
+				t.Fatalf("pass %d: frame %d created a new image", pass, i)
+			}
+		}
+		runMain()
+	}
+
+	assertOrder := func(want ...int) {
+		t.Helper()
+		if len(canvasFrames) != len(want) {
+			t.Fatalf("len(canvasFrames) = %d, want %d", len(canvasFrames), len(want))
+		}
+		for i, idx := range want {
+			if canvasFrames[i].pixels != frames[idx] {
+				t.Fatalf("slot %d = frame %p, want frames[%d] (%p)", i, canvasFrames[i].pixels, idx, frames[idx])
+			}
+		}
+	}
+
+	// Hits at the front, middle, and end preserve least-recently-drawn order and advance used.
+	if im := canvasFrame(srcs[0]); im != cached[0] {
+		t.Fatal("front hit returned a new image")
+	}
+	assertOrder(1, 2, 3, 0)
+
+	if im := canvasFrame(srcs[2]); im != cached[2] {
+		t.Fatal("middle hit returned a new image")
+	}
+	assertOrder(1, 3, 0, 2)
+
+	prevUsed := canvasFrames[3].used
+	if im := canvasFrame(srcs[2]); im != cached[2] {
+		t.Fatal("tail hit returned a new image")
+	}
+	assertOrder(1, 3, 0, 2)
+	if canvasFrames[3].used <= prevUsed {
+		t.Fatalf("tail hit did not advance used: %d <= %d", canvasFrames[3].used, prevUsed)
+	}
+
+	// Repeated hits across cached frames rotate in place with zero allocations.
+	order := [4]driver.ImageSource{srcs[1], srcs[3], srcs[0], srcs[2]}
+	expected := [4]*loadedImage{cached[1], cached[3], cached[0], cached[2]}
+	allocs := testing.AllocsPerRun(100, func() {
+		for i := range order {
+			if canvasFrame(order[i]) != expected[i] {
+				t.Fatal("canvasFrame hit returned unexpected image")
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("canvasFrame cache hits allocated %.2f times per pass, want 0", allocs)
+	}
+	assertOrder(1, 3, 0, 2)
+	runMain()
+
+	// Eviction drops the least-recently-drawn frame (frames[1]) first once two passes have elapsed.
+	for range maxCanvasFrames - len(frames) {
+		canvasFrame(driver.ImageSource{Pixels: image.NewRGBA(image.Rect(0, 0, 2, 2))})
+	}
+	runMain()
+	canvasFrame(driver.ImageSource{Pixels: image.NewRGBA(image.Rect(0, 0, 2, 2))})
+	for _, f := range canvasFrames {
+		if f.pixels == frames[1] {
+			t.Fatal("least-recently-drawn frame was not evicted first")
+		}
+	}
+	if canvasFrames[0].pixels != frames[3] {
+		t.Fatal("oldest remaining frame is not frames[3]")
+	}
+}
+
 // BenchmarkCanvasFramesPerPass draws twice as many pixel copies a pass as maxCanvasFrames, a HUD's icons and a ground, as a game does each frame (#2743).
 func BenchmarkCanvasFramesPerPass(b *testing.B) {
 	frames := make([]*image.RGBA, 2*maxCanvasFrames)
@@ -143,4 +272,460 @@ func BenchmarkCanvasFramesPerPass(b *testing.B) {
 		}
 		runMain()
 	}
+}
+
+func makeTestCGImage(t testing.TB, w, h int) decoded {
+	t.Helper()
+	pix := make([]byte, w*h*4)
+	for i := 0; i < len(pix); i += 4 {
+		pix[i] = 0x40
+		pix[i+1] = 0x80
+		pix[i+2] = 0xc0
+		pix[i+3] = 0xff
+	}
+	cg := rgbaImage(pix, w, h)
+	if cg == 0 {
+		t.Fatalf("rgbaImage(%d, %d) returned 0", w, h)
+	}
+	return decoded{
+		image:  cg,
+		width:  float64(w),
+		height: float64(h),
+		scale:  1,
+		points: pointsOf(float64(w), float64(h), 1),
+	}
+}
+
+func TestMakeDecodedKey(t *testing.T) {
+	baseReq := request{
+		mode:  driver.Contain,
+		view:  CGSize{Width: 200, Height: 120},
+		ratio: 2,
+	}
+	src := driver.ImageSource{URI: "asset:/photo.jpg", Version: 1}
+
+	if _, ok := makeDecodedKey(driver.ImageSource{}, baseReq); ok {
+		t.Fatal("empty URI should not produce a cache key")
+	}
+	if _, ok := makeDecodedKey(driver.ImageSource{URI: "a.png", Data: []byte{1}}, baseReq); ok {
+		t.Fatal("inline Data source should not produce a cache key")
+	}
+	if _, ok := makeDecodedKey(driver.ImageSource{URI: "a.png", Pixels: image.NewRGBA(image.Rect(0, 0, 1, 1))}, baseReq); ok {
+		t.Fatal("Pixels source should not produce a cache key")
+	}
+	checked := src
+	driver.SetImageSourceCheck(&checked, func(string) error { return nil })
+	if _, ok := makeDecodedKey(checked, baseReq); ok {
+		t.Fatal("restricted ImageSourceCheck source must not bypass checks via cache")
+	}
+	blurReq := baseReq
+	blurReq.blur = 4
+	if _, ok := makeDecodedKey(src, blurReq); ok {
+		t.Fatal("blurred requests should not be cached")
+	}
+
+	kContain, ok := makeDecodedKey(src, baseReq)
+	if !ok {
+		t.Fatal("expected valid key for URI source")
+	}
+	coverReq := baseReq
+	coverReq.mode = driver.Cover
+	kCover, _ := makeDecodedKey(src, coverReq)
+	if kContain == kCover {
+		t.Fatal("Contain and Cover must not collide in decoded cache")
+	}
+
+	v2 := src
+	v2.Version = 2
+	kV2, _ := makeDecodedKey(v2, baseReq)
+	if kContain == kV2 {
+		t.Fatal("different Version values must not collide in decoded cache")
+	}
+
+	near1 := request{mode: driver.Contain, view: CGSize{Width: 100, Height: 100}, ratio: 2, sampling: driver.ImageSamplingNearest}
+	near2 := request{mode: driver.Cover, view: CGSize{Width: 400, Height: 200}, ratio: 1, sampling: driver.ImageSamplingNearest}
+	kn1, _ := makeDecodedKey(src, near1)
+	kn2, _ := makeDecodedKey(src, near2)
+	if kn1 != kn2 {
+		t.Fatalf("nearest sampling should share full-size decode key: %+v vs %+v", kn1, kn2)
+	}
+}
+
+func TestDecodedImageCacheLRUEvictionAndLimit(t *testing.T) {
+	c := newDecodedImageCache(4096)
+	defer c.clear()
+
+	k := func(name string) decodedCacheKey { return decodedCacheKey{uri: name} }
+
+	big := makeTestCGImage(t, 32, 32)
+	c.put(k("big"), big)
+	big.release()
+	if _, ok := c.get(k("big")); ok {
+		t.Fatal("entry larger than limit/4 should not be cached")
+	}
+
+	anim := makeTestCGImage(t, 16, 16)
+	anim.frames = []uintptr{anim.image, Retain(anim.image)}
+	c.put(k("anim"), anim)
+	anim.release()
+	if _, ok := c.get(k("anim")); ok {
+		t.Fatal("animated image should not be cached")
+	}
+
+	for _, name := range []string{"a", "b", "c", "d"} {
+		d := makeTestCGImage(t, 16, 16)
+		c.put(k(name), d)
+		d.release()
+	}
+	if hit, ok := c.get(k("a")); !ok {
+		t.Fatal("expected hit for a")
+	} else {
+		hit.release()
+	}
+
+	e := makeTestCGImage(t, 16, 16)
+	c.put(k("e"), e)
+	e.release()
+
+	if _, ok := c.get(k("b")); ok {
+		t.Fatal("expected b to be evicted as LRU")
+	}
+	if hit, ok := c.get(k("a")); !ok {
+		t.Fatal("expected a to remain cached after touch")
+	} else {
+		hit.release()
+	}
+
+	c.setLimit(0)
+	if len(c.entries) != 0 || c.bytes != 0 {
+		t.Fatalf("after setLimit(0): entries=%d bytes=%d, want 0/0", len(c.entries), c.bytes)
+	}
+	f := makeTestCGImage(t, 16, 16)
+	c.put(k("f"), f)
+	f.release()
+	if _, ok := c.get(k("f")); ok {
+		t.Fatal("cache with limit 0 must not store entries")
+	}
+}
+
+func TestImageViewDecodedCacheHitAndEvents(t *testing.T) {
+	savedLimit := decodedCache.limit
+	SetImageCacheLimit(driver.DefaultImageCacheLimit)
+	decodedCache.clear()
+	defer func() {
+		decodedCache.clear()
+		SetImageCacheLimit(savedLimit)
+	}()
+
+	src := driver.ImageSource{URI: "asset:/cached-sample.png"}
+	req := request{mode: driver.Contain, view: CGSize{Width: 64, Height: 32}, ratio: 2, scale: 1}
+	key, ok := makeDecodedKey(src, req)
+	if !ok {
+		t.Fatal("expected cache key")
+	}
+	d := makeTestCGImage(t, 64, 32)
+	decodedCache.put(key, d)
+	d.release()
+
+	host := objc.ID(objc.GetClass("CALayer")).Send(selNew)
+	defer host.Send(selRelease)
+	iv := NewImageView(host)
+	defer iv.Close()
+
+	var events []driver.EventKind
+	iv.Dispatch = func(ev driver.Event) { events = append(events, ev.Kind) }
+
+	iv.Configure(&driver.ImageConfig{Source: src, ResizeMode: driver.Contain})
+	iv.Layout(CGSize{Width: 64, Height: 32})
+	iv.Start(2)
+
+	contents := objc.Send[uintptr](iv.picture, sel("contents"))
+	if contents == 0 {
+		t.Fatal("expected synchronous CGImage contents on cache hit")
+	}
+	if len(events) != 1 || events[0] != driver.EventLoadStart {
+		t.Fatalf("sync events = %v, want [EventLoadStart]", events)
+	}
+	runMain()
+	if len(events) != 3 || events[1] != driver.EventLoad || events[2] != driver.EventLoadEnd {
+		t.Fatalf("events after runMain = %v, want [LoadStart Load LoadEnd]", events)
+	}
+
+	SetImageCacheLimit(0)
+	if _, ok := decodedCache.get(key); ok {
+		t.Fatal("SetImageCacheLimit(0) should evict decodedCache entries")
+	}
+}
+
+func makeAnimatedGIF(t *testing.T, w, h, frames int) []byte {
+	t.Helper()
+	pal := color.Palette{
+		color.RGBA{R: 255, G: 0, B: 0, A: 255},
+		color.RGBA{R: 0, G: 255, B: 0, A: 255},
+	}
+	g := &gif.GIF{
+		Config: image.Config{ColorModel: pal, Width: w, Height: h},
+	}
+	base := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+	for i := range frames {
+		m := base
+		if i > 0 {
+			m = image.NewPaletted(image.Rect(i%w, 0, i%w+1, 1), pal)
+			m.SetColorIndex(i%w, 0, uint8(i%len(pal)))
+		}
+		g.Image = append(g.Image, m)
+		g.Delay = append(g.Delay, 5)
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, g); err != nil {
+		t.Fatalf("gif.EncodeAll(%dx%d, %d frames): %v", w, h, frames, err)
+	}
+	return buf.Bytes()
+}
+
+func TestAnimatedFrameLimit(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		frames, w, h int
+		budget       int64
+		want         int
+	}{
+		{"zero frames", 0, 100, 100, maxAnimationBytes, 0},
+		{"single frame", 1, 100, 100, maxAnimationBytes, 1},
+		{"non-positive budget", 4, 100, 100, 0, 1},
+		{"non-positive width", 4, 0, 100, maxAnimationBytes, 1},
+		{"non-positive height", 4, 100, 0, maxAnimationBytes, 1},
+		{"small animation fits", 10, 100, 100, maxAnimationBytes, 10},
+		{"exact 48 MiB boundary fits", 12, 1024, 1024, maxAnimationBytes, 12},
+		{"one frame over 48 MiB falls back to still", 13, 1024, 1024, maxAnimationBytes, 1},
+		{"2000x2000 3 frames fits", 3, 2000, 2000, maxAnimationBytes, 3},
+		{"2000x2000 4 frames falls back to still", 4, 2000, 2000, maxAnimationBytes, 1},
+		{"single oversized frame falls back to still", 2, 4000, 4000, maxAnimationBytes, 1},
+		{"overflow dimensions fall back to still", 2, 1 << 30, 1 << 30, maxAnimationBytes, 1},
+	} {
+		if got := animatedFrameLimit(c.frames, c.w, c.h, c.budget); got != c.want {
+			t.Errorf("%s: animatedFrameLimit(%d, %d, %d, %d) = %d, want %d",
+				c.name, c.frames, c.w, c.h, c.budget, got, c.want)
+		}
+	}
+}
+
+func TestDecodeAnimatedFrameMemoryCap(t *testing.T) {
+	ctx := context.Background()
+	fullReq := request{scale: 1, ratio: 1}
+
+	t.Run("within budget keeps all frames", func(t *testing.T) {
+		data := makeAnimatedGIF(t, 64, 64, 4)
+		d, err := decode(ctx, data, fullReq)
+		if err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		defer d.release()
+		if d.image == 0 {
+			t.Fatal("d.image = 0, want decoded first frame")
+		}
+		if len(d.frames) != 4 {
+			t.Fatalf("len(d.frames) = %d, want 4", len(d.frames))
+		}
+		if len(d.frames) != len(d.delays) {
+			t.Fatalf("len(d.frames) = %d != len(d.delays) = %d", len(d.frames), len(d.delays))
+		}
+		if d.frames[0] != d.image {
+			t.Fatal("d.frames[0] != d.image")
+		}
+		for i, f := range d.frames {
+			if f == 0 {
+				t.Fatalf("d.frames[%d] = 0", i)
+			}
+		}
+		totalBytes := int64(len(d.frames)) * int64(cgImageGetWidth(d.image)) * int64(cgImageGetHeight(d.image)) * 4
+		if totalBytes > maxAnimationBytes {
+			t.Fatalf("total decoded bytes %d exceeds maxAnimationBytes %d", totalBytes, maxAnimationBytes)
+		}
+
+		// 3 frames of 2000x2000 = 48,000,000 bytes <= 48 MiB (50,331,648 bytes): all 3 frames decode.
+		nearCap := makeAnimatedGIF(t, 2000, 2000, 3)
+		dNear, err := decode(ctx, nearCap, fullReq)
+		if err != nil {
+			t.Fatalf("near-cap decode failed: %v", err)
+		}
+		defer dNear.release()
+		if len(dNear.frames) != 3 || len(dNear.delays) != 3 {
+			t.Fatalf("near-cap decode got %d frames and %d delays, want 3/3", len(dNear.frames), len(dNear.delays))
+		}
+	})
+
+	t.Run("exceeding budget degrades cleanly to still frame", func(t *testing.T) {
+		// 4 frames of 2000x2000 = 64,000,000 bytes > 48 MiB (50,331,648 bytes).
+		data := makeAnimatedGIF(t, 2000, 2000, 4)
+		d, err := decode(ctx, data, fullReq)
+		if err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		defer d.release()
+		if d.image == 0 {
+			t.Fatal("d.image = 0, want decoded first still frame")
+		}
+		if len(d.frames) != 0 || len(d.delays) != 0 {
+			t.Fatalf("got %d frames and %d delays, want 0/0 (single still frame fallback)", len(d.frames), len(d.delays))
+		}
+		if cgImageGetWidth(d.image) != 2000 || cgImageGetHeight(d.image) != 2000 {
+			t.Fatalf("decoded size = %dx%d, want 2000x2000", cgImageGetWidth(d.image), cgImageGetHeight(d.image))
+		}
+
+		// Downscaled via request.limit so all 4 frames fit within 48 MiB.
+		scaled, err := decode(ctx, data, request{scale: 1, ratio: 1, limit: 200})
+		if err != nil {
+			t.Fatalf("scaled decode failed: %v", err)
+		}
+		defer scaled.release()
+		if len(scaled.frames) != 4 || len(scaled.delays) != 4 {
+			t.Fatalf("scaled decode got %d frames and %d delays, want 4/4", len(scaled.frames), len(scaled.delays))
+		}
+	})
+
+	t.Run("oversized single frame degrades cleanly to still frame", func(t *testing.T) {
+		// Single frame of 4000x4000 = 64,000,000 bytes > 48 MiB budget.
+		data := makeAnimatedGIF(t, 4000, 4000, 2)
+		d, err := decode(ctx, data, fullReq)
+		if err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		defer d.release()
+		if d.image == 0 {
+			t.Fatal("d.image = 0, want decoded first still frame")
+		}
+		if len(d.frames) != 0 || len(d.delays) != 0 {
+			t.Fatalf("got %d frames and %d delays, want 0/0 (single still frame fallback)", len(d.frames), len(d.delays))
+		}
+		if cgImageGetWidth(d.image) != 4000 || cgImageGetHeight(d.image) != 4000 {
+			t.Fatalf("decoded size = %dx%d, want 4000x4000", cgImageGetWidth(d.image), cgImageGetHeight(d.image))
+		}
+	})
+}
+
+func BenchmarkDecodedImageCacheHitVsDecode(b *testing.B) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 1200, 800))); err != nil {
+		b.Fatal(err)
+	}
+	data := buf.Bytes()
+	src := driver.ImageSource{URI: "asset:/bench-photo.png"}
+	req := request{mode: driver.Cover, view: CGSize{Width: 300, Height: 200}, ratio: 2, scale: 1}
+	key, ok := makeDecodedKey(src, req)
+	if !ok {
+		b.Fatal("expected cache key")
+	}
+
+	b.Run("ImageIODecode", func(b *testing.B) {
+		ctx := b.Context()
+		b.ResetTimer()
+		for b.Loop() {
+			d, err := decode(ctx, data, req)
+			if err != nil {
+				b.Fatal(err)
+			}
+			d.release()
+		}
+	})
+
+	b.Run("DecodedCacheHit", func(b *testing.B) {
+		c := newDecodedImageCache(driver.DefaultImageCacheLimit)
+		defer c.clear()
+		d, err := decode(b.Context(), data, req)
+		if err != nil {
+			b.Fatal(err)
+		}
+		c.put(key, d)
+		d.release()
+		b.ResetTimer()
+		for b.Loop() {
+			hit, ok := c.get(key)
+			if !ok {
+				b.Fatal("cache miss")
+			}
+			hit.release()
+		}
+	})
+}
+
+// BenchmarkImageViewRecycleHotReload measures end-to-end ImageView slot recycling
+// across 16 distinct 1200x800 JPEGs (300x200@2x Cover) with warm imageload bytes.
+func BenchmarkImageViewRecycleHotReload(b *testing.B) {
+	savedLimit := decodedCache.limit
+	SetImageCacheLimit(driver.DefaultImageCacheLimit)
+	decodedCache.clear()
+	defer func() {
+		decodedCache.clear()
+		SetImageCacheLimit(savedLimit)
+	}()
+
+	const nImages = 16
+	srcs := make([]driver.ImageSource, nImages)
+	for i := range nImages {
+		img := image.NewRGBA(image.Rect(0, 0, 1200, 800))
+		for y := range 800 {
+			for x := range 1200 {
+				img.SetRGBA(x, y, color.RGBA{
+					R: uint8((x + i*17) & 0xff),
+					G: uint8((y + i*31) & 0xff),
+					B: uint8(((x ^ y) + i*53) & 0xff),
+					A: 255,
+				})
+			}
+		}
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+			b.Fatal(err)
+		}
+		uri := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+		srcs[i] = driver.ImageSource{URI: uri}
+		if _, err := imageload.Load(b.Context(), srcs[i], nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	host := objc.ID(objc.GetClass("CALayer")).Send(selNew)
+	defer host.Send(selRelease)
+	iv := NewImageView(host)
+	defer iv.Close()
+
+	loaded := false
+	iv.Dispatch = func(ev driver.Event) {
+		if ev.Kind == driver.EventLoadEnd {
+			loaded = true
+		}
+	}
+	iv.Layout(CGSize{Width: 300, Height: 200})
+
+	for _, src := range srcs {
+		loaded = false
+		iv.Configure(&driver.ImageConfig{Source: src, ResizeMode: driver.Cover})
+		iv.Start(2)
+		for !loaded {
+			runMain()
+			if !loaded {
+				time.Sleep(50 * time.Microsecond)
+			}
+		}
+	}
+
+	var blankFlashes int64
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		loaded = false
+		iv.Configure(&driver.ImageConfig{Source: srcs[i%nImages], ResizeMode: driver.Cover})
+		iv.Start(2)
+		if objc.Send[uintptr](iv.picture, sel("contents")) == 0 {
+			blankFlashes++
+		}
+		for !loaded {
+			runMain()
+			if !loaded {
+				time.Sleep(50 * time.Microsecond)
+			}
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(blankFlashes)/float64(b.N), "blank-flashes/op")
 }

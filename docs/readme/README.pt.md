@@ -60,7 +60,6 @@
 - **Componentes.** `base` oferece componentes sem estilo, de botões a uma `DataTable` de um milhão de linhas, gráficos, diagramas de fluxo, um editor de código, um editor de texto rico e um terminal, e `ui` dá a eles o visual do NSGo.
 - **Serviços da plataforma.** Navegação, notificações, permissões, seletores, compartilhamento, feedback háptico, compras no app, widgets e Live Activities, e nos desktops janelas, painéis, menus, ícones na bandeja e atalhos globais.
 - **Localizado.** Catálogos de mensagens em YAML com plurais, números e datas do CLDR, e layout da direita para a esquerda.
-- **Apps TSX.** Escreva apps em TSX como no NSH, com atualizações a quente que preservam o estado, e distribua-os como pacotes assinados e em sandbox que um app Go executa.
 - **Testes que agem como usuários.** O `nsgotest` pressiona, digita e lê o que está na tela, em modo headless ou em cada plataforma com entrada nativa e capturas de tela.
 - **A ferramenta `nsgo`.** Crie apps, rode-os com hot reload e DevTools, e empacote-os para lojas de apps, Flathub e downloads diretos com atualizações.
 - **Pequeno e rápido.** Um app de contador fica com cerca de 8 MB nos desktops e inicia mais rápido que NSH, MyGo e GPUI nos benchmarks do NSGo.
@@ -77,19 +76,20 @@
 | Windows | Direct2D e DirectWrite | Funciona |
 | Linux | GTK 4, Pango e Cairo | Funciona |
 | Web | Elementos DOM, a partir de WebAssembly | Funciona |
-| HarmonyOS | ArkUI | Prévia |
+| HarmonyOS | ArkUI | Experimental |
 | Miniprogramas WeChat, QQ, Alipay e Douyin | As views de cada plataforma | Experimental, dentro do limite de 2 MB |
+| Minijogos WeChat e Douyin | Um canvas em que o Go pinta as views | Experimental |
 
 Os apps também podem ser incorporados em apps iOS, Android, desktop em Go e web próprios. O [ARCHITECTURE.md](../../ARCHITECTURE.md#platforms) explica como cada alvo chega ao seu sistema.
 
 ## Primeiros passos
 
-Com o [Go](https://go.dev/dl/) 1.27.4 ou superior, e o Xcode para iOS, tvOS e watchOS, instale o `nsgo` ([outras formas](../../docs/public/en/getting-started.md#install-nsgo)), depois crie um app e rode-o com hot reload:
+Com o [Go](https://go.dev/dl/) 1.27.5 ou superior, e o Xcode para iOS, tvOS e watchOS, instale o `nsgo` ([outras formas](../../docs/public/en/getting-started.md#install-nsgo)), depois crie um app e rode-o com hot reload:
 
 ```sh
 brew install nsgo-dev/tap/nsgo
 curl -fsSL https://nsgo.dev/install.sh | sh # ou, sem Homebrew, no macOS e no Linux
-nsgo init -module example.com/hello hello   # -template tsx para um app TSX
+nsgo init -module example.com/hello hello
 cd hello
 nsgo dev    # -target web, ios_simulator, tvos_simulator, watchos_simulator, android ou miniprogram_wechat para rodar em outro lugar
 nsgo doctor # quais alvos esta máquina compila e roda, e o que falta para os outros
@@ -137,7 +137,7 @@ O NSGo está no início, e sua API ainda não é estável. As [Releases](https:/
 
 ## Documentação
 
-A [documentação](https://nsgo.dev/pt/docs/) cobre componentes e estado, layout, estilos, navegação, uma referência de componentes, apps TSX, localização, testes, incorporação, build e distribuição; a [demo ao vivo](https://nsgo.dev/gallery/) roda a galeria no navegador.
+A [documentação](https://nsgo.dev/pt/docs/) cobre componentes e estado, layout, estilos, navegação, uma referência de componentes, localização, testes, incorporação, build e distribuição; a [demo ao vivo](https://nsgo.dev/gallery/) roda a galeria no navegador.
 
 Agentes de código aprendem NSGo pela sua skill, `bunx skills add nsgo-dev/nsgo`, e leem a documentação em Markdown a partir do [llms.txt](https://nsgo.dev/llms.txt).
 
@@ -145,6 +145,12 @@ Para jogos, [NSGo Game](https://github.com/nsgo-dev/game) cria jogos 2D e 3D sob
 
 ```sh
 nsgo init platformer2d mygame
+```
+
+Para apps em TSX, [NSGo TSX](https://github.com/nsgo-dev/nsgo-tsx) os escreve como no NSH, com atualizações a quente que preservam o estado, e os distribui como pacotes assinados e em sandbox que um app Go executa. Comece pelo seu modelo:
+
+```sh
+nsgo init -template github.com/nsgo-dev/nsgo-tsx#tsx myapp
 ```
 
 ## Desenvolvimento
@@ -165,14 +171,12 @@ Perguntas, ideias e o que você constrói com NSGo são bem-vindos na nsgo-dev-c
   <a href="https://t.me/nsgo_dev"><img src="../../docs/assets/telegram-qr.png" alt="O QR code do grupo no Telegram @nsgo_dev" width="200"></a>
 </p>
 
-## Patrocinadores
-
-A [Depot](https://depot.dev) patrocina a CI do NSGo: seus runners compilam e testam o NSGo no Linux, macOS e Windows.
+## Histórico de estrelas
 
 <p align="center">
-  <a href="https://depot.dev"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../website/src/assets/sponsors/depot-dark.svg">
-    <img src="../../website/src/assets/sponsors/depot-light.svg" alt="Depot" height="40">
+  <a href="https://www.starhistory.link/nsgo-dev/nsgo"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=default&theme=blue">
+    <img src="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=light&theme=blue" alt="Gráfico do histórico de estrelas" width="100%">
   </picture></a>
 </p>
 

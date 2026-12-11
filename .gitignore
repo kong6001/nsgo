@@ -27,9 +27,3 @@ desktop.ini
 ._*
 Thumbs.db
 desktop.ini
-
-# local tooling
-.codegraph/
-
-# local CLI build artifact
-/nsgo

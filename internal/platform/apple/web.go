@@ -46,6 +46,11 @@ type Web struct {
 	htmlAnchor    objc.ID           // retained first native entry after that HTML
 	htmlShown     bool              // initial HTML is shown in place of its anchor
 	made          bool
+	// ruling is set while WebKit compiles the content rules of WebConfig.Subresources, and deferred the source a load asked for meanwhile, which waits for them.
+	ruling   bool
+	deferred *driver.WebSource
+	// proxyErr is non-nil when WebConfig.Proxy was invalid or unsupported on this OS; loads refuse to connect directly and report it through OnError.
+	proxyErr error
 }
 
 var (
@@ -489,8 +494,21 @@ func (w *Web) make() {
 		name := GoString(config.Send(sel("applicationNameForUserAgent")))
 		config.Send(sel("setApplicationNameForUserAgent:"), NSString(driver.WebUserAgent(name, suffix)))
 	}
-	if w.config.Incognito {
-		store := objc.ID(Class("WKWebsiteDataStore")).Send(sel("nonPersistentDataStore"))
+	ephemeral := w.config.Incognito || (w.config.DataStore == "" && w.config.Proxy.URL != "")
+	var store objc.ID
+	if ephemeral {
+		store = objc.ID(Class("WKWebsiteDataStore")).Send(sel("nonPersistentDataStore"))
+	} else if w.config.DataStore != "" {
+		if s, ok := webDataStoreForName(w.config.DataStore); ok {
+			store = s
+		}
+	}
+	if w.config.Proxy.URL != "" || (!ephemeral && store != 0) {
+		if err := applyWebProxy(store, w.config.Proxy); err != nil {
+			w.proxyErr = err
+		}
+	}
+	if store != 0 {
 		config.Send(sel("setWebsiteDataStore:"), store)
 	}
 	w.handler = objc.ID(classWebHandler).Send(sel("new"))
@@ -524,6 +542,9 @@ func (w *Web) make() {
 	}
 	w.holder.Send(sel("addSubview:"), w.web)
 	w.made = true
+	if p := w.config.Subresources; p != nil {
+		w.restrictSubresources(p)
+	}
 }
 
 // mobile reports whether the page is presented as a phone's (WebConfig.Mobile), which only macOS does: iOS shows pages as they are.
@@ -555,6 +576,19 @@ func (w *Web) addScripts() {
 }
 
 func (w *Web) load(src driver.WebSource) {
+	if w.proxyErr != nil {
+		w.Dispatch(driver.Event{
+			Kind:       driver.EventError,
+			Text:       w.proxyErr.Error(),
+			Data:       &driver.WebFailure{Err: w.proxyErr},
+			Navigation: &driver.WebNavigation{URL: src.Src},
+		})
+		return
+	}
+	if w.ruling {
+		w.deferred = &src
+		return
+	}
 	w.pageSource = src
 	w.ownNavigation, w.ownStep = false, ""
 	w.fileDir = ""

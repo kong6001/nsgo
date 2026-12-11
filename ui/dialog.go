@@ -8,9 +8,9 @@ import (
 	"github.com/nsgo-dev/nsgo/desktop"
 )
 
-// Dialog is a modal surface over a dimmed app and a sheet from the bottom
-// on touch screens: a title, a description, the app's children and its
-// Footer of actions. On desktops it pops in and fades out, centered
+// Dialog is a modal surface over a dimmed app, or a sheet from the bottom
+// in the touch form (SetAdapt): a title, a description, the app's
+// children and its Footer of actions. As a surface it pops in and fades out, centered
 // across and above the middle, nearer to it the more of the window's
 // height it takes.
 type Dialog struct {
@@ -55,6 +55,10 @@ type Dialog struct {
 	LabelFunc func() string
 	Role      core.Role
 	TestID    string
+	// BackdropStyle merges over the backdrop's default scrim on every presentation.
+	BackdropStyle core.Style
+	// BackdropStyleFunc merges over BackdropStyle and follows the signals it reads.
+	BackdropStyleFunc func() core.Style
 	// Style merges over the surface's.
 	Style core.Style
 	// StyleFunc merges over Style and follows the signals it reads.
@@ -62,7 +66,10 @@ type Dialog struct {
 }
 
 // Render implements core.Node.
-func (d Dialog) Render(cx *core.Scope) core.Node {
+func (d Dialog) Render(cx *core.Scope) core.Node { return compactForms(cx, d.render) }
+
+// render is the dialog in a small window's forms (Adapt.Compact) or not.
+func (d Dialog) render(cx *core.Scope, compact bool) core.Node {
 	colors := ColorsOf(cx)
 	label := d.Label
 	labelFunc := d.LabelFunc
@@ -102,8 +109,8 @@ func (d Dialog) Render(cx *core.Scope) core.Node {
 		body = append(body, core.View{Style: core.Style{Gap: 4}, Children: head})
 	}
 	body = append(body, d.Children...)
-	if Touch(cx) {
-		if d.Footer != nil {
+	if compact {
+		if len(d.Footer) > 0 {
 			body = append(body, core.View{Style: core.Style{Direction: core.ColumnReverse, Gap: 8, Margin: core.Edges{Top: 8}},
 				Children: d.Footer})
 		}
@@ -114,10 +121,10 @@ func (d Dialog) Render(cx *core.Scope) core.Node {
 		return base.Sheet{Open: d.Open, OnOpenChange: d.OnOpenChange, OnClose: d.OnClose, OnConfirm: d.OnConfirm, NoCloseOnEscape: d.NoCloseOnEscape,
 			Role:                   d.Role,
 			NoCloseOnBackdropPress: d.NoCloseOnBackdropPress, CloseOnSwipe: !d.NoCloseOnBackdropPress, StartingStyle: d.StartingStyle, EndingStyle: d.EndingStyle,
-			BackdropStyle: scrim, PopupStyleFunc: func() core.Style { return d.surfaceStyle(sheetPanel(cx, core.PlaceBottom)) },
+			BackdropStyleFunc: func() core.Style { return d.backdropStyle(scrim) }, PopupStyleFunc: func() core.Style { return d.surfaceStyle(sheetPanel(cx, core.PlaceBottom)) },
 			Children: children, Label: label, LabelFunc: labelFunc, AccessibilityDescription: d.Description, AccessibilityDescriptionFunc: d.DescriptionFunc, TestID: d.TestID}
 	}
-	if d.Footer != nil {
+	if len(d.Footer) > 0 {
 		body = append(body, core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyEnd,
 			Gap: 8, Margin: core.Edges{Top: 8}}, Children: d.Footer})
 	}
@@ -137,7 +144,8 @@ func (d Dialog) Render(cx *core.Scope) core.Node {
 	}
 	return base.Dialog{Open: d.Open, OnOpenChange: d.OnOpenChange, OnClose: d.OnClose, OnConfirm: d.OnConfirm, Animation: core.ModalNone, NoCloseOnEscape: d.NoCloseOnEscape,
 		Role: d.Role, Label: label, LabelFunc: labelFunc, AccessibilityDescription: d.Description, AccessibilityDescriptionFunc: d.DescriptionFunc,
-		NoCloseOnBackdropPress: d.NoCloseOnBackdropPress, BackdropStyle: core.Style{Background: Black(0.18), Transition: dialogFade},
+		NoCloseOnBackdropPress: d.NoCloseOnBackdropPress, BackdropStyle: core.Style{Transition: dialogFade},
+		BackdropStyleFunc:     func() core.Style { return d.backdropStyle(FinOf(cx).Scrim().Style()) },
 		BackdropStartingStyle: core.Style{Opacity: core.Alpha(0)}, BackdropEndingStyle: core.Style{Opacity: core.Alpha(0)},
 		PopupStyle: popup, StartingStyle: dialogStarting, EndingStyle: dialogEnding,
 		PopupStyleFunc: func() core.Style {
@@ -149,6 +157,15 @@ func (d Dialog) Render(cx *core.Scope) core.Node {
 		LayerStyle: core.Style{JustifyContent: core.JustifyStart}, Before: []core.Node{spacer(above, func(f float32) float32 { return f })},
 		After:    []core.Node{spacer(below, func(f float32) float32 { return 1 - f }), dialogDragStrip(cx)},
 		Children: body, TestID: d.TestID}
+}
+
+// backdropStyle applies the app's overrides inside the backdrop's style binding, shared by the centered dialog and the sheet.
+func (d Dialog) backdropStyle(style core.Style) core.Style {
+	style = style.Merge(d.BackdropStyle)
+	if d.BackdropStyleFunc != nil {
+		style = style.Merge(d.BackdropStyleFunc())
+	}
+	return style
 }
 
 // surfaceStyle applies the app's overrides inside the panel's style binding, shared by the centered dialog and the sheet.

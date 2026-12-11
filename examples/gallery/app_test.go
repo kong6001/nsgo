@@ -933,8 +933,58 @@ func TestMedia(t *testing.T) {
 	}
 }
 
+// TestAdaptKnobs builds a playground's component as its Touch, Compact
+// and System knobs say: a button taller with Touch on, a select's list a
+// sheet with Compact on, and the platform's switch with System on.
+func TestAdaptKnobs(t *testing.T) {
+	headless(t)
+	app := startDesktop(t)
+	knob := func(name, mode string) {
+		app.Press(fmt.Sprintf("view:%d >> role:tab %s", app.Query("role:tablist " + name)[0].ID, mode))
+	}
+	open(app, "Button")
+	if got := app.Find("id:button").Frame.Size.Height; got != ui.ButtonHeight {
+		t.Fatalf("with Touch off the button is %v tall, want %v", got, ui.ButtonHeight)
+	}
+	knob("Touch", "On")
+	if got := app.Find("id:button").Frame.Size.Height; got != 44 {
+		t.Fatalf("with Touch on the button is %v tall, want 44", got)
+	}
+	knob("Touch", "Auto")
+	if got := app.Find("id:button").Frame.Size.Height; got != ui.ButtonHeight {
+		t.Fatalf("with Touch on Auto a desktop's button is %v tall, want %v", got, ui.ButtonHeight)
+	}
+
+	open(app, "Select")
+	row := func() core.Points {
+		app.Press("label:Fruit >> nth=0")
+		h := app.Query("role:option")[0].Frame.Size.Height
+		app.Key("Escape")
+		app.Advance(time.Second)
+		return h
+	}
+	if got := row(); got != 26 {
+		t.Fatalf("with Compact off a select's row is %v tall, want a popup's 26", got)
+	}
+	knob("Compact", "On")
+	if got := row(); got != 44 {
+		t.Fatalf("with Compact on a select's row is %v tall, want a sheet's 44", got)
+	}
+
+	open(app, "Checkbox")
+	native := func() bool { return app.FindMounted("id:form-Switch").Children[0].Children[0].Component != "" }
+	if native() {
+		t.Fatal("with System off the switch is the platform's")
+	}
+	knob("System", "Auto")
+	if !native() {
+		t.Fatal("with System on Auto a Mac's switch is not the platform's")
+	}
+}
+
 // TestSystemSwitch shows the platform's switch in the Switch playground
-// and turns it off, with the platform's input on macOS and iOS.
+// with its System knob on Auto (ui.SystemAuto) and turns it off, with the
+// platform's input on macOS and iOS.
 func TestSystemSwitch(t *testing.T) {
 	var app *nsgotest.App
 	switch nsgotest.Target() {
@@ -947,7 +997,7 @@ func TestSystemSwitch(t *testing.T) {
 	default:
 		t.Skip("macOS and iOS alone have a system switch")
 	}
-	app.Press("role:switch System")
+	app.Press("role:tablist System >> role:tab Auto")
 	native := func() *nsgotest.View { return app.FindMounted("id:form-Switch").Children[0].Children[0] }
 	if v := native(); v.Component != driver.SwitchComponent || v.NativeProps["checked"] != true {
 		t.Fatalf("switch %q with %v, want the system's, on", v.Component, v.NativeProps)
@@ -2051,18 +2101,18 @@ func TestPickerForms(t *testing.T) {
 func TestRichEditorDemo(t *testing.T) {
 	app := startDesktop(t)
 	open(app, "RichEditor")
-	app.Find("text:Release notes")
+	app.Find("id:rich-editor-content >> text:Release notes")
 	app.Find("role:toolbar Formatting")
-	app.Press("text:Release notes")
+	app.Press("id:rich-editor-content >> text:Release notes")
 	app.Type("role:textbox", " @al")
 	app.Find("role:menuitem >> nth=0")
 	app.Key("enter")
 	if app.Exists("role:menuitem") {
 		t.Fatal("the mention list stays after choosing")
 	}
-	app.Find("text:@Alan Turing")
+	app.Find("id:rich-editor-content >> text:@Alan Turing")
 	app.Press("role:toolbar Formatting >> role:button Undo")
-	if app.Exists("text:@Alan Turing") {
+	if app.Exists("id:rich-editor-content >> text:@Alan Turing") {
 		t.Fatal("undo left the mention")
 	}
 }
@@ -2070,10 +2120,10 @@ func TestRichEditorDemo(t *testing.T) {
 func TestRichEditorDemoDragsBlocks(t *testing.T) {
 	app := startDesktop(t)
 	open(app, "RichEditor")
-	app.Press("text:Release notes")
+	app.Press("id:rich-editor-content >> text:Release notes")
 	app.Settle()
 	below := func() bool {
-		return app.Find("text:Release notes").Frame.Origin.Y > app.Find(`text:"Type Markdown as you go: # and a space makes a heading, - a list, 1. a numbered one, > a quote, and @ mentions someone."`).Frame.Origin.Y
+		return app.Find("id:rich-editor-content >> text:Release notes").Frame.Origin.Y > app.Find(`id:rich-editor-content >> text:"Type Markdown as you go: # and a space makes a heading, - a list, 1. a numbered one, > a quote, and @ mentions someone."`).Frame.Origin.Y
 	}
 	app.Drag("role:button Drag to move the block", core.Point{}, core.Point{Y: 40}, core.Point{Y: 90})
 	app.Settle()
@@ -2090,12 +2140,63 @@ func TestRichEditorDemoDragsBlocks(t *testing.T) {
 func TestRichEditorDemoOnPhones(t *testing.T) {
 	app := startPhone(t)
 	openPhone(app, "RichEditor")
-	app.Find("text:Release notes")
+	app.Find("id:rich-editor-content >> text:Release notes")
 	app.Find("id:rich-editor-content")
-	app.Press("text:Release notes")
+	app.Press("id:rich-editor-content >> text:Release notes")
 	app.Type("role:textbox", "!")
 	if !strings.Contains(strings.Join(app.Texts(), "\n"), "!") {
 		t.Fatal("what was typed does not show")
+	}
+}
+
+func TestRichEditorFocusesConfinedDocument(t *testing.T) {
+	if nsgotest.Target() != "macos" {
+		t.Skip("requires AppKit focus and scrolling")
+	}
+	const paragraph = "Target paragraph"
+	s, err := richeditor.NewSession(richeditor.SessionConfig{
+		Extensions: richeditor.StarterKit(richeditor.StarterOptions{}),
+		Markdown: strings.Repeat("A paragraph before the target.\n\n", 24) + paragraph +
+			"\n\n" + strings.Repeat("A paragraph after the target.\n\n", 10),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill := core.Style{FlexGrow: 1}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{Style: fill, Children: []core.Node{core.Func(func(cx *core.Scope) core.Node {
+			cx.Confine()
+			return core.Scroll{TestID: "document-scroll", Style: fill, Children: []core.Node{
+				richeditor.View{Editor: s, Label: "Document", Style: core.Style{
+					Height: core.Pt(1600), FlexShrink: core.NoShrink,
+				}},
+			}}
+		})}}
+	})
+	const scroll = "id:document-scroll"
+	const target = "id:rich-editor-content >> text:" + paragraph
+	app.ScrollIntoView(target)
+	app.Scroll(scroll, 60)
+	before := app.Find(scroll).Offset.Y
+	if before <= 0 {
+		t.Fatal("the target paragraph did not scroll into view")
+	}
+
+	app.Press(target)
+	if !app.Find("role:textbox Document").Focused {
+		t.Fatal("the first click did not focus the editor")
+	}
+	if after := app.Find(scroll).Offset.Y; after != before {
+		t.Fatalf("focusing the editor scrolled from %v to %v", before, after)
+	}
+	pos := s.State().Selection.FromPos()
+	if got := pos.Parent().TextContent(); got != paragraph {
+		t.Fatalf("the click placed the caret in %q, want %q", got, paragraph)
+	}
+	want := paragraph[:pos.ParentOffset] + "a" + paragraph[pos.ParentOffset:]
+	app.Key("a")
+	if got := s.State().Selection.FromPos().Parent().TextContent(); got != want {
+		t.Fatalf("typing after the first click left %q, want %q", got, want)
 	}
 }
 
@@ -2112,14 +2213,14 @@ func TestRichEditorTakesTyping(t *testing.T) {
 		cx.SetTheme(core.DefaultTheme())
 		return uirich.View{Editor: s, Label: "Doc", Style: core.Style{Width: core.Pt(360), Height: core.Pt(400)}}
 	})
-	app.Find("text:Title")
-	if h := app.Find("text:Title").Frame.Size.Height; h < 30 {
+	app.Find("id:rich-editor-content >> text:Title")
+	if h := app.Find("id:rich-editor-content >> text:Title").Frame.Size.Height; h < 30 {
 		t.Fatalf("a heading's line is %v tall", h)
 	}
-	if a, d := app.Find(`text:"a"`).Parent, app.Find(`text:"d"`).Parent; a.Frame.Origin.X == d.Frame.Origin.X {
+	if a, d := app.Find(`id:rich-editor-content >> text:"a"`).Parent, app.Find(`id:rich-editor-content >> text:"d"`).Parent; a.Frame.Origin.X == d.Frame.Origin.X {
 		t.Fatalf("the table's cells stack: %+v %+v", a.Frame, d.Frame)
 	}
-	app.Press("text:Some bold text")
+	app.Press("id:rich-editor-content >> text:Some bold text")
 	app.Settle()
 	if _, ok := s.State().Selection.(*richeditor.TextSelection); !ok || s.State().Selection.FromPos().Parent().TextContent() != "Some bold text" {
 		t.Fatalf("a press landed in %q", s.State().Selection.FromPos().Parent().TextContent())
@@ -2141,15 +2242,15 @@ func TestRichEditorTakesTyping(t *testing.T) {
 	})
 	defer stop()
 	app.Compose("role:textbox", "ni")
-	app.Find("text:Some bold text!ni")
+	app.Find("id:rich-editor-content >> text:Some bold text!ni")
 	if s.Text() != before {
 		t.Fatalf("the document did not wait for the composition: %q", s.Text())
 	}
 	app.Compose("role:textbox", "你")
-	app.Find("text:Some bold text!你")
+	app.Find("id:rich-editor-content >> text:Some bold text!你")
 	app.Commit("role:textbox", "你")
 	app.Settle()
-	if !strings.Contains(s.Text(), "Some bold text!你") || app.Exists("text:Some bold text!你你") {
+	if !strings.Contains(s.Text(), "Some bold text!你") || app.Exists("id:rich-editor-content >> text:Some bold text!你你") {
 		t.Fatalf("the commit left %q", s.Text())
 	}
 	if changes != 1 {
@@ -2254,7 +2355,7 @@ func TestSystemPermissionsOnTheWeb(t *testing.T) {
 	}
 	app := startDesktop(t)
 	open(app, "System")
-	app.WaitFor("text:Not on this platform: Accessibility, Screen Recording, Input Monitoring, Full Disk Access, App Management, Developer Tools, Automation, Contacts, Calendars, Reminders, Photos, Bluetooth, Media & Apple Music, Local Network, Background location, Motion", 10*time.Second)
+	app.WaitFor("text:Not on this platform: Accessibility, Screen Recording, Input Monitoring, Full Disk Access, App Management, Developer Tools, Automation, Contacts, Calendars, Reminders, Photos, Bluetooth, Media & Apple Music, Local Network, Tracking, Background location, Motion", 10*time.Second)
 	for _, p := range []core.Permission{core.PermissionMicrophone, core.PermissionCamera, core.PermissionNotifications, core.PermissionLocation} {
 		app.WaitUntil(10*time.Second, func() bool {
 			s := app.Find("id:permission-" + string(p)).Text

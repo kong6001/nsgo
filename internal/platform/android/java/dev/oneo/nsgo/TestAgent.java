@@ -353,7 +353,7 @@ final class TestAgent {
                 compose(op.getString("text"), true);
                 break;
             case "key":
-                key(op.getString("key"));
+                key(op.getJSONArray("parts"));
                 view.whenKeysIdle(() -> view.testReply(id, "", ""));
                 return;
             case "key-down":
@@ -534,6 +534,13 @@ final class TestAgent {
                 else view.setBackgroundVideoPlaybackEnabled(enabled);
                 break;
             }
+            case "background-audio-playback": {
+                view.setBackgroundAudioPlaybackEnabled(op.getBoolean("enabled"));
+                break;
+            }
+            case "media-playback-service":
+                view.testReply(id, "", MediaPlaybackService.probe(view.engine()));
+                return;
             case "view-visibility":
                 view.setVisibility(op.getBoolean("visible") ? View.VISIBLE : View.INVISIBLE);
                 break;
@@ -880,7 +887,7 @@ final class TestAgent {
                 i += s.length();
                 KeyEvent[] events = cp == '\n' ? null : keys.getEvents(s.toCharArray());
                 if (cp == '\n') {
-                    key("enter");
+                    pressKey(KeyEvent.KEYCODE_ENTER, heldKeys.modifiers());
                 } else if (events != null) {
                     for (KeyEvent e : events) a.dispatchKeyEvent(e);
                 } else {
@@ -972,6 +979,7 @@ final class TestAgent {
             case "escape": return KeyEvent.KEYCODE_ESCAPE;
             case "tab": return KeyEvent.KEYCODE_TAB;
             case "space": return KeyEvent.KEYCODE_SPACE;
+            case "+": return KeyEvent.KEYCODE_NUMPAD_ADD;
             case "left": return KeyEvent.KEYCODE_DPAD_LEFT;
             case "right": return KeyEvent.KEYCODE_DPAD_RIGHT;
             case "up": return KeyEvent.KEYCODE_DPAD_UP;
@@ -989,20 +997,23 @@ final class TestAgent {
         }
     }
 
-    /** Presses a key ("enter", "mod+a") as a hardware keyboard's. */
-    private void key(String key) {
-        String[] parts = key.toLowerCase().split("\\+");
+    /** Presses the parsed modifiers and final key name as a hardware keyboard's. */
+    private void key(JSONArray parts) throws JSONException {
         int meta = heldKeys.modifiers();
-        for (int i = 0; i < parts.length - 1; i++) {
-            switch (parts[i]) {
+        for (int i = 0; i < parts.length() - 1; i++) {
+            String modifier = parts.getString(i);
+            switch (modifier) {
                 case "mod": case "ctrl": case "control": meta |= KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON; break;
                 case "shift": meta |= KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON; break;
                 case "alt": case "option": meta |= KeyEvent.META_ALT_ON | KeyEvent.META_ALT_LEFT_ON; break;
                 case "meta": case "super": meta |= KeyEvent.META_META_ON; break;
-                default: throw new IllegalArgumentException("unknown modifier " + parts[i]);
+                default: throw new IllegalArgumentException("unknown modifier " + modifier);
             }
         }
-        int code = keyCode(parts[parts.length - 1]);
+        pressKey(keyCode(parts.getString(parts.length() - 1)), meta);
+    }
+
+    private void pressKey(int code, int meta) {
         long now = SystemClock.uptimeMillis();
         Activity a = activity();
         KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0);

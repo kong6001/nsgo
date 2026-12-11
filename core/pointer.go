@@ -188,6 +188,12 @@ func (n *node) overflowArea(kids []*node) (area Bounds, transformed bool) {
 		transformed = transformed || c.transformed || c.sent.transformed
 		if c.frame.Size.Width > 0 && c.frame.Size.Height > 0 {
 			grow(c.frame)
+			// A child takes touches in its hit slop too, which platforms
+			// that hit-test their own views reach only through the area.
+			if s := c.props.HitSlop; s != (driver.Edges{}) {
+				grow(Bounds{Origin: Point{X: c.frame.Origin.X - s.Left, Y: c.frame.Origin.Y - s.Top},
+					Size: Size{Width: c.frame.Size.Width + s.Left + s.Right, Height: c.frame.Size.Height + s.Top + s.Bottom}})
+			}
 		}
 		if a := c.sent.overflow; a.Size.Width > 0 {
 			grow(Bounds{Origin: Point{X: c.frame.Origin.X + a.Origin.X, Y: c.frame.Origin.Y + a.Origin.Y}, Size: a.Size})
@@ -203,7 +209,7 @@ func (n *node) overflowArea(kids []*node) (area Bounds, transformed bool) {
 // mayTransform reports whether what n was last sent can draw it away from its frame: a transform, keyframes or a bound transform.
 func (n *node) mayTransform() bool {
 	vs := n.sent.viewStyle
-	if vs.Transform != (driver.Transform{}) || vs.Animation.Keyframes != 0 {
+	if vs.Transform != (driver.Transform{}) || vs.Animation.Active() {
 		return true
 	}
 	if a := n.anim; a != nil {

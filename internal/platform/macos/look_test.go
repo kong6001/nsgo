@@ -213,6 +213,41 @@ func TestWindowExcludedFromCapture(t *testing.T) {
 	})
 }
 
+// On a test host window (s.test != nil), ExcludeFromCapture keeps the window's sharing type read-only so nsgotest screenshots read WindowServer's composite, while excludedFromCapture still tracks the exclusion state for Scope.Capture (#2879).
+func TestTestHostWindowExcludedFromCaptureKeepsSharing(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 160, 100), uint(styleTitled|styleClosable), uint(2), false)
+		window.Send(sel("setReleasedWhenClosed:"), false)
+		s := newSurface(Options{Width: 160, Height: 100}, false)
+		s.window, s.id, s.test = window, 1, &testWindow{}
+		window.Send(sel("setContentView:"), s.native)
+		defer apple.OnMain(func() {
+			delete(surfaces, s)
+			delete(views, s.native)
+			s.native.Send(selRelease)
+			window.Send(sel("close"))
+			window.Send(selRelease)
+		})
+		sharing := func() uint { return objc.Send[uint](window, sel("sharingType")) }
+
+		s.command(&driver.WindowCommand{Action: driver.WindowSetExcludedFromCapture, On: true})
+		if got := sharing(); got != windowSharingReadOnly || !s.excludedFromCapture {
+			t.Errorf("test host excluded window: sharingType=%d excluded=%t; want read-only and true", got, s.excludedFromCapture)
+		}
+		if !s.environment().CanExcludeFromCapture {
+			t.Error("test host window says it cannot be excluded from capture")
+		}
+		s.command(&driver.WindowCommand{Action: driver.WindowSetExcludedFromCapture})
+		if got := sharing(); got != windowSharingReadOnly || s.excludedFromCapture {
+			t.Errorf("test host unexcluded window: sharingType=%d excluded=%t; want read-only and false", got, s.excludedFromCapture)
+		}
+	})
+}
+
 // The default title bar blends with the content: given the color along its top, the window's background takes it and the bar turns transparent over it, the content staying below the bar with the title shown, and the bar reads in the appearance of that color. Without a color, with TitleBarSystem or behind a material, the bar is AppKit's opaque one over its window color (#2852).
 func TestDefaultTitleBarBlends(t *testing.T) {
 	onMain(func() {
@@ -331,6 +366,125 @@ func TestOpenWindowTitleBarSystemDoesNotBlend(t *testing.T) {
 		windowColor := objc.ID(apple.Class("NSColor")).Send(sel("windowBackgroundColor"))
 		if !objc.Send[bool](win.window.Send(sel("backgroundColor")), sel("isEqual:"), windowColor) {
 			t.Error("a window opened with TitleBarSystem replaced AppKit's window background color")
+		}
+	})
+}
+
+// TestWindowCapabilitiesMatchOpenedWindow checks that the app's own surface and
+// a tray icon's surface report session-level WindowCapabilities before any
+// window opens, that those answers match the per-window queries on a window and
+// transparent panel opened afterwards, and that a host-embedded view reports
+// zero capabilities (#2906).
+func TestWindowCapabilitiesMatchOpenedWindow(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+
+		// App's own surface (no window yet).
+		owner := newSurface(Options{}, false)
+		owner.engine = engine.Start(owner, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+		defer owner.destroy()
+
+		wantCaps := driver.WindowCapabilities{
+			Place:              true,
+			Level:              true,
+			Transparent:        true,
+			ExcludeFromCapture: true,
+			SkipTaskbar:        true,
+			Workspaces:         true,
+			DockPanels:         true,
+		}
+		appEnv := owner.environment()
+		if appEnv.WindowCapabilities != wantCaps {
+			t.Fatalf("app scope WindowCapabilities = %+v, want %+v", appEnv.WindowCapabilities, wantCaps)
+		}
+		if appEnv.CanPlaceWindows || appEnv.CanSetWindowLevel || appEnv.CanMakeWindowsTransparent || appEnv.CanExcludeFromCapture || appEnv.CanSkipTaskbar || appEnv.CanSetWindowWorkspaces {
+			t.Fatalf("app scope reported per-window capabilities true before opening a window: %+v", appEnv)
+		}
+
+		// Tray icon surface (embedded in status item button, no window of its own).
+		tray := newSurface(Options{}, true)
+		tray.kind = driver.SurfaceTrayIcon
+		defer func() {
+			delete(surfaces, tray)
+			delete(views, tray.native)
+			tray.native.Send(selRelease)
+		}()
+		trayEnv := tray.environment()
+		if trayEnv.WindowCapabilities != wantCaps || !trayEnv.CanDockPanels {
+			t.Fatalf("tray scope WindowCapabilities = %+v (CanDockPanels=%v), want %+v", trayEnv.WindowCapabilities, trayEnv.CanDockPanels, wantCaps)
+		}
+		if trayEnv.CanPlaceWindows || trayEnv.CanSetWindowLevel || trayEnv.CanMakeWindowsTransparent || trayEnv.CanExcludeFromCapture || trayEnv.CanSkipTaskbar {
+			t.Fatalf("tray scope reported per-window capabilities true: %+v", trayEnv)
+		}
+
+		// Open a window and a transparent panel afterwards and compare with app-level answers.
+		owner.openSurface(driver.SurfaceConfig{
+			ID:                 1,
+			Kind:               driver.SurfaceWindow,
+			Width:              200,
+			Height:             120,
+			Title:              t.Name(),
+			Hidden:             true,
+			Transparent:        true,
+			ExcludeFromCapture: true,
+		})
+		owner.openSurface(driver.SurfaceConfig{
+			ID:                 2,
+			Kind:               driver.SurfacePanel,
+			Width:              180,
+			Height:             90,
+			Hidden:             true,
+			Transparent:        true,
+			ExcludeFromCapture: true,
+		})
+		var win, panel *surface
+		for s := range surfaces {
+			if s.windowOwner == owner && s.id == 1 {
+				win = s
+			} else if s.windowOwner == owner && s.id == 2 {
+				panel = s
+			}
+		}
+		if win == nil || panel == nil {
+			t.Fatalf("surfaces did not open: win=%v panel=%v", win != nil, panel != nil)
+		}
+		defer win.destroy()
+		defer panel.destroy()
+
+		winEnv := win.environment()
+		gotFromWindow := driver.WindowCapabilities{
+			Place:              winEnv.CanPlaceWindows,
+			Level:              winEnv.CanSetWindowLevel,
+			Transparent:        winEnv.CanMakeWindowsTransparent,
+			ExcludeFromCapture: winEnv.CanExcludeFromCapture,
+			SkipTaskbar:        winEnv.CanSkipTaskbar,
+			Workspaces:         winEnv.CanSetWindowWorkspaces,
+			DockPanels:         winEnv.CanDockPanels,
+		}
+		if appEnv.WindowCapabilities != gotFromWindow {
+			t.Errorf("app WindowCapabilities %+v != opened window per-window queries %+v", appEnv.WindowCapabilities, gotFromWindow)
+		}
+		panelEnv := panel.environment()
+		if panelEnv.CanPlaceWindows != appEnv.WindowCapabilities.Place ||
+			panelEnv.CanSetWindowLevel != appEnv.WindowCapabilities.Level ||
+			panelEnv.WindowTransparent != appEnv.WindowCapabilities.Transparent ||
+			panelEnv.CanExcludeFromCapture != appEnv.WindowCapabilities.ExcludeFromCapture ||
+			panelEnv.CanDockPanels != appEnv.WindowCapabilities.DockPanels {
+			t.Errorf("opened panel env (place=%v level=%v transparent=%v exclude=%v dock=%v) != app WindowCapabilities %+v",
+				panelEnv.CanPlaceWindows, panelEnv.CanSetWindowLevel, panelEnv.WindowTransparent, panelEnv.CanExcludeFromCapture, panelEnv.CanDockPanels, appEnv.WindowCapabilities)
+		}
+
+		// A host-embedded view (NewView) reports zero WindowCapabilities.
+		embedded := newSurface(Options{}, true)
+		defer func() {
+			delete(surfaces, embedded)
+			delete(views, embedded.native)
+			embedded.native.Send(selRelease)
+		}()
+		if embEnv := embedded.environment(); embEnv.WindowCapabilities != (driver.WindowCapabilities{}) || embEnv.CanDockPanels {
+			t.Errorf("embedded view reported WindowCapabilities = %+v, CanDockPanels = %v; want zero", embEnv.WindowCapabilities, embEnv.CanDockPanels)
 		}
 	})
 }

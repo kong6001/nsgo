@@ -14,12 +14,13 @@ import (
 // binary-searches them, and an out of order theme attribute is ignored.
 func TestEncodeManifest(t *testing.T) {
 	data, err := EncodeManifest(androidruntime.Manifest, Manifest{
-		Package:          "dev.oneo.nsgo.test",
-		Label:            "Test",
-		VersionName:      "1.2.3",
-		VersionCode:      10203,
-		CrashReportBuild: "47",
-		Icon:             []byte("png"),
+		Package:              "dev.oneo.nsgo.test",
+		Label:                "Test",
+		VersionName:          "1.2.3",
+		VersionCode:          10203,
+		CrashReportBuild:     "47",
+		PlayIntegrityProject: 123456789012,
+		Icon:                 []byte("png"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +60,15 @@ func TestEncodeManifest(t *testing.T) {
 	meta := app.child(t, "meta-data")
 	if name, value := meta.string(t, "name"), meta.string(t, "value"); name != "dev.oneo.nsgo.crash_report_build" || value != "47" {
 		t.Fatalf("crash report metadata %q = %q", name, value)
+	}
+	var gotProject string
+	for _, kid := range app.kids {
+		if kid.name == "meta-data" && kid.string(t, "name") == "dev.oneo.nsgo.play_integrity_project" {
+			gotProject = kid.string(t, "value")
+		}
+	}
+	if gotProject != "123456789012" {
+		t.Fatalf("play_integrity_project metadata = %q, want 123456789012", gotProject)
 	}
 	provider := app.child(t, "provider")
 	if got := provider.string(t, "authorities"); got != "dev.oneo.nsgo.test.nsgo.files" {
@@ -268,26 +278,6 @@ func TestEncodeManifestRejectsBadIDs(t *testing.T) {
 	for _, id := range []string{"", "hello", "dev..nsgo", "dev.nsgo.hello world", "1dev.nsgo.hello"} {
 		if _, err := EncodeManifest(androidruntime.Manifest, Manifest{Package: id}); err == nil {
 			t.Errorf("id %q was accepted", id)
-		}
-	}
-}
-
-func TestVersionCode(t *testing.T) {
-	for _, test := range []struct {
-		version string
-		want    int
-	}{
-		{"1.2.3", 10203},
-		{"0.1.0", 100},
-		{"0.1", 100},
-		{"2", 20000},
-		{"1.2.3.4", 10203},
-		{"dev", 1},
-		{"0.0.0", 1},
-		{"1.2.-3", 1},
-	} {
-		if got := VersionCode(test.version); got != test.want {
-			t.Errorf("VersionCode(%q) = %d, want %d", test.version, got, test.want)
 		}
 	}
 }
@@ -790,16 +780,15 @@ func TestStoreReviewDialogManifest(t *testing.T) {
 		if n.name == "package" && n.string(t, "name") == "com.android.vending" {
 			store = true
 		}
-		if n.name != "activity" || n.string(t, "name") != "com.google.android.play.core.common.PlayCoreDialogWrapperActivity" {
-			return
-		}
-		wrapper = true
-		if n.value(t, "exported") != 0 || n.value(t, "stateNotNeeded") == 0 || n.value(t, "theme") != 0x01030010 {
-			t.Error("Play Review wrapper lost its private, translucent, disposable activity configuration")
+		if n.name == "activity" && n.string(t, "name") == "com.google.android.play.core.common.PlayCoreDialogWrapperActivity" {
+			wrapper = true
 		}
 	})
-	if !wrapper || !store {
-		t.Fatalf("Play Review wrapper = %v, Play Store visibility = %v", wrapper, store)
+	if wrapper {
+		t.Fatal("standalone manifest unexpectedly declares PlayCoreDialogWrapperActivity")
+	}
+	if !store {
+		t.Fatal("standalone manifest lost com.android.vending package visibility")
 	}
 }
 
@@ -835,5 +824,64 @@ func TestEncodeManifestMotionServiceIsExplicit(t *testing.T) {
 		if services != want || receivers != 1 || perms != 1 {
 			t.Errorf("motion=%v services=%d receivers=%d FGS=%d", enabled, services, receivers, perms)
 		}
+	}
+}
+
+func TestEncodeManifestMediaPlayback(t *testing.T) {
+	declared := func(enabled bool) (map[string]int, *xmlNode) {
+		data, err := EncodeManifest(androidruntime.Manifest, Manifest{Package: "dev.oneo.nsgo.test", MediaPlayback: enabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := decodeXML(t, data).root
+		asked := map[string]int{}
+		for _, kid := range root.kids {
+			if kid.name == "uses-permission" {
+				asked[kid.string(t, "name")]++
+			}
+		}
+		for _, kid := range root.child(t, "application").kids {
+			if kid.name == "service" && kid.string(t, "name") == MediaPlaybackService {
+				return asked, kid
+			}
+		}
+		return asked, nil
+	}
+	asked, service := declared(false)
+	if service != nil {
+		t.Error("an app without android.media_playback declares MediaPlaybackService")
+	}
+	for _, p := range mediaPlaybackPermissions {
+		if asked[p] != 0 {
+			t.Errorf("an app without android.media_playback asks for %s", p)
+		}
+	}
+	asked, service = declared(true)
+	if service == nil {
+		t.Fatal("an app with android.media_playback declares no MediaPlaybackService")
+	}
+	if service.value(t, "exported") != 0 {
+		t.Error("MediaPlaybackService must not be exported")
+	}
+	if got := service.value(t, "foregroundServiceType"); got != 0x2 {
+		t.Errorf("MediaPlaybackService foregroundServiceType = %#x, want mediaPlayback (0x2)", got)
+	}
+	for _, p := range mediaPlaybackPermissions {
+		if asked[p] != 1 {
+			t.Errorf("an app with android.media_playback asks for %s %d times, want 1", p, asked[p])
+		}
+	}
+
+	// Bundle proto manifest also encodes MediaPlaybackService and foregroundServiceType.
+	root, err := appManifest(androidruntime.Manifest, Manifest{Package: "dev.oneo.nsgo.test", MediaPlayback: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proto, err := protoElement(root, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(proto, pbVarint(nil, 5, 0x01010599)) || !bytes.Contains(proto, []byte(MediaPlaybackService)) {
+		t.Error("the bundle's manifest lacks MediaPlaybackService or its foregroundServiceType")
 	}
 }

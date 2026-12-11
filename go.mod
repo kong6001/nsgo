@@ -1,6 +1,6 @@
 module github.com/nsgo-dev/nsgo
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cloud.google.com/go/compute/metadata v0.10.0
@@ -12,7 +12,6 @@ require (
 	github.com/ebitengine/purego v0.11.3
 	github.com/evanw/esbuild v0.28.2
 	github.com/gdamore/tcell/v3 v3.6.0
-	github.com/go-sourcemap/sourcemap v2.1.4+incompatible
 	github.com/google/licenseclassifier/v2 v2.0.0
 	github.com/makiuchi-d/gozxing v0.1.1
 	github.com/modelcontextprotocol/go-sdk v1.9.0

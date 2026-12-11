@@ -40,6 +40,8 @@ type Options struct {
 	Fonts []string
 	// Appearance is the appearance the app starts in.
 	Appearance driver.Appearance
+	// AuthoredFontSizes uses the app's own font sizes as the baseline instead of scaling text by a platform's TypeScale (nsgo.UseAuthoredFontSizes).
+	AuthoredFontSizes bool
 }
 
 // surface is the app's page: the engine's platform.
@@ -74,11 +76,13 @@ type surface struct {
 	tinted map[tintKey]js.Value
 	// files are images of bytes written for <image> to load, by key.
 	files map[string]string
-	// assetPath, when set, is the package path of an asset: path's file; nil reads them all from resources/. A mini game's resources may be in its subpackages too.
+	// assetPath, when set, is the package path of an asset: path's file; nil reads them all from resources/. Both mini programs' and mini games' resources may be in subpackages too.
 	assetPath func(p string) string
+	// assetRoots, when set, returns the package folders (with and without a leading slash) that hold an asset: path's file.
+	assetRoots func(p string) []string
 	// assetReady, when set, reports whether an asset: path can be loaded now, loading nothing: a failed image waits no longer for its backoff once the subpackage holding it has loaded.
 	assetReady func(p string) bool
-	// assetNeed, when set, reports whether an asset: path can be loaded now, and otherwise loads what holds it and calls done once it has, with the error that kept it from loading (a mini game's subpackages, minigame_assets.go).
+	// assetNeed, when set, reports whether an asset: path can be loaded now, and otherwise loads what holds it and calls done once it has, with the error that kept it from loading (minigame_assets.go).
 	assetNeed func(p string, done func(error)) bool
 	// sharedShown is set as the screen painter draws the open data context's shared canvas (package miniprogram's RankingImage), which changes on its own, so a mini game paints its screen again on the next frame.
 	sharedShown bool
@@ -184,9 +188,18 @@ func (s *surface) environment() driver.Environment {
 	if p := d.Get("pointer"); p.Type() == js.TypeString {
 		pointer = p.String()
 	}
+	// A mini game's runtime reports the host's capsule as {x, y, width, height}; a mini program's, and a host without one, leave it out.
+	var menu driver.Bounds
+	if m := d.Get("menuButton"); m.Type() == js.TypeObject {
+		menu = driver.Bounds{
+			Origin: driver.Point{X: driver.Points(m.Get("x").Float()), Y: driver.Points(m.Get("y").Float())},
+			Size:   driver.Size{Width: driver.Points(m.Get("width").Float()), Height: driver.Points(m.Get("height").Float())},
+		}
+	}
 	return buildEnvironment(env, deviceInfo{
 		Pointer:      pointer,
 		SafeArea:     driver.Edges{Top: num("safeTop"), Right: num("safeRight"), Bottom: num("safeBottom"), Left: num("safeLeft")},
+		MenuButton:   menu,
 		Dark:         d.Get("dark").Truthy(),
 		PixelRatio:   float32(d.Get("pixelRatio").Float()),
 		FontScale:    float32(d.Get("fontScale").Float()),
@@ -211,6 +224,7 @@ func (s *surface) changed() {
 	if !env.Equal(s.env) {
 		s.env = env
 		s.m.reduce = env.ReduceMotion
+		s.m.apple = env.AppleKeyboard
 		s.engine.SetEnvironment(env)
 	}
 	size := s.size()
@@ -469,10 +483,31 @@ func (s *surface) player(ctx js.Value, id driver.NodeID, d *driver.Drawing, rati
 	p.NewCanvas = func(width, height int) js.Value {
 		return s.api.Call("createOffscreenCanvas", map[string]any{"type": "2d", "width": width, "height": height})
 	}
-	p.Image = func(src driver.ImageSource, _ bool) (js.Value, float64, bool) {
+	if mkImg, ok := mpCanvasImages.Get(); ok {
+		p.Image = mkImg(s, id, waiting)
+	}
+	p.MeshCanvas = s.scratchMeshCanvas
+	if s.shade != nil {
+		p.Shade = func(op *driver.DrawOp) bool { return s.shade(p.Ctx, p.Drawing, op) }
+	}
+	if mkTex, ok := mpCanvasTextures.Get(); ok {
+		p.Texture = mkTex(s, id, waiting)
+	}
+	return p
+}
+
+func (s *surface) canvasImageResolver(id driver.NodeID, waiting *bool) func(driver.ImageSource, bool) (js.Value, float64, bool) {
+	return func(src driver.ImageSource, _ bool) (js.Value, float64, bool) {
 		if src.Pixels != nil {
 			canvas := s.canvasPixelFrame(src.Pixels)
 			return canvas, 1, canvas.Truthy()
+		}
+		if comp := compressedOf(src); comp != nil {
+			if rgba, err := driver.DecodeCompressedImageToRGBA(comp); err == nil {
+				canvas := s.canvasPixelFrame(rgba)
+				return canvas, float64(src.Density()), canvas.Truthy()
+			}
+			return js.Undefined(), 1, false
 		}
 		if src.Offscreen != nil {
 			// Mini programs draw no offscreen drawings yet.
@@ -485,14 +520,32 @@ func (s *surface) player(ctx js.Value, id driver.NodeID, d *driver.Drawing, rati
 		}
 		return im.img, float64(src.Density()), true
 	}
-	p.MeshCanvas = s.scratchMeshCanvas
-	if s.shade != nil {
-		p.Shade = func(op *driver.DrawOp) bool { return s.shade(p.Ctx, p.Drawing, op) }
+}
+
+func compressedOf(src driver.ImageSource) *driver.CompressedImage {
+	if src.Compressed != nil {
+		return src.Compressed
 	}
-	p.Texture = func(src driver.ImageSource) canvasmesh.Texture {
+	if driver.IsKTX2(src.Data) {
+		if comp, err := driver.ParseKTX2(src.Data); err == nil {
+			return comp
+		}
+	}
+	return nil
+}
+
+func (s *surface) canvasTextureResolver(id driver.NodeID, waiting *bool) func(driver.ImageSource) canvasmesh.Texture {
+	return func(src driver.ImageSource) canvasmesh.Texture {
 		switch {
 		case src.Pixels != nil:
 			return canvasmesh.RGBA(src.Pixels, src.Size)
+		case src.Compressed != nil || driver.IsKTX2(src.Data):
+			if comp := compressedOf(src); comp != nil {
+				if rgba, err := driver.DecodeCompressedImageToRGBA(comp); err == nil {
+					return canvasmesh.RGBA(rgba, src.Size)
+				}
+			}
+			return canvasmesh.Texture{}
 		case src.Offscreen != nil:
 			return canvasmesh.Texture{}
 		}
@@ -508,7 +561,6 @@ func (s *surface) player(ctx js.Value, id driver.NodeID, d *driver.Drawing, rati
 		}
 		return im.texture
 	}
-	return p
 }
 
 // stretch draws c over width × height pixels of stretchCanvas, each of
@@ -736,8 +788,8 @@ func (s *surface) canvasImage(src driver.ImageSource, id driver.NodeID) *canvasI
 	})
 	im.img.Set("onload", im.onload)
 	im.img.Set("onerror", im.onerror)
-	if path, ok := strings.CutPrefix(src.URI, "asset:"); ok && len(src.Data) == 0 {
-		im.asset = strings.TrimPrefix(path, "/")
+	if path, ok := assetRelPath(src); ok {
+		im.asset = path
 	}
 	if im.asset != "" && s.assetNeed != nil {
 		ready := s.assetNeed(im.asset, func(err error) {
@@ -777,9 +829,38 @@ func (s *surface) retryImage(key string, im *canvasImage) {
 	}
 }
 
-// imageURL is where an <image> loads src: the package's resources for
-// asset: paths, a file written in the user's data for bytes, and URLs as
-// they are.
+// assetRelPath returns the path under resources/ of an asset: source with no inline bytes.
+func assetRelPath(src driver.ImageSource) (string, bool) {
+	if len(src.Data) > 0 {
+		return "", false
+	}
+	p, ok := strings.CutPrefix(src.URI, "asset:")
+	if !ok {
+		return "", false
+	}
+	p = strings.TrimPrefix(p, "/")
+	return p, p != ""
+}
+
+// loadAsset implements host: returns true when src can be loaded now; otherwise loads the subpackage holding src and calls done with s.mu held once it completes.
+func (s *surface) loadAsset(src driver.ImageSource, done func(error)) bool {
+	if s.assetNeed == nil {
+		return true
+	}
+	asset, ok := assetRelPath(src)
+	if !ok {
+		return true
+	}
+	return s.assetNeed(asset, func(err error) {
+		s.mu.Lock()
+		defer s.unlock()
+		done(err)
+	})
+}
+
+// imageURL is where an <image> loads src: the package's resources (or its
+// subpackage's) for asset: paths, a file written in the user's data for bytes,
+// and URLs as they are.
 func (s *surface) imageURL(src driver.ImageSource) string {
 	if len(src.Data) > 0 {
 		key := src.Key()
@@ -833,7 +914,7 @@ func (s *surface) imageMaskURL(src driver.ImageSource) string {
 		if data, ok := s.readResource(p); ok {
 			return dataURI(data)
 		}
-		return "/resources/" + strings.TrimPrefix(p, "/")
+		return s.imageURL(src)
 	}
 	return src.URI
 }

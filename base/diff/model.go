@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"unicode"
@@ -38,8 +39,8 @@ const (
 )
 
 // myers is the shortest edit script from a to b, Myers' O(ND) algorithm
-// over the middle the common prefix and suffix leave; past maxD steps the
-// rest is one change.
+// over the middle the common prefix and suffix leave; past maxD steps, or
+// past the cells its trace may keep, the rest is one change.
 func myers[T comparable](a, b []T, maxD int) []op {
 	pre := 0
 	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
@@ -72,33 +73,34 @@ func middle[T comparable](a, b []T, maxD int) []op {
 		}
 		return out
 	}
-	off := n + m
-	v := make([]int, 2*off+2)
-	var trace [][]int
+	maxD = min(maxD, traceMaxD())
+	prev := band{base: -1, vals: make([]int, 3)}
+	trace := []band{prev}
 	found := false
 	for d := 0; d <= n+m && d <= maxD; d++ {
-		trace = append(trace, append([]int(nil), v...))
+		cur := band{base: -d - 1, vals: make([]int, 2*d+3)}
 		for k := -d; k <= d; k += 2 {
 			var x int
-			if k == -d || k != d && v[off+k-1] < v[off+k+1] {
-				x = v[off+k+1]
+			if k == -d || k != d && prev.get(k-1) < prev.get(k+1) {
+				x = prev.get(k + 1)
 			} else {
-				x = v[off+k-1] + 1
+				x = prev.get(k-1) + 1
 			}
 			y := x - k
 			for x < n && y < m && a[x] == b[y] {
 				x, y = x+1, y+1
 			}
-			v[off+k] = x
+			cur.set(k, x)
 			if x >= n && y >= m {
 				found = true
 				break
 			}
 		}
+		trace = append(trace, cur)
 		if found {
-			trace = append(trace, v)
 			break
 		}
+		prev = cur
 	}
 	if !found {
 		out := make([]op, 0, n+m)
@@ -117,12 +119,12 @@ func middle[T comparable](a, b []T, maxD int) []op {
 		vd := trace[d]
 		k := x - y
 		var prevK int
-		if k == -d || k != d && vd[off+k-1] < vd[off+k+1] {
+		if k == -d || k != d && vd.get(k-1) < vd.get(k+1) {
 			prevK = k + 1
 		} else {
 			prevK = k - 1
 		}
-		prevX := vd[off+prevK]
+		prevX := vd.get(prevK)
 		prevY := prevX - prevK
 		for x > prevX && y > prevY {
 			rev = append(rev, opEqual)
@@ -146,6 +148,36 @@ func middle[T comparable](a, b []T, maxD int) []op {
 		out[len(rev)-1-i] = o
 	}
 	return out
+}
+
+// band is the frontier of Myers' search at one distance, from
+// -distance-1 to distance+1: the values the next distance and the
+// backtrace read.
+type band struct {
+	base int
+	vals []int
+}
+
+func (b band) get(k int) int { return b.vals[k-b.base] }
+
+func (b band) set(k, x int) { b.vals[k-b.base] = x }
+
+// traceCellLimit bounds the cells a trace keeps, about 32 MiB of int on
+// 64-bit platforms. Past it the diff falls back to one change, as past
+// maxD.
+const traceCellLimit = 4_000_000
+
+// traceMaxD is the largest distance a trace of bands of 2d+3 cells fits
+// in traceCellLimit: (d+1)(d+4) cells.
+func traceMaxD() int {
+	d := int(math.Sqrt(float64(traceCellLimit)))
+	for (d+2)*(d+5) <= traceCellLimit {
+		d++
+	}
+	for d > 0 && (d+1)*(d+4) > traceCellLimit {
+		d--
+	}
+	return d
 }
 
 // hunk is a change: old lines oldStart to oldEnd replaced by new lines
@@ -204,7 +236,14 @@ func pair(old, new []string, oldAt, newAt int) [][2]int {
 		for i := range score {
 			score[i] = make([]float64, m+1)
 		}
-		sim := func(i, j int) float64 { return similarity(old[i], new[j]) }
+		oldLines, newLines := make([]lineProfile, n), make([]lineProfile, m)
+		for i := range oldLines {
+			oldLines[i] = profileLine(old[i])
+		}
+		for j := range newLines {
+			newLines[j] = profileLine(new[j])
+		}
+		sim := func(i, j int) float64 { return similarLines(oldLines[i], newLines[j]) }
 		for i := n - 1; i >= 0; i-- {
 			for j := m - 1; j >= 0; j-- {
 				best := max(score[i+1][j], score[i][j+1])
@@ -245,41 +284,57 @@ func pair(old, new []string, oldAt, newAt int) [][2]int {
 	return out
 }
 
-// similarity is how alike two lines are: the better of their common
-// prefix and suffix over the longer, indentation aside, and the Dice
-// coefficient of their words.
-func similarity(a, b string) float64 {
-	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
-	if a == b {
+// lineProfile is a line's text without its indentation and outer space,
+// its words and their counts, read once for every line a pairing compares.
+type lineProfile struct {
+	text   string
+	words  []string
+	counts map[string]int
+}
+
+func profileLine(s string) lineProfile {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return lineProfile{}
+	}
+	w := words(s)
+	counts := make(map[string]int, len(w))
+	for _, word := range w {
+		counts[word]++
+	}
+	return lineProfile{text: s, words: w, counts: counts}
+}
+
+// similarLines is how alike two lines are: the better of their common
+// prefix and suffix over the longer, and the Dice coefficient of their
+// words.
+func similarLines(a, b lineProfile) float64 {
+	if a.text == b.text {
 		return 1
 	}
-	if a == "" || b == "" {
+	if a.text == "" || b.text == "" {
 		return 0
 	}
-	longer := float64(max(len(a), len(b)))
+	longer := float64(max(len(a.text), len(b.text)))
 	pre, suf := 0, 0
-	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
+	for pre < len(a.text) && pre < len(b.text) && a.text[pre] == b.text[pre] {
 		pre++
 	}
-	for suf < len(a)-pre && suf < len(b)-pre && a[len(a)-1-suf] == b[len(b)-1-suf] {
+	for suf < len(a.text)-pre && suf < len(b.text)-pre && a.text[len(a.text)-1-suf] == b.text[len(b.text)-1-suf] {
 		suf++
 	}
 	edge := float64(pre+suf) / longer
-	wa, wb := words(a), words(b)
-	count := map[string]int{}
-	for _, w := range wa {
-		count[w]++
+	x, y := a.counts, b.counts
+	if len(x) > len(y) {
+		x, y = y, x
 	}
 	common := 0
-	for _, w := range wb {
-		if count[w] > 0 {
-			count[w]--
-			common++
-		}
+	for word, count := range x {
+		common += min(count, y[word])
 	}
 	dice := 0.0
-	if len(wa)+len(wb) > 0 {
-		dice = 2 * float64(common) / float64(len(wa)+len(wb))
+	if len(a.words)+len(b.words) > 0 {
+		dice = 2 * float64(common) / float64(len(a.words)+len(b.words))
 	}
 	return max(edge, dice)
 }

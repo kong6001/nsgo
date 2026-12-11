@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -29,10 +30,10 @@ func TestGesturesReportAndMerge(t *testing.T) {
 			t.Fatalf("props = %+v", it.ViewProps)
 		}
 	}
-	h.tree.Dispatch(driver.Event{Kind: driver.EventPan, ID: n.id, Phase: GestureBegan, Point: Point{X: 20, Y: 0}, Position: Point{X: 25, Y: 10}, PagePosition: Point{X: 35, Y: 20}})
-	h.tree.Dispatch(driver.Event{Kind: driver.EventPan, ID: n.id, Phase: GestureEnded, Point: Point{X: 30, Y: 5}, Position: Point{X: 35, Y: 15}, PagePosition: Point{X: 45, Y: 25}, Velocity: Point{X: 100, Y: 0}})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPan, ID: n.id, Phase: GestureBegan, Point: Point{X: 20, Y: 0}, Position: Point{X: 25, Y: 10}, PagePosition: Point{X: 35, Y: 20}, ScreenPosition: Point{X: 135, Y: 220}})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPan, ID: n.id, Phase: GestureEnded, Point: Point{X: 30, Y: 5}, Position: Point{X: 35, Y: 15}, PagePosition: Point{X: 45, Y: 25}, ScreenPosition: Point{X: 145, Y: 225}, Velocity: Point{X: 100, Y: 0}})
 	h.tree.Dispatch(driver.Event{Kind: driver.EventPinch, ID: n.id, Phase: GestureChanged, Value: 1.5})
-	if len(pans) != 2 || pans[1].Translation != (Point{X: 30, Y: 5}) || pans[1].Position != (Point{X: 35, Y: 15}) || pans[1].PagePosition != (Point{X: 45, Y: 25}) || pans[1].Velocity.X != 100 || pans[1].Phase != GestureEnded {
+	if len(pans) != 2 || pans[0].ScreenPosition != (Point{X: 135, Y: 220}) || pans[1].Translation != (Point{X: 30, Y: 5}) || pans[1].Position != (Point{X: 35, Y: 15}) || pans[1].PagePosition != (Point{X: 45, Y: 25}) || pans[1].ScreenPosition != (Point{X: 145, Y: 225}) || pans[1].Velocity.X != 100 || pans[1].Phase != GestureEnded {
 		t.Fatalf("pans = %+v", pans)
 	}
 	if !slices.Equal(scales, []float32{1.5}) {
@@ -76,7 +77,7 @@ func TestWindowCommands(t *testing.T) {
 	var cmds []driver.WindowCommand
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemWindow {
-			cmds = append(cmds, *it.Window)
+			cmds = append(cmds, *it.Window())
 		}
 	}
 	if want := []driver.WindowCommand{
@@ -93,6 +94,71 @@ func TestWindowCommands(t *testing.T) {
 	}
 }
 
+func TestFullScreenAvailabilityAndScreenErrors(t *testing.T) {
+	var (
+		rootScope *Scope
+		fsErrs    []error
+		oriErrs   []error
+		childErrs []error
+	)
+	h := newHost(t, Size{Width: 200, Height: 100}, func(cx *Scope) Node {
+		rootScope = cx
+		cx.OnFullScreenError(func(err error) { fsErrs = append(fsErrs, err) })
+		cx.OnOrientationError(func(err error) { oriErrs = append(oriErrs, err) })
+		return View{}
+	})
+	h.commit()
+
+	if rootScope.Env().CanFullScreen() {
+		t.Fatal("CanFullScreen() = true in zero env, want false")
+	}
+	h.tree.SetEnvironment(Environment{OS: OSWeb, CanFullScreen: true, HardwareConcurrency: 8, DeviceMemoryGB: 8})
+	if !rootScope.Env().CanFullScreen() {
+		t.Fatal("CanFullScreen() = false after SetEnvironment, want true")
+	}
+	if rootScope.Env().HardwareConcurrency() != 8 || rootScope.Env().DeviceMemoryGB() != 8 {
+		t.Fatalf("device hints = (%d, %v), want (8, 8)", rootScope.Env().HardwareConcurrency(), rootScope.Env().DeviceMemoryGB())
+	}
+
+	child := rootScope.Child()
+	child.Run(func() {
+		child.OnFullScreenError(func(err error) { childErrs = append(childErrs, err) })
+	})
+
+	h.tree.Dispatch(driver.Event{Kind: driver.EventFullScreenError, Index: driver.ScreenErrorNotAllowed, Text: "permissions policy"})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventFullScreenError, Index: driver.ScreenErrorUnsupported, Text: "no fullscreen API"})
+	child.Dispose()
+	h.tree.Dispatch(driver.Event{Kind: driver.EventFullScreenError, Index: driver.ScreenErrorFailed, Text: "aborted"})
+
+	if len(fsErrs) != 3 {
+		t.Fatalf("fsErrs = %v, want 3", fsErrs)
+	}
+	if !errors.Is(fsErrs[0], ErrFullScreenNotAllowed) || ErrorCode(fsErrs[0]) != CodeDenied {
+		t.Errorf("fsErrs[0] = %v (code %q), want ErrFullScreenNotAllowed / CodeDenied", fsErrs[0], ErrorCode(fsErrs[0]))
+	}
+	if !errors.Is(fsErrs[1], ErrFullScreenUnsupported) || !errors.Is(fsErrs[1], errors.ErrUnsupported) || ErrorCode(fsErrs[1]) != CodeUnavailable {
+		t.Errorf("fsErrs[1] = %v (code %q), want ErrFullScreenUnsupported / ErrUnsupported / CodeUnavailable", fsErrs[1], ErrorCode(fsErrs[1]))
+	}
+	if fsErrs[2].Error() != "aborted" {
+		t.Errorf("fsErrs[2] = %q, want aborted", fsErrs[2])
+	}
+	if len(childErrs) != 2 {
+		t.Fatalf("childErrs = %d, want 2 (disposed scope must stop receiving errors)", len(childErrs))
+	}
+
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOrientationError, Index: driver.ScreenErrorNotAllowed, Text: "requires fullscreen"})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOrientationError, Index: driver.ScreenErrorUnsupported, Text: "unsupported"})
+	if len(oriErrs) != 2 {
+		t.Fatalf("oriErrs = %v, want 2", oriErrs)
+	}
+	if !errors.Is(oriErrs[0], ErrOrientationNotAllowed) || ErrorCode(oriErrs[0]) != CodeDenied {
+		t.Errorf("oriErrs[0] = %v (code %q), want ErrOrientationNotAllowed / CodeDenied", oriErrs[0], ErrorCode(oriErrs[0]))
+	}
+	if !errors.Is(oriErrs[1], ErrOrientationUnsupported) || !errors.Is(oriErrs[1], errors.ErrUnsupported) || ErrorCode(oriErrs[1]) != CodeUnavailable {
+		t.Errorf("oriErrs[1] = %v (code %q), want ErrOrientationUnsupported / ErrUnsupported / CodeUnavailable", oriErrs[1], ErrorCode(oriErrs[1]))
+	}
+}
+
 // TestReopenOrdersTheOneSurfaceFront: where the platform opens no windows of the app's, as on Windows and Linux, a reopen no handler hears brings the app's one window to the front, and one a handler hears leaves it to the handler.
 func TestReopenOrdersTheOneSurfaceFront(t *testing.T) {
 	var cx0 *Scope
@@ -104,7 +170,7 @@ func TestReopenOrdersTheOneSurfaceFront(t *testing.T) {
 	orders := func() int {
 		n := 0
 		for _, it := range h.commit().Items {
-			if it.Kind == driver.ItemWindow && it.Window.Action == driver.WindowOrderFront {
+			if it.Kind == driver.ItemWindow && it.Window().Action == driver.WindowOrderFront {
 				n++
 			}
 		}
@@ -142,7 +208,7 @@ func TestApplicationMenuFollowsItsOwner(t *testing.T) {
 	var menu []driver.MenuEntry
 	for _, it := range h.commit().Items {
 		if it.Kind == driver.ItemMenu {
-			menu = it.Menu
+			menu = it.Menu()
 		}
 	}
 	if len(menu) != 2 || menu[0].Items[0].Label != "Quit" || menu[0].Items[0].ID != 0 {
@@ -156,7 +222,7 @@ func TestApplicationMenuFollowsItsOwner(t *testing.T) {
 	open.Set(false)
 	restored := false
 	for _, it := range h.commit().Items {
-		restored = restored || it.Kind == driver.ItemMenu && it.Menu == nil
+		restored = restored || it.Kind == driver.ItemMenu && it.Menu() == nil
 	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventMenu, Count: file[0].ID})
 	if !restored || !slices.Equal(log, []string{"new"}) {
@@ -193,7 +259,7 @@ func TestDockMenuFollowsItsOwner(t *testing.T) {
 	var menu []driver.MenuEntry
 	for _, it := range h.commit().Items {
 		if it.Kind == driver.ItemDockMenu {
-			menu = it.Menu
+			menu = it.Menu()
 		}
 	}
 	if len(menu) != 2 || menu[0].ID == 0 || menu[1].Items[0].ID == 0 {
@@ -203,7 +269,7 @@ func TestDockMenuFollowsItsOwner(t *testing.T) {
 	open.Set(false)
 	removed := false
 	for _, it := range h.commit().Items {
-		removed = removed || it.Kind == driver.ItemDockMenu && it.Menu == nil
+		removed = removed || it.Kind == driver.ItemDockMenu && it.Menu() == nil
 	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventDockMenu, Count: menu[0].ID})
 	if !removed || !slices.Equal(log, []string{"open"}) {
@@ -248,8 +314,8 @@ func TestDockMenuPendingReplacementAcrossSurfaces(t *testing.T) {
 					}
 				} else if len(items) != 1 {
 					t.Errorf("latest surface sent %d menus", len(items))
-				} else if tc.clear && items[0].Menu != nil || !tc.clear && (len(items[0].Menu) != 1 || items[0].Menu[0].Label != "Latest") {
-					t.Errorf("latest menu %+v", items[0].Menu)
+				} else if tc.clear && items[0].Menu() != nil || !tc.clear && (len(items[0].Menu()) != 1 || items[0].Menu()[0].Label != "Latest") {
+					t.Errorf("latest menu %+v", items[0].Menu())
 				}
 			}
 		})
@@ -261,7 +327,7 @@ func dockMenus(b *driver.MountBatch) [][]driver.MenuEntry {
 	var menus [][]driver.MenuEntry
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemDockMenu {
-			menus = append(menus, it.Menu)
+			menus = append(menus, it.Menu())
 		}
 	}
 	return menus
@@ -399,7 +465,7 @@ func TestApplicationMenuSetAgainKeepsTheBar(t *testing.T) {
 	var menus [][]driver.MenuEntry
 	for _, it := range h.commit().Items {
 		if it.Kind == driver.ItemMenu {
-			menus = append(menus, it.Menu)
+			menus = append(menus, it.Menu())
 		}
 	}
 	if len(menus) != 1 || menus[0] == nil || menus[0][0].Items[0].Checked {
@@ -424,7 +490,7 @@ func TestApplicationMenuStandardRolesAndRadios(t *testing.T) {
 	var menu []driver.MenuEntry
 	for _, it := range h.commit().Items {
 		if it.Kind == driver.ItemMenu {
-			menu = it.Menu
+			menu = it.Menu()
 		}
 	}
 	if len(menu) != 4 || menu[0].Items[0].Role != MenuServices || menu[0].Items[0].Label != "Services" ||
@@ -489,7 +555,7 @@ func TestMenuWhenLeavesInputsTheirKeys(t *testing.T) {
 	var menu []driver.MenuEntry
 	for _, it := range h.commit().Items {
 		if it.Kind == driver.ItemMenu {
-			menu = it.Menu
+			menu = it.Menu()
 		}
 	}
 	var got []bool
@@ -559,9 +625,9 @@ func TestMenuIconsCarriedAndCloned(t *testing.T) {
 	for _, it := range h.commit().Items {
 		switch it.Kind {
 		case driver.ItemMenu:
-			appMenu = it.Menu
+			appMenu = it.Menu()
 		case driver.ItemDockMenu:
-			dockMenu = it.Menu
+			dockMenu = it.Menu()
 		}
 	}
 	if len(appMenu) != 1 || len(appMenu[0].Items) != 3 {
@@ -604,8 +670,8 @@ func TestWindowBackgroundFollowsTopOfContent(t *testing.T) {
 	backgrounds := func(b *driver.MountBatch) []Color {
 		var out []Color
 		for _, it := range b.Items {
-			if it.Kind == driver.ItemWindow && it.Window.Action == driver.WindowSetBackground {
-				out = append(out, it.Window.Color)
+			if it.Kind == driver.ItemWindow && it.Window().Action == driver.WindowSetBackground {
+				out = append(out, it.Window().Color)
 			}
 		}
 		return out
@@ -658,8 +724,8 @@ func TestWindowBackgroundSkipsOverlaysAndTransparentSiblings(t *testing.T) {
 	backgrounds := func(b *driver.MountBatch) []Color {
 		var out []Color
 		for _, it := range b.Items {
-			if it.Kind == driver.ItemWindow && it.Window.Action == driver.WindowSetBackground {
-				out = append(out, it.Window.Color)
+			if it.Kind == driver.ItemWindow && it.Window().Action == driver.WindowSetBackground {
+				out = append(out, it.Window().Color)
 			}
 		}
 		return out
@@ -729,6 +795,107 @@ func TestIdleTimeAnswersOnceAndReportsUnsupported(t *testing.T) {
 		}
 		if got != 0 || available || calls != before+1 || Untracked(h.root, h.root.CanReadIdleTime) {
 			t.Fatalf("unsupported environment %+v returned %v, available = %v, calls = %d", env, got, available, calls-before)
+		}
+	}
+}
+
+func TestWatchPointerLifecycleAndSharedHook(t *testing.T) {
+	h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node { return View{} })
+	h.tree.SetEnvironment(Environment{OS: OSMacOS, CanWatchPointer: true})
+	if !Untracked(h.root, h.root.CanWatchPointer) {
+		t.Fatal("CanWatchPointer is false where platform supports it")
+	}
+
+	watchItems := func() []bool {
+		var out []bool
+		for _, it := range h.commit().Items {
+			if it.Kind == driver.ItemWatchPointer {
+				out = append(out, it.On)
+			}
+		}
+		return out
+	}
+
+	var first, second []PointerEvent
+	stop1 := h.root.WatchPointer(func(ev PointerEvent) { first = append(first, ev) })
+	child := h.root.Child()
+	var stop2 func()
+	child.Run(func() {
+		stop2 = child.WatchPointer(func(ev PointerEvent) { second = append(second, ev) })
+	})
+	// Two observers share a single ItemWatchPointer(On: true).
+	if got := watchItems(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("watch items = %v, want [true]", got)
+	}
+
+	ev1 := PointerEvent{Kind: PointerDown, Button: MouseButtonLeft, Clicks: 1, Point: Point{X: 300, Y: 400}, Time: 1234 * time.Millisecond}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPointerWatch, Data: &driver.PointerEvent{Kind: driver.PointerDown, Button: MouseButtonLeft, Clicks: 1, Point: Point{X: 300, Y: 400}, Time: 1234 * time.Millisecond}})
+	if len(first) != 1 || first[0] != ev1 || len(second) != 1 || second[0] != ev1 {
+		t.Fatalf("first=%+v second=%+v, want %+v", first, second, ev1)
+	}
+
+	// Stopping the first leaves the platform hook active for the second.
+	stop1()
+	stop1() // idempotent
+	if got := watchItems(); len(got) != 0 {
+		t.Fatalf("watch items after first stop = %v, want none", got)
+	}
+
+	ev2 := PointerEvent{Kind: PointerUp, Button: MouseButtonLeft, Clicks: 1, Point: Point{X: 300, Y: 400}, Time: 1290 * time.Millisecond}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPointerWatch, Data: &driver.PointerEvent{Kind: driver.PointerUp, Button: MouseButtonLeft, Clicks: 1, Point: Point{X: 300, Y: 400}, Time: 1290 * time.Millisecond}})
+	if len(first) != 1 || len(second) != 2 || second[1] != ev2 {
+		t.Fatalf("after stop1: first=%+v second=%+v", first, second)
+	}
+
+	// Disposing the second observer's scope removes the shared hook.
+	child.Dispose()
+	stop2() // safe after disposal
+	if got := watchItems(); !slices.Equal(got, []bool{false}) {
+		t.Fatalf("watch items after disposal = %v, want [false]", got)
+	}
+
+	// Starting and immediately stopping before commit emits no item.
+	s := h.root.WatchPointer(func(PointerEvent) {})
+	s()
+	if got := watchItems(); len(got) != 0 {
+		t.Fatalf("immediate start+stop emitted %v", got)
+	}
+}
+
+func TestWatchPointerAccessAndUnsupported(t *testing.T) {
+	h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node { return View{} })
+	h.tree.SetEnvironment(Environment{OS: OSLinux, CanWatchPointer: false})
+	if Untracked(h.root, h.root.CanWatchPointer) {
+		t.Fatal("CanWatchPointer is true on unsupported platform")
+	}
+	stop := h.root.WatchPointer(func(PointerEvent) { t.Fatal("unexpected event on unsupported platform") })
+	for _, it := range h.commit().Items {
+		if it.Kind == driver.ItemWatchPointer {
+			t.Fatal("unsupported platform emitted ItemWatchPointer")
+		}
+	}
+	stop()
+
+	// Simulated environment reports false even if CanWatchPointer is set.
+	h.tree.SetEnvironment(Environment{OS: OSMacOS, CanWatchPointer: true, Simulated: true})
+	if Untracked(h.root, h.root.CanWatchPointer) {
+		t.Fatal("CanWatchPointer is true in simulated environment")
+	}
+
+	// Access refusal blocks CanWatchPointer and WatchPointer.
+	h.tree.SetEnvironment(Environment{OS: OSMacOS, CanWatchPointer: true})
+	restricted := h.root.Child()
+	restricted.Run(func() {
+		restricted.ProvideAccess(allows(func(req AccessRequest) bool { return req.Permission != AccessWatchPointer }))
+		if Untracked(restricted, restricted.CanWatchPointer) {
+			t.Fatal("CanWatchPointer is true despite Access refusal")
+		}
+		stopDenied := restricted.WatchPointer(func(PointerEvent) { t.Fatal("denied scope received event") })
+		stopDenied()
+	})
+	for _, it := range h.commit().Items {
+		if it.Kind == driver.ItemWatchPointer {
+			t.Fatal("denied scope emitted ItemWatchPointer")
 		}
 	}
 }

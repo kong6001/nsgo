@@ -3,6 +3,7 @@
 package windows
 
 import (
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -14,11 +15,12 @@ import (
 
 // TestHiddenTitleBarNoSystemCaptionButtonsOnMaximize checks that a hidden
 // title bar suppresses WM_NCUAHDRAWCAPTION and WM_NCUAHDRAWFRAME while
-// keeping the framed non-client borders (shadow/backdrop). WM_NCPAINT stays
-// with DefWindowProc while restored so the resize border is the system's gray
-// frame rather than the Mica backdrop, and is suppressed while maximized. The caption-button pixels are checked directly, so
-// Windows never leaves system caption buttons behind NSGo's custom buttons
-// on Mica in either normal (unmaximized) or maximized state.
+// keeping the framed non-client borders (shadow/backdrop). DWM's non-client
+// rendering is off while the window is maximized and back once it restores,
+// so its resize border stays invisible rather than showing the Mica backdrop.
+// The caption-button pixels are checked directly, so Windows never leaves
+// system caption buttons behind NSGo's custom buttons on Mica in either
+// normal (unmaximized) or maximized state.
 func TestHiddenTitleBarNoSystemCaptionButtonsOnMaximize(t *testing.T) {
 	if testing.Short() {
 		t.Skip("opens a window")
@@ -130,6 +132,14 @@ func TestHiddenTitleBarNoSystemCaptionButtonsOnMaximize(t *testing.T) {
 		}
 	}
 
+	ncEnabled := func() bool {
+		enabled := int32(0)
+		onMain(t, hwnd, func(w *window) {
+			dwmGetWindowAttribute.Call(w.hwnd, dwmwaNCRenderingEnabled, uintptr(unsafe.Pointer(&enabled)), 4)
+		})
+		return enabled != 0
+	}
+	restoredNC := ncEnabled()
 	onMain(t, hwnd, func(w *window) {
 		// Note: DWMWA_NCRENDERING_ENABLED reports FALSE for WS_EX_NOREDIRECTIONBITMAP
 		// windows even while DWM draws their shadow, rounded corners, and Mica backdrop.
@@ -183,16 +193,153 @@ func TestHiddenTitleBarNoSystemCaptionButtonsOnMaximize(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	onMain(t, hwnd, func(w *window) {
-		if r, _, _ := sendMessage.Call(w.hwnd, wmNCPaint, 1, 0); r != 0 {
-			t.Errorf("WM_NCPAINT returned %d, want 0 while maximized with the title bar hidden", r)
-		}
 		setWindowTextW.Call(w.hwnd, uintptr(unsafe.Pointer(wide(title+"-updated"))))
 		sendMessage.Call(w.hwnd, wmNCActivate, 0, 0)
 		sendMessage.Call(w.hwnd, wmNCActivate, 1, 0)
 		w.frame()
 	})
-	time.Sleep(150 * time.Millisecond)
+	// Maximizing animates, the desktop showing in the strip until it ends.
+	time.Sleep(600 * time.Millisecond)
 	checkNoNativeCaptionStrip("maximized")
+	if ncEnabled() {
+		t.Error("DWM non-client rendering is on while maximized with the title bar hidden, which draws the system caption buttons")
+	}
+
+	onMain(t, hwnd, func(w *window) { w.toggleMaximize() })
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		zoomed := true
+		onMain(t, hwnd, func(w *window) { zoomed = w.zoomed() })
+		if !zoomed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("window did not restore")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := ncEnabled(); got != restoredNC {
+		t.Errorf("DWM non-client rendering = %v after restoring, want %v as before maximizing: the resize border would show the backdrop", got, restoredNC)
+	}
+}
+
+// TestHiddenTitleBarAnimatesMaximizeAndRestore checks that DWM animates a
+// hidden-title-bar window as it maximizes and restores, by toggling it, also
+// through SC_RESTORE as a double click on its title bar does, and sampling a
+// screen row across it: the window's edges pass places between its restored
+// and maximized ones. Turning DWM's non-client rendering off as the change
+// begins makes it jump instead.
+func TestHiddenTitleBarAnimatesMaximizeAndRestore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	const spiGetAnimation = 0x0048
+	animation := struct{ Size, MinAnimate int32 }{Size: 8}
+	systemParametersInfoW.Call(spiGetAnimation, 8, uintptr(unsafe.Pointer(&animation)), 0)
+	if animation.MinAnimate == 0 {
+		t.Skip("the system does not animate maximizing windows")
+	}
+	title := "nsgo-native-maximize-animation"
+	app := func(c *core.Scope) core.Node {
+		c.SetTitleBar(core.TitleBarHidden, 48)
+		return core.View{Style: core.Style{FlexGrow: 1, Background: core.RGB(0xff0000)}}
+	}
+	done := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer close(done)
+		Run(app, Options{Title: title, Width: 500, Height: 340, Material: driver.WindowMaterialMica})
+	}()
+	hwnd := waitForWindow(t, title, done)
+	if hwnd == 0 {
+		return
+	}
+	defer func() {
+		postMessageW.Call(hwnd, wmClose, 0, 0)
+		<-done
+	}()
+
+	// extent returns the first and last red pixels of the screen row y, -1 for none.
+	width, _, _ := getSystemMetrics.Call(0) // SM_CXSCREEN
+	screenDC, _, _ := captureGetDC.Call(0)
+	if screenDC == 0 {
+		t.Skip("no screen to capture")
+	}
+	defer captureReleaseDC.Call(0, screenDC)
+	memDC, _, _ := captureCreateDC.Call(screenDC)
+	defer captureDeleteDC.Call(memDC)
+	bmp, _, _ := captureCreateBitmap.Call(screenDC, width, 1)
+	defer captureDeleteObject.Call(bmp)
+	bitBlt := gdi32.NewProc("BitBlt")
+	type bmiHeader struct {
+		Size, Width, Height    int32
+		Planes, BitCount       uint16
+		Compression, SizeImage uint32
+		XPels, YPels           int32
+		ClrUsed, ClrImp        uint32
+	}
+	pix := make([]byte, int(width)*4)
+	extent := func(y int32) [2]int {
+		old, _, _ := captureSelect.Call(memDC, bmp)
+		bitBlt.Call(memDC, 0, 0, width, 1, screenDC, 0, uintptr(y), 0x00CC0020|0x40000000)
+		captureSelect.Call(memDC, old)
+		hdr := bmiHeader{Size: 40, Width: int32(width), Height: -1, Planes: 1, BitCount: 32}
+		captureDIBits.Call(memDC, bmp, 0, 1, uintptr(unsafe.Pointer(&pix[0])), uintptr(unsafe.Pointer(&hdr)), 0)
+		e := [2]int{-1, -1}
+		for x := range int(width) {
+			if pix[x*4+2] > 200 && pix[x*4+1] < 60 && pix[x*4] < 60 {
+				if e[0] < 0 {
+					e[0] = x
+				}
+				e[1] = x
+			}
+		}
+		return e
+	}
+
+	// Above the windows earlier tests may have left, so the capture shows it.
+	onMain(t, hwnd, func(w *window) {
+		setWindowPos.Call(w.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize)
+		setForegroundWindow.Call(w.hwnd)
+	})
+	time.Sleep(500 * time.Millisecond)
+	var frame rect
+	getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&frame)))
+	y := (frame.Top + frame.Bottom) / 2
+	restored := extent(y)
+	if restored[0] < 0 {
+		t.Skip("the screen capture does not show the window")
+	}
+	// passes changes the window with change and reports whether its red row
+	// is seen somewhere between from and the place it settles at.
+	passes := func(phase string, change func()) {
+		t.Helper()
+		from := extent(y)
+		go change()
+		var seen [][2]int
+		for start := time.Now(); time.Since(start) < 800*time.Millisecond; time.Sleep(2 * time.Millisecond) {
+			if e := extent(y); e[0] >= 0 && (len(seen) == 0 || seen[len(seen)-1] != e) {
+				seen = append(seen, e)
+			}
+		}
+		if len(seen) == 0 {
+			t.Fatalf("%s: the window left the sampled row", phase)
+		}
+		to := seen[len(seen)-1]
+		for _, e := range seen {
+			if e != from && e != to {
+				return
+			}
+		}
+		t.Errorf("%s did not animate: the window went from %v to %v with no place between (%v)", phase, from, to, seen)
+	}
+	toggle := func() { onMain(t, hwnd, func(w *window) { w.toggleMaximize() }) }
+	sysRestore := func() { postMessageW.Call(hwnd, wmSysCommand, scRestore, 0) }
+	for i := range 2 {
+		passes(fmt.Sprintf("maximize %d", i), toggle)
+		passes(fmt.Sprintf("restore %d", i), toggle)
+	}
+	passes("maximize", toggle)
+	passes("restore with SC_RESTORE", sysRestore)
 }
 
 // TestHiddenTitleBarCaptionHitTestAndClientButtons checks that WM_NCHITTEST

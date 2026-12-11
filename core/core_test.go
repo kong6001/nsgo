@@ -395,6 +395,62 @@ func TestContextAndPost(t *testing.T) {
 	}
 }
 
+func TestContextLookupOnBundleScope(t *testing.T) {
+	h := newHost(t, Size{Width: 100, Height: 100}, nil)
+	t.Cleanup(h.root.Dispose)
+	sessionKey := NewKey("session", NewSignal(h.root, "no session"))
+	themeKey := NewKey("theme", "light")
+	bundle := h.root.Child()
+	session := NewSignal(bundle, "mod-a")
+	sessionKey.Provide(bundle, session)
+
+	who := func(cx *Scope) string {
+		var session *Signal[string]
+		cx.Run(func() { session = sessionKey.Use(cx) })
+		return session.Get()
+	}
+	describe := func(cx *Scope) string {
+		bundleSession := who(cx)
+		return themeKey.Use(cx) + " / " + sessionKey.Use(cx).Get() + " / " + bundleSession
+	}
+	if got := describe(bundle); got != "light / mod-a / mod-a" {
+		t.Fatalf("outside render = %q, want light / mod-a / mod-a", got)
+	}
+	if got := who(bundle.Child()); got != "mod-a" {
+		t.Fatalf("bundle descendant session = %q, want mod-a", got)
+	}
+	if got := who(h.root); got != "no session" {
+		t.Fatalf("root session = %q, want no session", got)
+	}
+
+	label := func(id string) Text {
+		return Text{TestID: id, ContentFunc: func() string { return describe(bundle) }}
+	}
+	h.tree.Mount(func(cx *Scope) Node {
+		themeKey.Provide(cx, "dark")
+		return View{Children: []Node{
+			label("no-host-session"),
+			Func(func(cx *Scope) Node {
+				sessionKey.Provide(cx, NewSignal(cx, "host"))
+				return label("host-session")
+			}),
+		}}
+	})
+	checkLabels := func(wantBundle string) {
+		t.Helper()
+		h.commit()
+		if got, want := h.find("no-host-session").text.content, "dark / no session / "+wantBundle; got != want {
+			t.Errorf("host render without its own session = %q, want %q", got, want)
+		}
+		if got, want := h.find("host-session").text.content, "dark / host / "+wantBundle; got != want {
+			t.Errorf("host render with its own session = %q, want %q", got, want)
+		}
+	}
+	checkLabels("mod-a")
+	session.Set("mod-a refreshed")
+	checkLabels("mod-a refreshed")
+}
+
 func TestAfterFuncRunsOnClock(t *testing.T) {
 	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node {
 		n := NewSignal(cx, 0)
@@ -777,8 +833,8 @@ func TestTextInheritsAndWraps(t *testing.T) {
 	})
 	h.commit()
 	n := h.find("text")
-	if n.text.style.Font.Size != 10 || n.text.style.Color != RGB(0xff0000) {
-		t.Errorf("style = %+v, want inherited size and color", n.text.style)
+	if n.text.text.Style.Font.Size != 10 || n.text.text.Style.Color != RGB(0xff0000) {
+		t.Errorf("style = %+v, want inherited size and color", n.text.text.Style)
 	}
 	if got, want := n.frame.Size, (Size{Width: 30, Height: 24}); got != want {
 		t.Errorf("size = %v, want %v (stretched, two lines)", got, want)
@@ -1212,7 +1268,7 @@ func TestEnvironment(t *testing.T) {
 		!slices.Equal(materials, []WindowMaterial{WindowMaterialNone, WindowMaterialSidebar}) {
 		t.Fatalf("widths %v, darks %v, contrasts %v, materials %v", widths, darks, contrasts, materials)
 	}
-	if got := h.find("text").text.style.Font.Size; got != 20 {
+	if got := h.find("text").text.text.Style.Font.Size; got != 20 {
 		t.Fatalf("font size = %v, want scaled to 20", got)
 	}
 	h.tree.SetEnvironment(Environment{Dark: true, FontScale: 2, WindowMaterial: WindowMaterialSidebar})
@@ -1387,11 +1443,11 @@ func TestImageSizesFromItsSource(t *testing.T) {
 		}
 	}
 	for _, it := range b.Items {
-		if it.Kind == driver.ItemImage && it.ID == h.find("natural").id && it.Image.Source.URI != "asset:/logo@2x.png" {
-			t.Errorf("source = %q, want the @2x variant", it.Image.Source.URI)
+		if it.Kind == driver.ItemImage && it.ID == h.find("natural").id && it.Image().Source.URI != "asset:/logo@2x.png" {
+			t.Errorf("source = %q, want the @2x variant", it.Image().Source.URI)
 		}
-		if it.Kind == driver.ItemImage && it.ID == h.find("single").id && it.Image.Source.URI != "asset:/single.png" {
-			t.Errorf("source = %q, want the plain file", it.Image.Source.URI)
+		if it.Kind == driver.ItemImage && it.ID == h.find("single").id && it.Image().Source.URI != "asset:/single.png" {
+			t.Errorf("source = %q, want the plain file", it.Image().Source.URI)
 		}
 	}
 }
@@ -1856,7 +1912,7 @@ func TestKeyBindingsFollowOwners(t *testing.T) {
 	var keys []driver.KeyBinding
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemKeymap {
-			keys = it.Keys
+			keys = it.Keys()
 		}
 	}
 	if !slices.Equal(withoutIDs(keys), []driver.KeyBinding{{Key: "meta+s", InText: true}, {Key: "mod+shift+s", InText: true}}) || keys[0].ID == 0 || keys[1].ID == 0 || keys[0].ID == keys[1].ID {
@@ -1892,7 +1948,7 @@ func TestConfinedKeysAndBacksFollowTheFocus(t *testing.T) {
 	keymap := func() []driver.KeyBinding {
 		for _, it := range h.commit().Items {
 			if it.Kind == driver.ItemKeymap {
-				return it.Keys
+				return it.Keys()
 			}
 		}
 		return nil
@@ -2514,4 +2570,92 @@ func TestAfterEachRowFollowsRows(t *testing.T) {
 	h.commit()
 	check("replace and move", "once", "c c-1 b b-1")
 	check("replace and move", "twice", "c c-1 c-2 b b-1 b-2")
+}
+
+// TestWrapRegionWrapsWhatRegionsBuild builds wrap's node in place of each branch, fallback and row the regions build, under its scope so it goes as they change, chains a second WrapRegion around the first, gives AfterEachRow the row as built, and leaves other nodes as they were.
+func TestWrapRegionWrapsWhatRegionsBuild(t *testing.T) {
+	wrap := func(suffix string) func(*Scope, Node) Node {
+		return func(_ *Scope, built Node) Node {
+			if built == nil {
+				return nil
+			}
+			id := built
+			for {
+				g, ok := id.(Group)
+				if !ok {
+					break
+				}
+				id = g[0]
+			}
+			return Group{built, View{TestID: id.(View).TestID + suffix}}
+		}
+	}
+	for _, n := range []Node{View{}, Group{View{}}} {
+		if got, ok := WrapRegion(n, wrap("+")); ok || got == nil {
+			t.Errorf("WrapRegion took %T as a region", n)
+		}
+	}
+	var on *Signal[bool]
+	var items *Signal[[]string]
+	h := newHost(t, Size{Width: 100, Height: 400}, func(cx *Scope) Node {
+		on = NewSignal(cx, false)
+		items = NewSignalFunc(cx, []string{"a", "b"}, nil)
+		view := func(id string) func(*Scope) Node { return func(*Scope) Node { return View{TestID: id} } }
+		region := func(id string, n Node) Node {
+			wrapped, ok := WrapRegion(n, wrap("+"))
+			if !ok {
+				t.Fatalf("WrapRegion did not take %s", id)
+			}
+			return View{TestID: id, Children: []Node{wrapped}}
+		}
+		rows := Each(items.Get, func(s string) string { return s }, func(_ *Scope, item func() string, _ func() int) Node {
+			return View{TestID: item()}
+		})
+		rows, _ = AfterEachRow(rows, func(_ *Scope, row Node) Node { return View{TestID: row.(View).TestID + "-after"} })
+		twice, _ := WrapRegion(Show{When: on.Get, Then: view("then")}, wrap("+"))
+		twice, _ = WrapRegion(twice, wrap("*"))
+		return View{Children: []Node{
+			region("show", Show{When: on.Get, Then: view("then"), Else: view("else")}),
+			region("dynamic", Dynamic(func(*Scope) Node {
+				if on.Get() {
+					return View{TestID: "dyn"}
+				}
+				return nil
+			})),
+			region("try", Catch{Try: view("try"), Fallback: func(*Scope, error, func()) Node { return View{TestID: "unused"} }}),
+			region("fallback", Catch{Try: func(*Scope) Node { panic("broken") }, Fallback: func(*Scope, error, func()) Node { return View{TestID: "fb"} }}),
+			region("presence", Presence{When: on.Get, Then: view("then"), Else: view("else")}),
+			region("presence-of", PresenceOf[bool]{Key: on.Get, Content: func(_ *Scope, on bool) Node {
+				if on {
+					return View{TestID: "on"}
+				}
+				return View{TestID: "off"}
+			}}),
+			region("suspense", Suspense{Content: view("content"), Fallback: view("waiting")}),
+			region("each", rows),
+			View{TestID: "twice", Children: []Node{twice}},
+		}}
+	})
+	ids := func(id string) string {
+		var out []string
+		for _, n := range h.find(id).flatChildren() {
+			out = append(out, n.props.TestID)
+		}
+		return strings.Join(out, " ")
+	}
+	check := func(step string, want map[string]string) {
+		t.Helper()
+		h.commit()
+		for id, w := range want {
+			if got := ids(id); got != w {
+				t.Errorf("%s: %s holds %q, want %q", step, id, got, w)
+			}
+		}
+	}
+	check("off", map[string]string{"show": "else else+", "dynamic": "", "try": "try try+", "fallback": "fb fb+", "presence": "else else+",
+		"presence-of": "off off+", "suspense": "content content+", "each": "a a+ a-after b b+ b-after", "twice": ""})
+	on.Set(true)
+	items.Set([]string{"c", "a"})
+	check("on", map[string]string{"show": "then then+", "dynamic": "dyn dyn+", "presence": "then then+", "presence-of": "on on+",
+		"each": "c c+ c-after a a+ a-after", "twice": "then then+ then*"})
 }

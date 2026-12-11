@@ -72,6 +72,7 @@ func (t *Tree) bindAccessibility(cx *Scope, n *node, a a11y) {
 		p.Accessible = driver.AccessibleNo
 	case a.accessible || a.important == ImportantYes:
 		p.Accessible = AccessibleYes
+		t.hasGroups = true
 	}
 	switch {
 	case a.actionsFunc == nil:
@@ -141,6 +142,33 @@ func (t *Tree) setDragFiles(n *node, files []string) {
 	t.touch(n)
 }
 
+// bindSelectionActions publishes a selection area's custom native menu actions, reactively when fn is set.
+func (t *Tree) bindSelectionActions(cx *Scope, n *node, actions []SelectionAction, fn func() []SelectionAction) {
+	switch {
+	case fn == nil:
+		t.updateSelectionActions(n, actions)
+	case cx == nil:
+		t.updateSelectionActions(n, fn())
+	default:
+		cx.renderEffect(func() {
+			t.updateSelectionActions(n, fn())
+		})
+	}
+}
+
+func (t *Tree) updateSelectionActions(n *node, actions []SelectionAction) {
+	if slices.Equal(n.props.SelectionActionList(), actions) {
+		return
+	}
+	p := n.ownProps()
+	p.SelectionActions = nil
+	if len(actions) > 0 {
+		snapshot := slices.Clone(actions)
+		p.SelectionActions = &snapshot
+	}
+	t.touch(n)
+}
+
 // bindAccessibilityText updates a spoken name, hint or description on the same view.
 func (t *Tree) bindAccessibilityText(cx *Scope, n *node, dst *string, text func() string) {
 	if text != nil {
@@ -178,28 +206,35 @@ func (t *Tree) bindIllustrationLabel(cx *Scope, n *node, text func() string) {
 // sentProps returns the props n sends: a group without a label of its
 // own reads the text inside it.
 func (n *node) sentProps() driver.ViewProps {
+	return n.sentPropsWith(true)
+}
+
+func (n *node) sentPropsWith(hasTooltips bool) driver.ViewProps {
 	p := n.labelProps()
 	p.Appearance = n.appearance
-	if n.hoist != nil {
-		p.TabAfter = n.hoist.tabAfter
-		p.Topmost = n.hoist.topmost()
-	}
-	if n.input != nil && n.input.config.Disabled {
-		p.Disabled = true
-	}
-	if l := n.labels; l != nil {
-		if l.name != "" {
-			p.Label = l.name
+	if n.nodeExtra != &zeroExtra {
+		if n.hoist != nil {
+			p.TabAfter = n.hoist.tabAfter
+			p.Topmost = n.hoist.topmost()
+			n.hoist.beyondProps(&p)
 		}
-		if l.description != "" {
-			p.Description = l.description
+		if n.input != nil && n.input.config.Disabled {
+			p.Disabled = true
 		}
-		p.LabelledBy = l.ids
-		if target := n.labelTarget(); target != nil {
-			p.LabelFor = target.id
-			p.LabelPress = n.h.press == nil && n.h.longPress == nil && n.h.pressDown == nil && n.h.pressUp == nil
-			if p.LabelPress && !p.Focusable {
-				p.NoFocus = true
+		if l := n.labels; l != nil {
+			if l.name != "" {
+				p.Label = l.name
+			}
+			if l.description != "" {
+				p.Description = l.description
+			}
+			p.LabelledBy = l.ids
+			if target := n.labelTarget(); target != nil {
+				p.LabelFor = target.id
+				p.LabelPress = n.h.press == nil && n.h.longPress == nil && n.h.pressDown == nil && n.h.pressUp == nil
+				if p.LabelPress && !p.Focusable {
+					p.NoFocus = true
+				}
 			}
 		}
 	}
@@ -212,7 +247,7 @@ func (n *node) sentProps() driver.ViewProps {
 		n.appendText(&b)
 		p.Label = b.String()
 	}
-	if n.inTooltip() {
+	if hasTooltips && n.inTooltip() {
 		// A tooltip is a visual description of its trigger, never a second screen-reader element or a live announcement.
 		p.Accessible, p.ElementsHidden = driver.AccessibleNo, true
 		p.Role, p.LiveRegion = RoleNone, LiveRegionNone

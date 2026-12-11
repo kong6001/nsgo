@@ -1,0 +1,68 @@
+---
+title: Installers
+description: Disk images, Windows setups and Linux packages, and command-line programs shipped beside the app.
+group: Build and release
+order: 83
+---
+
+## What build writes
+
+For desktop targets, `build` writes installers into `dist/releases`:
+
+| System | Installer |
+| --- | --- |
+| macOS | A `.dmg` to drag the app into Applications, signed and [notarized](signing.md#notarize) |
+| Windows | A `-setup.exe` that installs for the user, with a Start menu shortcut and an uninstaller, [signed](signing.md#sign-windows-packages) when configured |
+| Linux | A `.deb`, an Arch `.pkg.tar.gz` that install in `/opt/<slug>`, and an `.AppImage` that runs anywhere |
+
+- `build.installers: false` (or `-installers=false`) skips installers; `build.skip_installers: [macos]` skips one system, such as on a headless Mac where mounting a disk image fails.
+- The Windows setup builds with Go alone, speaks the app's languages, and takes `/S` for silent installs and `/D=<folder>` for the folder.
+- The AppImage needs FUSE and embeds an update locator for AppImageUpdate; upload its `.zsync` beside it. `linux.appimage_update` points it elsewhere.
+
+## Pictures and metadata
+
+```yaml
+macos:
+  dmg_background: assets/DMGBackground.png  # the disk image's window, which takes its size in points
+  dmg_icon: assets/DMGIcon.png              # the disk image's icon: an .icns or a square PNG
+windows:
+  installer_icon: assets/Setup.png          # the setup program's icon: an .ico or a square PNG
+  uninstaller_icon: assets/Uninstall.png    # the uninstaller's
+```
+
+- A `@2x` twin keeps the disk image's background sharp. Leave room for the app's icon a quarter in from the left and Applications a quarter in from the right.
+- Linux packages write AppStream metadata from `linux.summary` and `linux.license`, so software centers list the app. Files in `linux.share` install under `/usr/share`, such as shell completions.
+
+## Quit and uninstall on Windows
+
+The setup and the uninstaller ask a running app to quit, as a logout does, so its `OnQuit` and `Cleanup` functions run; one still running after a few seconds is ended. An app that changes the system, such as by hiding the taskbar, can also name the arguments the uninstaller runs it with to put things back:
+
+```yaml
+windows:
+  before_uninstall: [--restore]  # the uninstaller runs <name>.exe --restore before it removes the app
+```
+
+- The command runs after the app has quit, also when it was not running and with `/S`. Handle the argument in `main` before `nsgo.Run`, then exit.
+- The uninstall goes on when the command fails, or ends it after 10 seconds.
+- Uninstalling removes the login entry `desktop.SetLaunchAtLogin` made; installing a new version keeps it.
+
+## Commands
+
+Ship command-line programs beside the app, each from a Go main package:
+
+```yaml
+commands:
+  - name: hello-cli             # the file's name, hello-cli.exe on Windows
+    package: ./cmd/hello-cli    # a main package, built for each desktop target with CGO_ENABLED=0 and build.tags
+    ldflags: [-X main.channel=beta]  # its own linker flags, after build.ldflags
+windows:
+  path: true                    # the installer puts the app's folder on the user's Path
+```
+
+| System | Where they go |
+| --- | --- |
+| macOS | In `Contents/MacOS`, signed; the Homebrew cask links them onto `PATH` |
+| Windows | Beside the `.exe`; `windows.path` puts the folder on the user's `Path` |
+| Linux | In `/opt/<slug>`, linked from `/usr/bin` by the `.deb` and Arch package |
+
+`core.App()` gives commands the app's name and version. Updates replace them with the app. Store packages leave them out.

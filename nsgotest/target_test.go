@@ -438,8 +438,10 @@ func TestTargetObserveRetainsPooledCanvasDrawingsUnderConcurrentDrain(t *testing
 	tree.Resize(core.Size{Width: 400, Height: 300}, core.Geometry{})
 
 	atlas := core.Src("asset:perf/sprite-atlas.png")
-	srcRects := []core.Bounds{{Size: core.Size{Width: 32, Height: 32}}}
-	xforms := []core.RSXform{{SCos: 1, TX: 8, TY: 8}}
+	sprites := []core.AtlasSprite{{
+		Rect:      core.Bounds{Size: core.Size{Width: 32, Height: 32}},
+		Transform: core.AtlasTransform{A: 1, D: 1, TX: 8, TY: 8},
+	}}
 	var frame *core.Signal[int]
 	tree.Mount(func(cx *core.Scope) core.Node {
 		frame = core.NewSignal(cx, 0)
@@ -451,7 +453,7 @@ func TestTargetObserveRetainsPooledCanvasDrawingsUnderConcurrentDrain(t *testing
 				for i := range 64 {
 					d.DrawImageFrom(atlas, 0, 0, 32, 32, float32((i*17+v)%300), float32((i*13+v)%200), 16, 16)
 				}
-				d.DrawAtlas(atlas, srcRects, xforms, nil)
+				d.DrawAtlas(atlas, sprites)
 			},
 		}
 	})
@@ -481,6 +483,8 @@ func TestTargetObserveRetainsPooledCanvasDrawingsUnderConcurrentDrain(t *testing
 		}
 	}
 	tg.drain()
+	before := a.Find("id:sprites").Drawing
+	beforeOps := before.Ops
 
 	var done atomic.Bool
 	var wg sync.WaitGroup
@@ -492,7 +496,7 @@ func TestTargetObserveRetainsPooledCanvasDrawingsUnderConcurrentDrain(t *testing
 		tg.drain()
 	})
 
-	var seen []*driver.Drawing
+	seen := []*driver.Drawing{platformDrawing}
 	for i := 1; i <= 250; i++ {
 		frame.Set(i)
 		b := tree.Commit()
@@ -524,22 +528,25 @@ func TestTargetObserveRetainsPooledCanvasDrawingsUnderConcurrentDrain(t *testing
 	if v == nil || v.Drawing == nil {
 		t.Fatal("canvas view missing drawing after concurrent drain")
 	}
-	if len(v.Drawing.Ops) != 65 {
-		t.Fatalf("len(v.Drawing.Ops) = %d, want 65", len(v.Drawing.Ops))
-	}
-	if !v.Drawing.InUse() {
-		t.Fatal("active model drawing should remain retained")
+	if len(v.Drawing.Ops) != 65 || v.Drawing.Ops[0].X != 250 {
+		t.Fatalf("latest drawing = %d ops, want 65 with first image at x=250", len(v.Drawing.Ops))
 	}
 
-	// Releasing both the platform and the test model should return every
-	// drawing's lease to 0 so the pool can reuse them.
+	// The platform and the model release their leases independently; the
+	// snapshots kept by the test do not hold any of the recording pool.
 	platformDrawing.Release()
+	if !platformDrawing.InUse() {
+		t.Fatal("the active model released its source before the surface closed")
+	}
 	tg.mainClosed()
 	tg.releaseUpdates()
 	for i, d := range seen {
 		if d.InUse() {
 			t.Fatalf("drawing %d still InUse after platform and model release", i)
 		}
+	}
+	if len(before.Ops) != 65 || before.Ops[0].X != 0 || beforeOps[0].X != 0 {
+		t.Fatal("initial drawing changed after later commits and surface close")
 	}
 }
 
@@ -599,7 +606,7 @@ func TestScreenshotMarksFallbackSurface(t *testing.T) {
 func TestTargetAnswersOnlyThePermissionsTheTestAnswers(t *testing.T) {
 	a := Start(t, func(*core.Scope) core.Node { return core.View{} })
 	tg := &target{a: a}
-	camera := driver.MountItem{Kind: driver.ItemPermission, Count: 7, Permission: &driver.PermissionRequest{Command: driver.PermissionAsk, Name: string(core.PermissionCamera)}}
+	camera := driver.MountItem{Kind: driver.ItemPermission, Count: 7, Payload: &driver.PermissionRequest{Command: driver.PermissionAsk, Name: string(core.PermissionCamera)}}
 	notify := driver.MountItem{Kind: driver.ItemNotificationPermission, Count: 8, On: true}
 	var got []driver.Event
 	dispatch := func(ev driver.Event) { got = append(got, ev) }

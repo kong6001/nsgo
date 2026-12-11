@@ -195,7 +195,7 @@ func (b *ScrollBehavior) SnapTarget(offset, projected Points, velocity float32, 
 			}
 		}
 		if !found {
-			target, found = limit, true
+			target = limit
 		}
 	case velocity < -slow:
 		for _, p := range slices.Backward(points) {
@@ -205,7 +205,7 @@ func (b *ScrollBehavior) SnapTarget(offset, projected Points, velocity float32, 
 			}
 		}
 		if !found {
-			target, found = 0, true
+			target = 0
 		}
 	default:
 		target = points[0]
@@ -254,7 +254,8 @@ func (c *ScrollConfig) Equal(o *ScrollConfig) bool {
 		c.Refreshable == o.Refreshable && c.Refreshing == o.Refreshing &&
 		c.MinZoomScale == o.MinZoomScale && c.MaxZoomScale == o.MaxZoomScale && c.ZoomScale == o.ZoomScale &&
 		c.NoBouncesZoom == o.NoBouncesZoom && c.NoPinchZoom == o.NoPinchZoom && c.CenterContent == o.CenterContent &&
-		slices.EqualFunc(c.Edges[:], o.Edges[:], func(a, b ScrollEdge) bool { return a.Equal(&b) })
+		slices.EqualFunc(c.Edges[:], o.Edges[:], func(a, b ScrollEdge) bool { return a.Equal(&b) }) &&
+		c.VirtualTotal == o.VirtualTotal && c.VirtualOrigin == o.VirtualOrigin
 }
 
 // ClampZoom returns z within c's zoom scales.

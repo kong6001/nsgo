@@ -345,6 +345,12 @@ func (s *Surface) SwipeClose(selector string) {
 	s.open().SwipeClose(selector)
 }
 
+// SwipeAction delegates to App.SwipeAction in this surface.
+func (s *Surface) SwipeAction(selector, action string) {
+	s.app.t.Helper()
+	s.open().SwipeAction(selector, action)
+}
+
 // PresentModal delegates to App.PresentModal in this surface.
 func (s *Surface) PresentModal(selector string, size core.Size, insets core.Edges) {
 	s.app.t.Helper()
@@ -367,6 +373,12 @@ func (s *Surface) DragFilesOut(selector string, op core.DragOperation) []string 
 func (s *Surface) AccessibilityAction(selector, name string) {
 	s.app.t.Helper()
 	s.open().AccessibilityAction(selector, name)
+}
+
+// SelectionAction delegates to App.SelectionAction in this surface.
+func (s *Surface) SelectionAction(selector, name string) {
+	s.app.t.Helper()
+	s.open().SelectionAction(selector, name)
 }
 
 // Report delegates to App.Report in this surface.

@@ -11,6 +11,7 @@ var (
 	cbCloseRequest uintptr
 	cbApply        uintptr
 	cbRun          uintptr
+	cbPangoWork    uintptr
 	cbWindowState  uintptr
 	cbMapped       uintptr
 	cbLevelMapped  uintptr
@@ -101,6 +102,7 @@ var (
 
 	cbNotificationAction    uintptr
 	cbNotificationClosed    uintptr
+	cbNotificationReplied   uintptr
 	cbGlobalHotKeyResponse  uintptr
 	cbGlobalHotKeyActivated uintptr
 	cbColorPickResponse     uintptr
@@ -127,6 +129,7 @@ func init() {
 	cbMenuIconVisible = newCallback(menuIconVisibleCallback)
 	cbApply = newCallback(applyCallback)
 	cbRun = newCallback(runCallback)
+	cbPangoWork = newCallback(pangoWorkCallback)
 	cbWindowState = newCallback(windowStateCallback)
 	cbMapped = newCallback(mappedCallback)
 	cbLevelMapped = newCallback(levelMappedCallback)
@@ -177,15 +180,9 @@ func init() {
 	cbTickWatch = newCallback(tickWatchCallback)
 	cbYield = newCallback(yieldCallback)
 	cbRevealLayout = newCallback(revealLayoutCallback)
-	cbPreviewSelection = newCallback(previewSelectionCallback)
-	cbPreviewProperties = newCallback(previewPropertiesCallback)
-	cbPreviewOwner = newCallback(previewOwnerCallback)
 	cbWaylandExported = newCallback(waylandExportedCallback)
-	cbNotificationAction = newCallback(notificationActionCallback)
-	cbNotificationClosed = newCallback(notificationClosedCallback)
 	cbGlobalHotKeyResponse = newCallback(globalHotKeyResponse)
 	cbGlobalHotKeyActivated = newCallback(globalHotKeyActivated)
-	cbColorPickResponse = newCallback(colorPickResponse)
 	cbX11HotKeyEvent = newCallback(x11HotKeyEvent)
 	cbFrontmostEvent = newCallback(frontmostEvent)
 	cbSecretPrompt = newCallback(secretPromptCompleted)

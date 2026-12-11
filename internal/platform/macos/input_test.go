@@ -373,8 +373,8 @@ func TestInputReplacementKeepsItsClipHolder(t *testing.T) {
 		s.views[v.id] = v
 		defer s.delete(v, false)
 		v.native.Send(selSetFrame, apple.Rect(0, 0, 160, 80))
-		v.style = driver.ViewStyle{Clip: true, CornerRadius: 24, ShadowColor: driver.RGB(0xff0000)}
-		v.styleLayer(&v.style, 0)
+		v.style = &driver.ViewStyle{Clip: true, CornerRadius: 24, ShadowColor: driver.RGB(0xff0000)}
+		v.styleLayer(v.style, 0)
 		holder := v.content
 		if holder == v.native {
 			t.Fatal("decorated input has no clip holder")
@@ -851,6 +851,15 @@ func TestMultilineInputScrollsAndReportsOffset(t *testing.T) {
 		}
 		if last.Count != 1 {
 			t.Fatalf("reported applied count = %d, want 1", last.Count)
+		}
+
+		// An animated scroll leaves the report to the bounds change AppKit makes
+		// as it eases the content there, rather than reporting the offset it
+		// left now. The animation itself needs a window session no test has.
+		reported = nil
+		v.scrollInputTo(driver.Point{Y: 30}, true)
+		if len(reported) != 0 {
+			t.Fatalf("animated scrollInputTo reported %+v before the content moved", reported)
 		}
 
 		// User-driven clip scroll triggers NSViewBoundsDidChangeNotification and reports the new offset.

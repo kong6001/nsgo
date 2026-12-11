@@ -94,6 +94,13 @@ type View struct {
 	// when it moves to another view.
 	Follow           func() *Ref
 	FollowTransition *LayoutTransition
+	// ScrollTarget, when set, names the scroll view that scrolls over this
+	// view go to: a desktop's wheel and touchpad over the view go to it, and a
+	// drag on Android that starts on the view and goes along the target's
+	// axis drags it. On iOS, vertical drags move vertical targets with bounce
+	// and glide. Views inside that take the drag keep it. The function is
+	// reactive, so it may name the scroll view shown now.
+	ScrollTarget func() *Ref
 	// MatchID makes the view one with a view of the same ID that the
 	// commit inserting it removes, as SwiftUI's matchedGeometryEffect and
 	// Motion's layoutId: under Scope.AnimateLayout's Update, it moves and
@@ -187,6 +194,10 @@ type View struct {
 	Selectable bool
 	// OnTextSelection, with Selectable, receives the selection as the user moves it: its plain text, Markdown, HTML and the box of the texts it touches, in the view; empty strings and no Size when it clears. Its Ranges, where the platform reports them, hold what each text has selected: a text's Ref and the UTF-16 offsets of its content, for telling texts of the same content apart.
 	OnTextSelection func(TextSelection)
+	// SelectionActions and SelectionActionsFunc, with Selectable, add custom actions to the native selection menu, on iOS, iPadOS and macOS only: after Copy and Select All in the edit menu, and at the end of the secondary-click menu. OnSelectionAction receives the chosen action's Name, while OnTextSelection's last report holds what is selected.
+	SelectionActions     []SelectionAction
+	SelectionActionsFunc func() []SelectionAction
+	OnSelectionAction    func(name string)
 	// SelectionBlock and SelectionBlockFunc describe this view's semantic block role for serializing a TextSelection to Markdown and HTML; base/textview sets them on container blocks.
 	SelectionBlock     *SelectionBlock
 	SelectionBlockFunc func() *SelectionBlock
@@ -276,8 +287,9 @@ type View struct {
 	// until the focus leaves or Escape is pressed; a press that focuses
 	// it leaves it to the pointer. Touch screens show none otherwise. A
 	// HintTooltip (base.Tooltip) decides itself when and where it shows.
-	Tooltip Node
-	TestID  string
+	Tooltip    Node
+	TestID     string
+	TestIDFunc func() string
 }
 
 // A HintTooltip is a View's Tooltip that decides itself when it shows,
@@ -381,6 +393,7 @@ type Text struct {
 	// LiveRegion has screen readers announce the text as it changes; a RoleStatus text is a polite one when 0.
 	LiveRegion LiveRegion
 	TestID     string
+	TestIDFunc func() string
 }
 
 // Render implements Node.
@@ -503,7 +516,16 @@ type Input struct {
 	// and files are never inserted, nor the text naming pasted files.
 	OnPaste func(PasteEvent)
 	// OnEditAction receives Cut, Copy or Select All chosen from the edit menu Ref.OpenEditMenu opened on the input; Paste runs OnPaste.
-	OnEditAction  func(EditAction)
+	OnEditAction func(EditAction)
+	// OnTextCommand, set, takes the editing commands the platform's key bindings give the input, so the field no longer runs them on its own text: an editor that draws its own text, behind a hidden sink, runs them on its document instead. macOS and iOS report them, named by Cocoa's NSResponder selectors ("moveToBeginningOfParagraph:", "deleteToEndOfParagraph:", "yank:"): macOS from Control and Emacs keys and ~/Library/KeyBindings alike, iOS from a hardware keyboard's standard Control and Emacs keys; neither while an input method composes.
+	OnTextCommand func(command string)
+	// OnCaretDrag, set, takes a keyboard's caret control, as iOS's
+	// trackpad on a held space bar, so the field no longer moves its own
+	// selection: an editor that draws its own text, behind a hidden sink,
+	// moves its caret through its own lines instead. It hears the drag
+	// begin, move and end, with its offset from where it began; iOS
+	// reports it, never while an input method composes.
+	OnCaretDrag   func(CaretDrag)
 	PasteBehavior PasteBehavior
 	// OnScroll receives a multiline field's scroll offset as its text scrolls.
 	OnScroll  func(ScrollEvent)
@@ -557,7 +579,7 @@ type Scroll struct {
 	BehaviorFunc func() ScrollBehavior
 	// ContentOffset is where it starts.
 	ContentOffset Point
-	// AnchorContent keeps what shows at the start of the viewport in place as content before it is added, removed or resized, as browsers' scroll anchoring does: after each layout it scrolls by as much as the first view showing moved, unless the app scrolled it to an offset in the same commit. It does not look inside a List or another scroll view, nor zoom.
+	// AnchorContent keeps what shows at the start of the viewport in place as content before it is added, removed or resized, as browsers' scroll anchoring does: after each layout it scrolls by as much as the first view showing moved, unless the app scrolled it to an offset or revealed a view in it (Ref.Reveal) in the same commit. It does not look inside a List or another scroll view, nor zoom.
 	AnchorContent bool
 	// EdgeEffects set the bars over its sides (View.EdgeBar) apart from
 	// the content scrolling under them (EdgeEffect).
@@ -610,8 +632,15 @@ type Scroll struct {
 	// OffsetValues follow the offset on the platform's main thread, in
 	// the same frame as it scrolls.
 	OffsetValues AnimatedXY
-	OnLayout     func(Bounds)
-	Ref          *Ref
+	// VirtualRange, when Total exceeds the scroll view's content size,
+	// places and sizes the scroll bar within [0, Total] at Origin + Offset
+	// while the scroll view itself scrolls 1:1 over its own content.
+	// Dragging the scroll bar reports the requested logical offset to
+	// OnVirtualScroll.
+	VirtualRange    func() ScrollRange
+	OnVirtualScroll func(float64)
+	OnLayout        func(Bounds)
+	Ref             *Ref
 	// Role and Label are what it is for assistive technology, as a list
 	// box's, and Busy says it is still loading.
 	Role      Role
@@ -632,6 +661,10 @@ func (s Scroll) mountIn(t *Tree, cx *Scope, parent *node) { t.mountScroll(cx, pa
 type Ref struct {
 	t *Tree
 	n *node
+	// virtualBar marks the ref passed to a Scroll's own ScrollbarMaker so
+	// WatchScroll and ScrollTo map through VirtualRange while the app's
+	// own Ref keeps the scroll view's 1:1 window coordinates.
+	virtualBar bool
 }
 
 // placed reports whether a live element carries the ref in the tree.
@@ -701,7 +734,7 @@ func (n *node) layoutContentBox() Bounds {
 	if n.hidden {
 		return Bounds{}
 	}
-	l := &n.lstate.Rounded
+	l := n.roundedLayout()
 	s := l.ContentBoxSize()
 	return Bounds{
 		Origin: Point{X: Points(l.Border.Left + l.Padding.Left), Y: Points(l.Border.Top + l.Padding.Top)},
@@ -781,16 +814,66 @@ func (r *Ref) ScrollTo(at Point, animated bool) {
 	if !r.placed() {
 		return
 	}
+	r.dropScrollBy()
 	if ln := r.n.list; ln != nil {
 		r.t.listCommand(ln, listCommand{to: at, animated: animated})
 		return
 	}
 	if r.n.scroll != nil {
+		if r.virtualBar && r.n.scroll.config.VirtualTotal > 0 {
+			r.t.virtualBarScrollTo(r.n, at)
+			return
+		}
 		r.t.scrollTo(r.n, at, animated)
 		return
 	}
 	if in := r.n.input; in != nil && in.config.Multiline {
 		r.t.scrollInputTo(r.n, at, animated)
+	}
+}
+
+// ScrollBy moves the offset of the element, a Scroll or List, by delta
+// without clamping it or animating, carrying a drag, glide or snap in
+// flight along rather than stopping it, so an app can make up for
+// content that changed size above what it shows. Calls in one turn add
+// up, and a ScrollTo after them replaces them. A List scrolled by the
+// view around it moves that view.
+func (r *Ref) ScrollBy(delta Point) {
+	if !r.placed() || delta == (Point{}) {
+		return
+	}
+	n := r.scroller()
+	if n == nil {
+		return
+	}
+	n.scroll.by.X += delta.X
+	n.scroll.by.Y += delta.Y
+	r.t.mark(n)
+	if ln := n.list; ln != nil {
+		// Its window follows now, as it does the anchoring scroll.
+		ln.st.offset += n.scroll.main(delta)
+		r.t.relayout(n)
+	}
+}
+
+// scroller is the scroll view r's element scrolls with: its own, or the
+// view around a List scrolled by its parent's viewport.
+func (r *Ref) scroller() *node {
+	n := r.n
+	if ln := n.list; ln != nil && ln.st.parent {
+		n, _ = ln.findOuter()
+	}
+	if n == nil || n.scroll == nil {
+		return nil
+	}
+	return n
+}
+
+// dropScrollBy drops the ScrollBy deltas not sent yet, which a scroll to
+// an offset replaces.
+func (r *Ref) dropScrollBy() {
+	if n := r.scroller(); n != nil {
+		n.scroll.by = Point{}
 	}
 }
 
@@ -800,6 +883,7 @@ func (r *Ref) ScrollToEnd(animated bool) {
 	if !r.placed() {
 		return
 	}
+	r.dropScrollBy()
 	if ln := r.n.list; ln != nil {
 		r.t.listCommand(ln, listCommand{pin: &listPin{end: true}, animated: animated})
 		return
@@ -832,7 +916,7 @@ func (r *Ref) ZoomTo(scale float32, center *Point, animated bool) {
 		c := *center
 		z.Center = &c
 	}
-	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: r.n.id, Zoom: z, Animated: animated})
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemZoomTo, ID: r.n.id, Payload: z, Animated: animated})
 	r.t.changed = true
 }
 
@@ -851,6 +935,7 @@ func (r *Ref) ScrollToIndexAt(index int, viewPosition float32, viewOffset Points
 	if !r.placed() || r.n.list == nil {
 		return
 	}
+	r.dropScrollBy()
 	r.t.listCommand(r.n.list, listCommand{pin: &listPin{index: max(index, 0), viewPosition: viewPosition, viewOffset: viewOffset},
 		animated: animated})
 }
@@ -875,6 +960,10 @@ type Image struct {
 	Sampling     ImageSampling
 	BlurRadius   Points
 	FadeDuration time.Duration // 0 is the platform's
+	// MaxPixels caps the longer side an image decodes at, in pixels; 0
+	// leaves it to the view's size. Only Apple targets apply it so far,
+	// and not to nearest sampling, Pixels or SVG sources.
+	MaxPixels int
 	// HitTestAlpha is the minimum picture opacity, from 0 to 1, at which
 	// a painted window takes the pointer on macOS and Windows. Zero
 	// counts the whole image view.
@@ -898,6 +987,7 @@ type Image struct {
 	// control that says it for it.
 	ElementsHidden bool
 	TestID         string
+	TestIDFunc     func() string
 }
 
 // Render implements Node.
@@ -1106,11 +1196,13 @@ type Screen struct {
 	HeaderLargeTitle bool
 	// HeaderBackHidden hides the back button.
 	HeaderBackHidden bool
-	// HeaderBackTitle labels the back button leading back to this screen;
-	// its title by default.
-	HeaderBackTitle string
-	HeaderStyle     Style
-	HeaderStyleFunc func() Style
+	// HeaderBackTitle labels the system back button leading back to this
+	// screen; an empty label uses the screen's title. HeaderBackTitleFunc
+	// replaces the static label and follows the state it reads.
+	HeaderBackTitle     string
+	HeaderBackTitleFunc func() string
+	HeaderStyle         Style
+	HeaderStyleFunc     func() Style
 	// HeaderTitleStyle and HeaderLargeTitleStyle set the system header's compact and expanded title fonts: FontFamily, FontSize, FontWeight and FontStyle. Unset fields keep the platform's defaults. The Func forms merge over their static styles as the graph changes.
 	HeaderTitleStyle, HeaderLargeTitleStyle         Style
 	HeaderTitleStyleFunc, HeaderLargeTitleStyleFunc func() Style

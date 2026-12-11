@@ -31,7 +31,7 @@ func TestTouchGeometryFollowsNestedBoundTransforms(t *testing.T) {
 		{Kind: driver.ItemOverflow, ID: 2, Transformed: true},
 		{Kind: driver.ItemEvents, ID: 1, Events: 1 << driver.EventTouch},
 		{Kind: driver.ItemEvents, ID: 3, Events: 1 << driver.EventTouch},
-		{Kind: driver.ItemAnimation, Animation: []driver.AnimationOp{
+		{Kind: driver.ItemAnimation, Payload: []driver.AnimationOp{
 			{Kind: driver.AnimCreateValue, Node: 10, Value: 100},
 			{Kind: driver.AnimCreateValue, Node: 11, Value: 40},
 			{Kind: driver.AnimCreateValue, Node: 12, Value: 1.5},
@@ -53,7 +53,7 @@ func TestTouchGeometryFollowsNestedBoundTransforms(t *testing.T) {
 
 	// Move bound TranslateX from 100 -> 130 mid-gesture.
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{
-		{Kind: driver.ItemAnimation, Animation: []driver.AnimationOp{
+		{Kind: driver.ItemAnimation, Payload: []driver.AnimationOp{
 			{Kind: driver.AnimSet, Node: 10, Value: 130},
 		}},
 	}})
@@ -95,7 +95,7 @@ func TestTouchGeometryMultiTouchScrollStickyAndBlockNative(t *testing.T) {
 		frame(2, 0, 0, 375, 300),
 		frame(3, 20, 100, 100, 50),
 		frame(4, 20, 350, 100, 50),
-		{Kind: driver.ItemStickyCells, ID: 2, Sticky: []driver.StickyCell{{Cell: 3, Start: 50, End: 250}}},
+		{Kind: driver.ItemStickyCells, ID: 2, Payload: []driver.StickyCell{{Cell: 3, Start: 50, End: 250}}},
 		{Kind: driver.ItemEvents, ID: 3, Events: 1 << driver.EventTouch},
 		{Kind: driver.ItemEvents, ID: 4, Events: 1 << driver.EventTouch},
 	}})
@@ -131,5 +131,38 @@ func TestTouchGeometryMultiTouchScrollStickyAndBlockNative(t *testing.T) {
 	m.mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemBlockNative, ID: 0}}})
 	if got := h.ops("e"); len(got) != 2 || got[0] != "[3,24]" || got[1] != "[3,8]" {
 		t.Fatalf("block native ops = %v, want [[3,24] [3,8]]", got)
+	}
+}
+
+func TestTouchesReportFingersOutsideTheListeningView(t *testing.T) {
+	h := &fakeHost{}
+	m := newMounter(h)
+	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemCreate, ID: 2, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+		frame(1, 0, 0, 400, 300),
+		frame(2, 20, 20, 100, 100),
+		{Kind: driver.ItemEvents, ID: 2, Events: 1 << driver.EventTouch},
+	}})
+
+	f1 := finger{id: 1, page: driver.Point{X: 50, Y: 50}}
+	f2 := finger{id: 2, page: driver.Point{X: 300, Y: 250}}
+	m.touch(2, 1, driver.GestureBegan, []finger{f1}, []finger{f1}, 10*time.Millisecond)
+	h.events = nil
+
+	// The second finger lands outside view 2, which still hears every
+	// finger the layer reports on the surface.
+	m.touch(2, 2, driver.GestureBegan, []finger{f2}, []finger{f1, f2}, 20*time.Millisecond)
+
+	if len(h.events) != 1 {
+		t.Fatalf("events = %d, want 1: %+v", len(h.events), h.events)
+	}
+	touches := h.events[0].Touches
+	if len(touches) != 2 {
+		t.Fatalf("touches = %+v, want both fingers", touches)
+	}
+	if touches[0].ID != 1 || touches[0].Changed || touches[1].ID != 2 || !touches[1].Changed {
+		t.Fatalf("touches = %+v, want finger 1 unchanged and finger 2 changed", touches)
 	}
 }

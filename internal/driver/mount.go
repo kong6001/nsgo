@@ -437,6 +437,12 @@ const (
 	ItemSetClipboardFiles
 	// ItemIdleTime asks for the time since the user's last input in any app and receives EventIdleTime with the same Count.
 	ItemIdleTime
+	// ItemAgeRange asks the platform for the user's age range and verification or supervision status (AgeRange); the platform answers with EventAgeRange carrying Count and Data an *AgeRangeAnswer. Sent only where the environment says AgeRange.
+	ItemAgeRange
+	// ItemWatchPointer starts (On) or stops observing global pointer events outside the app's windows; the platform reports them with EventPointerWatch. Sent only where Environment.CanWatchPointer is set.
+	ItemWatchPointer
+	// ItemTrimMemory asks the platform to drop its rebuildable unkept caches (encoded/decoded image caches and canvas images) after memory pressure handlers return. Count carries the MemoryPressure level.
+	ItemTrimMemory
 )
 
 // EditAction is an editing action of an input's touch edit menu (ItemEditMenu, EventEditAction).
@@ -534,8 +540,28 @@ func NoBiometric(it *MountItem) Event {
 type Notification struct {
 	ID, Title, Body string
 	Silent          bool
+	Sound           NotificationSound
 	At              time.Time
 	Repeat          NotificationRepeat
+	Actions         []NotificationAction
+}
+
+// NotificationAction is a notification's button, as core's.
+type NotificationAction struct {
+	ID, Title        string
+	Destructive      bool
+	Reply            bool
+	ReplyPlaceholder string
+}
+
+// NotificationResponse is EventNotificationPress's Data when the user chose one of the notification's actions: its ID, and the text typed into a reply action.
+type NotificationResponse struct {
+	ActionID, Text string
+}
+
+// NotificationSound is the sound a notification plays, as core's: File, a slash-separated path in the app's resources, or Name, the platform's own sound, both empty for the default.
+type NotificationSound struct {
+	File, Name string
 }
 
 // NotificationRepeat is how a scheduled notification shows again, as core's.
@@ -581,143 +607,144 @@ const (
 )
 
 // MountItem is one change to the native views. Kind says which fields
-// are set; the large groups are pointers so items stay small.
+// are set; hot view payloads sit directly on the struct while rare
+// service and command payloads share Payload so items stay compact and
+// GC pointer scanning stays short.
 type MountItem struct {
-	Kind   ItemKind
-	Head   *PageHead // ItemPageHead
-	ID     NodeID
-	View   ViewKind // ItemCreate
-	Parent NodeID   // ItemInsert
-	Before NodeID   // ItemInsert
-	Frame  Bounds   // ItemFrame
-	Size   Size     // ItemScrollContent
-	Value  string   // ItemInputValue
-	Count  uint32   // ItemInputValue
-	// Address is ItemHistory's optional application address, applied after reconciling Count's navigation depth. Push asks for an entry of its own.
-	Address *PageAddress
-	// Transition, when set, moves an ItemFrame's view from where it shows
-	// to Frame, as a batch's LayoutAnimation Update does, which wins.
-	Transition *LayoutTransition
-	// Uncovered is ItemBackPreview's: the view its ID uncovers, which an
-	// app's own back preview names (core.BackOptions.Preview), or 0 for a
-	// screen of a stack.
-	Uncovered NodeID
-	// Scrim is ItemBackPreview's view over Uncovered that fades out with
-	// the gesture, or 0.
-	Scrim NodeID
-	// BackTaken is ItemHistory's: whether the app takes back now, rather
-	// than leave it to the system. Android hands back to the system while
-	// it does not, which shows its predictive back to the home screen.
-	BackTaken bool
-	// Point and Animated are ItemScrollTo's.
-	Point    Point
-	Animated bool
-	// Transformed is ItemOverflow's.
-	Transformed bool
-	// Clipboard is what an ItemReadClipboard reads.
-	Clipboard ClipboardRead
-	// Appearance is ItemAppearance's, RTL, Language and Forced
-	// ItemDirection's.
-	Appearance Appearance
-	RTL        bool
-	Language   string
-	Forced     bool
-	Events     EventMask
-
+	// Pointer-bearing fields come first so Go's GC stops scanning at
+	// the end of this prefix.
+	Value     string // ItemInputValue, ItemTitle, ItemAccessibilityLabel, etc.
+	Language  string // ItemDirection
+	Payload   any    // rare item payloads; read through the typed accessors below
 	ViewStyle *ViewStyle
 	Text      *TextContent
-	Input     *InputConfig
 	ViewProps *ViewProps
-	Scroll    *ScrollConfig
-	Image     *ImageConfig
-	Modal     *ModalConfig
-	Alert     *AlertConfig
 	Drawing   *Drawing
-	Shader    *Shader
-	GPU       *GPUViewConfig
-	// Keys are ItemKeymap's bindings, oldest first; see FindKey.
-	Keys []KeyBinding
-	// HeldKeys is ItemKeymap's ask for every key going down and up on the surface, not only those of a focused view that hears keys: the platform reports a down no such view hears with ID 0 (EventKeyDown) and its up (EventKeyUp), for core.KeysDown. It leaves out keys typed while a text input or a web view has the focus or an input method composes, as for a view's keys.
-	HeldKeys bool
-	// HeldMouseButtons is ItemKeymap's ask for every mouse button going down and up on the surface, not only those on a view that hears mouse buttons: the platform reports a button press no such view hears with ID 0 (EventMouseDown) and its release (EventMouseUp), for core.MouseButtonsDown.
-	HeldMouseButtons bool
-	Window           *WindowCommand
-	Menu             []MenuEntry
-	Web              *WebConfig
-	// WebCommand is ItemWebCommand's.
-	WebCommand       WebCommand
-	PictureInPicture *PictureInPictureConfig
-	Video            *VideoConfig
-	Time             time.Duration // ItemVideoSeek
-	Native           *NativeConfig
-	// Data is ItemNativeCommand's argument.
-	Data      any
-	Animation []AnimationOp
-	Zoom      *ZoomRequest
-	// Selection is ItemSelection's range.
-	Selection TextRange
-	// Sticky are ItemStickyCells' cells.
-	Sticky    []StickyCell
-	StatusBar *StatusBarConfig
-	Screen    *ScreenConfig
-	// Pick is ItemPickImages' and ItemTakePhoto's request.
-	Pick *PickRequest
-	// Scan is ItemScanCode's request.
-	Scan *ScanRequest
-	// Discovery is ItemDiscovery's request.
-	Discovery *DiscoveryRequest
-	// Sensor is an ItemSensor's request, Speech an ItemSpeech's, Audio an ItemAudio's.
-	Sensor *SensorRequest
-	Speech *SpeechRequest
-	Audio  *AudioRequest
-	// HapticPattern is the timed feedback ItemHapticPattern plays.
-	HapticPattern *HapticPattern
-	// NowPlaying is the app's publication (ItemNowPlaying).
-	NowPlaying *NowPlayingUpdate
-	// Auth is an ItemAuthSession's request.
-	Auth *AuthRequest
-	// Cookies is an ItemWebCookies' request.
-	Cookies *WebCookiesRequest
-	// AppleSignIn is an ItemSignInWithApple's request.
-	AppleSignIn *AppleSignInRequest
-	// Speak is an ItemSpeak's request.
-	Speak *SpeakRequest
-	// Purchase is an ItemPurchase's request.
-	Purchase *PurchaseRequest
-	// Notification is what ItemShowNotification shows.
-	Notification *Notification
-	// Permission is an ItemPermission's request.
-	Permission *PermissionRequest
-	// Awake is ItemKeepAwake's power assertion.
-	Awake *KeepAwake
-	// Progress is ItemTaskProgress's state.
-	Progress *TaskProgress
-	// Files is ItemPickFiles' request, Save ItemSaveFile's,
-	// Directories ItemPickDirectories', Open ItemOpenFile's and
-	// ItemInstallPackage's and Share ItemShare's.
-	Files       *FilesRequest
-	Save        *SaveRequest
-	Directories *DirectoriesRequest
-	Open        *SharedFile
-	// QuickLook is ItemQuickLook's request.
-	QuickLook *QuickLookRequest
-	// SystemGestures is ItemSystemGestures' complete surface preference.
-	SystemGestures *SystemGestureOptions
-	Share          *ShareRequest
-	// Surface is ItemOpenSurface's window, Tray ItemTray's icon, and On
-	// ItemDock's and ItemSetLaunchAtLogin's choice and whether
-	// ItemCheckForUpdates checks in the background.
-	Surface *SurfaceConfig
-	Tray    *TrayConfig
-	// UpdatePreference changes updater settings instead of checking its feed.
-	UpdatePreference *UpdatePreference
-	On               bool
-	// OffscreenID is the resource ID of an ItemReleaseOffscreen.
-	OffscreenID uint64
-	// Bytes is ItemImageCacheLimit's memory budget in bytes.
-	Bytes int64
-	// RenderDrawing is ItemRenderDrawing's request.
-	RenderDrawing *RenderDrawingRequest
+
+	// Pointer-free scalar fields.
+	Frame       Bounds        // ItemFrame, ItemOverflow
+	Size        Size          // ItemScrollContent
+	Point       Point         // ItemScrollTo
+	Selection   TextRange     // ItemSelection
+	Events      EventMask     // ItemEvents
+	Time        time.Duration // ItemVideoSeek
+	OffscreenID uint64        // ItemReleaseOffscreen
+	Bytes       int64         // ItemImageCacheLimit
+	ID          NodeID
+	Parent      NodeID // ItemInsert
+	Before      NodeID // ItemInsert
+	Uncovered   NodeID // ItemBackPreview
+	Scrim       NodeID // ItemBackPreview
+	Count       uint32 // ItemInputValue, ItemHistory, etc.
+
+	Kind             ItemKind
+	View             ViewKind      // ItemCreate
+	Appearance       Appearance    // ItemAppearance
+	Clipboard        ClipboardRead // ItemReadClipboard
+	WebCommand       WebCommand    // ItemWebCommand
+	Animated         bool          // ItemScrollTo
+	Transformed      bool          // ItemOverflow
+	RTL              bool          // ItemDirection
+	Forced           bool          // ItemDirection
+	BackTaken        bool          // ItemHistory
+	HeldKeys         bool          // ItemKeymap
+	HeldMouseButtons bool          // ItemKeymap
+	On               bool          // ItemDock, ItemSetLaunchAtLogin, ItemCheckForUpdates
+}
+
+func (m MountItem) Head() *PageHead               { v, _ := m.Payload.(*PageHead); return v }
+func (m MountItem) Address() *PageAddress         { v, _ := m.Payload.(*PageAddress); return v }
+func (m MountItem) Transition() *LayoutTransition { v, _ := m.Payload.(*LayoutTransition); return v }
+func (m MountItem) Input() *InputConfig           { v, _ := m.Payload.(*InputConfig); return v }
+func (m MountItem) Scroll() *ScrollConfig         { v, _ := m.Payload.(*ScrollConfig); return v }
+func (m MountItem) Image() *ImageConfig           { v, _ := m.Payload.(*ImageConfig); return v }
+func (m MountItem) Modal() *ModalConfig           { v, _ := m.Payload.(*ModalConfig); return v }
+func (m MountItem) Alert() *AlertConfig           { v, _ := m.Payload.(*AlertConfig); return v }
+func (m MountItem) Shader() *Shader               { v, _ := m.Payload.(*Shader); return v }
+func (m MountItem) GPU() *GPUViewConfig           { v, _ := m.Payload.(*GPUViewConfig); return v }
+func (m MountItem) Keys() []KeyBinding            { v, _ := m.Payload.([]KeyBinding); return v }
+func (m MountItem) Window() *WindowCommand        { v, _ := m.Payload.(*WindowCommand); return v }
+
+// TrayMenu is ItemTrayMenu's payload: the tray icon's identity and the menu to show.
+type TrayMenu struct {
+	Tray *TrayConfig
+	Menu []MenuEntry
+}
+
+func (m MountItem) Menu() []MenuEntry {
+	switch v := m.Payload.(type) {
+	case []MenuEntry:
+		return v
+	case *TrayMenu:
+		return v.Menu
+	}
+	return nil
+}
+func (m MountItem) Web() *WebConfig { v, _ := m.Payload.(*WebConfig); return v }
+func (m MountItem) PictureInPicture() *PictureInPictureConfig {
+	v, _ := m.Payload.(*PictureInPictureConfig)
+	return v
+}
+func (m MountItem) Video() *VideoConfig           { v, _ := m.Payload.(*VideoConfig); return v }
+func (m MountItem) Native() *NativeConfig         { v, _ := m.Payload.(*NativeConfig); return v }
+func (m MountItem) Data() any                     { return m.Payload }
+func (m MountItem) Animation() []AnimationOp      { v, _ := m.Payload.([]AnimationOp); return v }
+func (m MountItem) Zoom() *ZoomRequest            { v, _ := m.Payload.(*ZoomRequest); return v }
+func (m MountItem) Sticky() []StickyCell          { v, _ := m.Payload.([]StickyCell); return v }
+func (m MountItem) StatusBar() *StatusBarConfig   { v, _ := m.Payload.(*StatusBarConfig); return v }
+func (m MountItem) Screen() *ScreenConfig         { v, _ := m.Payload.(*ScreenConfig); return v }
+func (m MountItem) Pick() *PickRequest            { v, _ := m.Payload.(*PickRequest); return v }
+func (m MountItem) Scan() *ScanRequest            { v, _ := m.Payload.(*ScanRequest); return v }
+func (m MountItem) Discovery() *DiscoveryRequest  { v, _ := m.Payload.(*DiscoveryRequest); return v }
+func (m MountItem) Sensor() *SensorRequest        { v, _ := m.Payload.(*SensorRequest); return v }
+func (m MountItem) Speech() *SpeechRequest        { v, _ := m.Payload.(*SpeechRequest); return v }
+func (m MountItem) Audio() *AudioRequest          { v, _ := m.Payload.(*AudioRequest); return v }
+func (m MountItem) HapticPattern() *HapticPattern { v, _ := m.Payload.(*HapticPattern); return v }
+func (m MountItem) NowPlaying() *NowPlayingUpdate { v, _ := m.Payload.(*NowPlayingUpdate); return v }
+func (m MountItem) Auth() *AuthRequest            { v, _ := m.Payload.(*AuthRequest); return v }
+func (m MountItem) Cookies() *WebCookiesRequest   { v, _ := m.Payload.(*WebCookiesRequest); return v }
+func (m MountItem) AppleSignIn() *AppleSignInRequest {
+	v, _ := m.Payload.(*AppleSignInRequest)
+	return v
+}
+func (m MountItem) Speak() *SpeakRequest           { v, _ := m.Payload.(*SpeakRequest); return v }
+func (m MountItem) Purchase() *PurchaseRequest     { v, _ := m.Payload.(*PurchaseRequest); return v }
+func (m MountItem) AgeRange() *AgeRangeRequest     { v, _ := m.Payload.(*AgeRangeRequest); return v }
+func (m MountItem) Notification() *Notification    { v, _ := m.Payload.(*Notification); return v }
+func (m MountItem) Permission() *PermissionRequest { v, _ := m.Payload.(*PermissionRequest); return v }
+func (m MountItem) Awake() *KeepAwake              { v, _ := m.Payload.(*KeepAwake); return v }
+func (m MountItem) Progress() *TaskProgress        { v, _ := m.Payload.(*TaskProgress); return v }
+func (m MountItem) Files() *FilesRequest           { v, _ := m.Payload.(*FilesRequest); return v }
+func (m MountItem) Save() *SaveRequest             { v, _ := m.Payload.(*SaveRequest); return v }
+func (m MountItem) Directories() *DirectoriesRequest {
+	v, _ := m.Payload.(*DirectoriesRequest)
+	return v
+}
+func (m MountItem) Open() *SharedFile            { v, _ := m.Payload.(*SharedFile); return v }
+func (m MountItem) QuickLook() *QuickLookRequest { v, _ := m.Payload.(*QuickLookRequest); return v }
+func (m MountItem) SystemGestures() *SystemGestureOptions {
+	v, _ := m.Payload.(*SystemGestureOptions)
+	return v
+}
+func (m MountItem) Share() *ShareRequest    { v, _ := m.Payload.(*ShareRequest); return v }
+func (m MountItem) Surface() *SurfaceConfig { v, _ := m.Payload.(*SurfaceConfig); return v }
+func (m MountItem) Tray() *TrayConfig {
+	switch v := m.Payload.(type) {
+	case *TrayConfig:
+		return v
+	case *TrayMenu:
+		return v.Tray
+	}
+	return nil
+}
+func (m MountItem) UpdatePreference() *UpdatePreference {
+	v, _ := m.Payload.(*UpdatePreference)
+	return v
+}
+func (m MountItem) Update() *UpdateRequest { v, _ := m.Payload.(*UpdateRequest); return v }
+func (m MountItem) RenderDrawing() *RenderDrawingRequest {
+	v, _ := m.Payload.(*RenderDrawingRequest)
+	return v
 }
 
 // QuickLookRequest is an ItemQuickLook's files, regular files the core checked, and the index of the one shown first, within them.
@@ -841,9 +868,100 @@ type ViewStyle struct {
 	// Animation runs keyframes over the view while it is set; a change
 	// starts it again.
 	Animation KeyframeAnimation
+	// Interaction holds pre-resolved visual-only overrides for hover and
+	// active states that a platform main thread may apply immediately on
+	// pointer enter/leave and press down/up before the engine commit arrives.
+	Interaction *InteractionLook
 	// Hidden hides the view and its children (display none, visibility
 	// hidden).
 	Hidden bool
+}
+
+// InteractionLook holds pre-resolved visual-only overrides for rest, hover
+// and active states applied locally on the platform main thread before the
+// engine commit arrives, eliminating input-to-photon round-trip latency.
+type InteractionLook struct {
+	Rest   *VisualPatch
+	Hover  *VisualPatch
+	Active *VisualPatch
+}
+
+// Equal reports whether a and b describe the same local interaction styles.
+func (a *InteractionLook) Equal(b *InteractionLook) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Rest.Equal(b.Rest) && a.Hover.Equal(b.Hover) && a.Active.Equal(b.Active)
+}
+
+// Apply returns base with the local rest, hover or active visual patch
+// overlaid according to the platform's immediate pointer state.
+func (a *InteractionLook) Apply(base ViewStyle, hovered, active bool) ViewStyle {
+	if a == nil {
+		return base
+	}
+	if a.Rest != nil {
+		base = a.Rest.Apply(base)
+	}
+	if hovered && a.Hover != nil {
+		base = a.Hover.Apply(base)
+	}
+	if active && a.Active != nil {
+		base = a.Active.Apply(base)
+	}
+	return base
+}
+
+// VisualPatch is a visual-only subset of ViewStyle applied locally on the
+// platform main thread without relayout or text reshaping.
+type VisualPatch struct {
+	Background      Color
+	HasBackground   bool
+	BorderColor     Color
+	HasBorderColor  bool
+	BorderColors    EdgeColors
+	HasBorderColors bool
+	Opacity         float32
+	HasOpacity      bool
+	Transform       Transform
+	HasTransform    bool
+}
+
+// Equal reports whether a and b describe the same visual patch.
+func (a *VisualPatch) Equal(b *VisualPatch) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+// Apply overlays p's set fields onto base.
+func (p *VisualPatch) Apply(base ViewStyle) ViewStyle {
+	if p == nil {
+		return base
+	}
+	if p.HasBackground {
+		base.Background = p.Background
+	}
+	if p.HasBorderColor {
+		base.BorderColor = p.BorderColor
+	}
+	if p.HasBorderColors {
+		base.BorderColors = p.BorderColors
+	}
+	if p.HasOpacity {
+		base.Opacity = p.Opacity
+	}
+	if p.HasTransform {
+		base.Transform = p.Transform
+	}
+	return base
 }
 
 // DefaultViewStyle is the style of a view no style changes: opaque and
@@ -915,6 +1033,33 @@ const (
 	ImageSamplingNearest
 )
 
+// ImageColorSpace selects the color space of an image source's pixels or a
+// canvas image draw. The zero value is sRGB.
+type ImageColorSpace uint8
+
+const (
+	// ImageColorSpaceSRGB is standard sRGB (the zero value).
+	ImageColorSpaceSRGB ImageColorSpace = iota
+	// ImageColorSpaceDisplayP3 is Display P3 primaries with the sRGB transfer function.
+	ImageColorSpaceDisplayP3
+	// ImageColorSpaceExtendedLinearSRGB is linear-light extended-range sRGB (scRGB).
+	ImageColorSpaceExtendedLinearSRGB
+)
+
+// String returns a human-readable identifier for c.
+func (c ImageColorSpace) String() string {
+	switch c {
+	case ImageColorSpaceSRGB:
+		return "sRGB"
+	case ImageColorSpaceDisplayP3:
+		return "DisplayP3"
+	case ImageColorSpaceExtendedLinearSRGB:
+		return "ExtendedLinearSRGB"
+	default:
+		return "Unknown"
+	}
+}
+
 // ImageConfig is an image view's source and look.
 type ImageConfig struct {
 	Source       ImageSource
@@ -923,6 +1068,7 @@ type ImageConfig struct {
 	Sampling     ImageSampling
 	BlurRadius   Points
 	FadeDuration time.Duration
+	MaxPixels    int
 	HitTestAlpha float32
 	// Position is the style's ObjectPosition: where the fitted image sits
 	// (ResizeMode.Fit). It travels with the image, not the ViewStyle.
@@ -1092,6 +1238,13 @@ type InputConfig struct {
 	HideIndicator bool
 	// PasteBehavior says whether a paste inserts its text.
 	PasteBehavior PasteBehavior
+	// ReportTextCommands asks the backend to forward platform text-editing
+	// commands (such as macOS Cocoa doCommandBySelector: actions) via
+	// EventTextCommand rather than applying them to the native field's own buffer.
+	ReportTextCommands bool
+	// ReportCaretDrag asks the backend to report a keyboard's caret
+	// control via EventCaretDrag rather than moving the field's selection.
+	ReportCaretDrag bool
 }
 
 // Equal reports whether a and b describe the same input configuration.
@@ -1107,7 +1260,8 @@ func (a InputConfig) Equal(b InputConfig) bool {
 		a.KeyboardAppearance == b.KeyboardAppearance && a.PlaceholderColor == b.PlaceholderColor &&
 		a.SelectionColor == b.SelectionColor && a.CaretColor == b.CaretColor &&
 		a.AccentColor == b.AccentColor && a.HideCaret == b.HideCaret &&
-		a.HideIndicator == b.HideIndicator && a.PasteBehavior == b.PasteBehavior
+		a.HideIndicator == b.HideIndicator && a.PasteBehavior == b.PasteBehavior &&
+		a.ReportTextCommands == b.ReportTextCommands && a.ReportCaretDrag == b.ReportCaretDrag
 }
 
 // KeyboardType picks a software keyboard.
@@ -1121,6 +1275,14 @@ const (
 	KeyboardPhone
 	KeyboardURL
 )
+
+// ZeroViewStyle is the read-only zero value of ViewStyle, shared by backends
+// for views whose style pointer is nil.
+var ZeroViewStyle ViewStyle
+
+// ZeroViewProps is the read-only zero value of ViewProps, shared by backends
+// for views that have received no ItemViewProps.
+var ZeroViewProps ViewProps
 
 // ViewProps is a view's accessibility and identity.
 type ViewProps struct {
@@ -1178,10 +1340,17 @@ type ViewProps struct {
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
 	// inside it where the drag starts, on iOS (View.PanScrollHandoff).
 	PanScrollHandoff bool
+	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
+	// on this view go to (View.ScrollTarget).
+	ScrollTarget NodeID
 	// SelectionArea is a view's, Selectable and SelectionColor a text's.
 	SelectionArea  bool
 	Selectable     Selectable
 	SelectionColor Color
+	// SelectionActions are custom actions offered in a SelectionArea's native selection menu, reported with
+	// EventSelectionAction. The slice is shared and never mutated, keeping ViewProps comparable; read it with
+	// SelectionActionList.
+	SelectionActions *[]SelectionAction
 	// NoFocus keeps a pressable view out of the Tab stops, and Focusable
 	// makes a Tab stop of a view that takes no presses.
 	NoFocus, Focusable bool
@@ -1194,6 +1363,10 @@ type ViewProps struct {
 	TabAfter NodeID
 	// Topmost marks a Topmost overlay hoisted above modals on its host.
 	Topmost bool
+	// BeyondWindow marks an anchored overlay of the root view that the core placed in the area its platform shows overlays in past the window (EventOverlayArea): a desktop shows it in a popup window of its own. OverlayAnchor and OverlaySide are where it goes then, for a platform that places it itself (OverlayPlacedByPlatform): on OverlaySide of OverlayAnchor, a box in the root view, centered across it, the box spanning the overlay across and reaching its edge along.
+	BeyondWindow  bool
+	OverlayAnchor Bounds
+	OverlaySide   uint8
 	// Appearance is the one its subtree forces (Scope.SetSubtreeAppearance),
 	// for the platform's views in it; AppearanceSystem follows the window.
 	Appearance Appearance
@@ -1367,6 +1540,11 @@ type ScrollConfig struct {
 	// Edges are the effects at its sides, in the order of Edges: top,
 	// right, bottom, left.
 	Edges [4]ScrollEdge
+	// VirtualTotal, when greater than 0, maps the scroll bar onto the
+	// logical range [0, VirtualTotal] with Offset 0 at VirtualOrigin,
+	// while the scroll view itself scrolls 1:1 within its own content size.
+	VirtualTotal  float64
+	VirtualOrigin float64
 }
 
 // TextEngine prepares text for layout. The engine calls it on its own
@@ -1403,6 +1581,42 @@ type TextLayout interface {
 // Selectable says whether the user can select a text.
 type Selectable uint8
 
+// SelectionAction is a custom action added to a selection area's native
+// selection menu; OnSelectionAction receives its Name.
+type SelectionAction struct {
+	// Name tells the action apart in OnSelectionAction.
+	Name string
+	// Label is what the menu shows; an action without one is left out.
+	Label string
+}
+
+// SelectionActionList returns p's custom selection menu actions.
+func (p *ViewProps) SelectionActionList() []SelectionAction {
+	if p.SelectionActions == nil {
+		return nil
+	}
+	return *p.SelectionActions
+}
+
+// HasSelectionAction reports whether p offers a selection action named name.
+func (p *ViewProps) HasSelectionAction(name string) bool {
+	return OffersSelectionAction(p.SelectionActionList(), name)
+}
+
+// OffersSelectionAction reports whether actions hold one named name that
+// a menu shows: a named action with a Label.
+func OffersSelectionAction(actions []SelectionAction, name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, a := range actions {
+		if a.Name == name && a.Label != "" {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	// SelectableAuto selects the text with its selection area when it is
 	// in one. Elsewhere only the web selects it, on desktops, as a page's
@@ -1414,10 +1628,18 @@ const (
 	SelectableOff
 )
 
-// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed, pixels the app draws, or a retained offscreen canvas drawing.
+// Image load error kinds, mirroring core.ImageError.
+const (
+	ImageNetwork = "network"
+	ImageDecode  = "decode"
+)
+
+// ImageSource is where an image comes from: a URI (https, file path, file:, data:), bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels), or a retained offscreen canvas drawing (Offscreen).
 type ImageSource struct {
 	URI  string
 	Data []byte
+	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
+	Compressed *CompressedImage
 	// Pixels, when set, is the image itself, premultiplied as image.RGBA is: nothing loads or decodes, and the view fires no load events and fades nothing in. The core copies it when the commit that carries a new Pixels or Version runs, so the app may write the next frame into the same buffer from then on, from its next RequestAnimationFrame callback for one. Without Size it measures its pixels in points. An Image's Source, a canvas's images and a Shader's Images take pixels; a Placeholder, which shows while a source loads, ignores them.
 	Pixels *image.RGBA
 	// Offscreen, when set, is a recorded 2D drawing that platforms render once into a retained offscreen surface keyed by (ID, Version) and reuse across frames without re-executing its drawing operations. Like Pixels, it loads nothing and fires no load events.
@@ -1433,11 +1655,22 @@ type ImageSource struct {
 	// Variants, for a source whose variants are not asset: files (a TSX
 	// bundle's data: URLs), are the URIs of the scales past 1x by scale.
 	Variants map[float32]string
+	// ColorSpace declares the color space of this image source's pixels (zero value is ImageColorSpaceSRGB).
+	// For Pixels buffers and canvas image draws, backends that support wide color tag the image with
+	// this space; Linux (Cairo) draws sRGB only.
+	ColorSpace ImageColorSpace
 	// sourceCheck, when non-nil, validates HTTP redirect hops and local file
 	// re-checks in imageload. Core sets it for restricted scopes via
 	// SetImageSourceCheck.
 	sourceCheck func(url string) error
+	// svgKey identifies a normalized SVG document produced by driver.SVG on
+	// js/wasm so web backends can cache it separately and skip byte hashing.
+	svgKey string
 }
+
+// IsSVGSource reports whether s is a browser-rendered SVG document produced by
+// driver.SVG on js/wasm.
+func IsSVGSource(s ImageSource) bool { return s.svgKey != "" }
 
 // Density returns the pixels a point of the image s names has: an
 // offscreen canvas's backing scale, the density an "asset:" file's name
@@ -1464,30 +1697,41 @@ func (s ImageSource) Density() float32 {
 	return float32(d)
 }
 
-// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
+// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
 func (s ImageSource) Key() string {
-	if s.Offscreen != nil {
-		return fmt.Sprintf("offscreen:%d:%d", s.Offscreen.ID, s.Offscreen.Version)
+	var key string
+	switch {
+	case s.svgKey != "":
+		key = s.svgKey
+	case s.Offscreen != nil:
+		key = fmt.Sprintf("offscreen:%d:%d", s.Offscreen.ID, s.Offscreen.Version)
+	case s.Pixels != nil:
+		key = fmt.Sprintf("pixels:%p:%d", s.Pixels, s.Version)
+	case s.Compressed != nil:
+		key = s.Compressed.Key()
+	case len(s.Data) > 0:
+		key = fmt.Sprintf("data:%x", Sum256(s.Data))
+	default:
+		key = s.URI
 	}
-	if s.Pixels != nil {
-		return fmt.Sprintf("pixels:%p:%d", s.Pixels, s.Version)
+	if key != "" && s.ColorSpace != ImageColorSpaceSRGB {
+		return fmt.Sprintf("%s|cs:%d", key, s.ColorSpace)
 	}
-	if len(s.Data) > 0 {
-		return fmt.Sprintf("data:%x", Sum256(s.Data))
-	}
-	return s.URI
+	return key
 }
 
-// Same reports whether s and o load the same image: inline data must be the same bytes, not equal ones, pixels the same buffer at the same Version, and offscreen canvases the same ID and Version.
+// Same reports whether s and o load the same image: inline data must be the same bytes, not equal ones, compressed images the same descriptor and backing slices, pixels the same buffer at the same Version, and offscreen canvases the same ID and Version.
 func (s ImageSource) Same(o ImageSource) bool {
 	return s.URI == o.URI && s.Size == o.Size && s.Scales == o.Scales && len(s.Data) == len(o.Data) &&
-		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Pixels == o.Pixels && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version &&
-		(s.sourceCheck != nil) == (o.sourceCheck != nil)
+		(len(s.Data) == 0 || &s.Data[0] == &o.Data[0]) && s.Compressed.Same(o.Compressed) &&
+		s.Pixels == o.Pixels && s.Offscreen.Same(o.Offscreen) && s.Version == o.Version &&
+		s.ColorSpace == o.ColorSpace &&
+		(s.sourceCheck != nil) == (o.sourceCheck != nil) && s.svgKey == o.svgKey
 }
 
 // Empty reports whether s names no image.
 func (s ImageSource) Empty() bool {
-	return s.URI == "" && len(s.Data) == 0 && s.Pixels == nil && s.Offscreen == nil
+	return s.URI == "" && len(s.Data) == 0 && s.Compressed == nil && s.Pixels == nil && s.Offscreen == nil
 }
 
 // CopyPixels returns a copy of img's pixels in a buffer of its own, at the origin with rows of 4 bytes a pixel, as the core hands them to a platform; nil for nil.
@@ -1542,17 +1786,82 @@ const (
 	ModalFormSheet
 )
 
-// Orientation is a set of interface orientations.
+// Orientation is a bitmask of interface orientations, named after UIKit's
+// UIInterfaceOrientation. In UIKit, interface orientation describes how the
+// interface is rotated relative to the device, which is opposite to
+// UIDeviceOrientation for landscape: OrientationLandscapeLeft has the device's
+// natural bottom (home edge) on the left and its natural top (camera/notch) on
+// the right (device turned 90° clockwise from portrait);
+// OrientationLandscapeRight has the natural bottom on the right and the natural
+// top on the left (device turned 90° counter-clockwise from portrait).
 type Orientation uint8
 
 const (
+	// OrientationPortrait is upright, with the device's natural top at the top
+	// and its natural bottom at the bottom.
 	OrientationPortrait Orientation = 1 << iota
+	// OrientationPortraitUpsideDown is rotated 180°, with the device's natural
+	// bottom at the top and its natural top at the bottom.
 	OrientationPortraitUpsideDown
+	// OrientationLandscapeLeft is landscape with the device's natural bottom
+	// (home edge) on the left and its natural top (camera/notch) on the right
+	// (UIKit UIInterfaceOrientationLandscapeLeft).
 	OrientationLandscapeLeft
+	// OrientationLandscapeRight is landscape with the device's natural bottom
+	// (home edge) on the right and its natural top (camera/notch) on the left
+	// (UIKit UIInterfaceOrientationLandscapeRight).
 	OrientationLandscapeRight
 
 	OrientationLandscape = OrientationLandscapeLeft | OrientationLandscapeRight
 )
+
+// SingleOrientation returns o if it names one of the four interface
+// orientations, or 0 otherwise.
+func SingleOrientation(o Orientation) Orientation {
+	switch o {
+	case OrientationPortrait, OrientationPortraitUpsideDown, OrientationLandscapeLeft, OrientationLandscapeRight:
+		return o
+	default:
+		return 0
+	}
+}
+
+// String returns the orientation's name, or "|" between names for a mask.
+func (o Orientation) String() string {
+	switch o {
+	case 0:
+		return "unknown"
+	case OrientationPortrait:
+		return "portrait"
+	case OrientationPortraitUpsideDown:
+		return "portrait-upside-down"
+	case OrientationLandscapeLeft:
+		return "landscape-left"
+	case OrientationLandscapeRight:
+		return "landscape-right"
+	}
+	var out string
+	for _, part := range []struct {
+		bit  Orientation
+		name string
+	}{
+		{OrientationPortrait, "portrait"},
+		{OrientationPortraitUpsideDown, "portrait-upside-down"},
+		{OrientationLandscapeLeft, "landscape-left"},
+		{OrientationLandscapeRight, "landscape-right"},
+	} {
+		if o&part.bit != 0 {
+			if out != "" {
+				out += "|"
+			}
+			out += part.name
+		}
+	}
+	if out == "" {
+		return "unknown"
+	}
+	return out
+}
 
 // ScreenAnimation is how a screen of a stack enters and leaves: a push
 // takes the pushed screen's, a pop the popped one's. ScreenDefault is the
@@ -1591,7 +1900,7 @@ func (a ModalAnimation) Duration() time.Duration {
 // Same reports whether a and b show the same image the same way.
 func (a ImageConfig) Same(b ImageConfig) bool {
 	return a.Source.Same(b.Source) && a.Placeholder.Same(b.Placeholder) && a.ResizeMode == b.ResizeMode && a.Sampling == b.Sampling &&
-		a.BlurRadius == b.BlurRadius && a.FadeDuration == b.FadeDuration && a.HitTestAlpha == b.HitTestAlpha && a.Position == b.Position
+		a.BlurRadius == b.BlurRadius && a.FadeDuration == b.FadeDuration && a.MaxPixels == b.MaxPixels && a.HitTestAlpha == b.HitTestAlpha && a.Position == b.Position
 }
 
 // ObjectPosition is where an image sits in its view once its ResizeMode

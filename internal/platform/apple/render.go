@@ -26,9 +26,16 @@ func RenderDrawingAsync(req *driver.RenderDrawingRequest, count uint32, dispatch
 	}()
 }
 
+type renderCanvasEnabler struct{}
+
+func (renderCanvasEnabler) EnableCanvasImages()   { EnableCanvasImages() }
+func (renderCanvasEnabler) EnableCanvasVertices() { EnableCanvasVertices() }
+
 // RenderDrawing plays a recording into owned RGBA pixels without a window.
 // Its synchronous image resolver has no access to the view caches or main queue.
 func RenderDrawing(d *driver.Drawing, size driver.Size, scale float64) (*image.RGBA, error) {
+	driver.MaybeEnableCanvasImages(renderCanvasEnabler{})
+	driver.MaybeEnableCanvasVertices(renderCanvasEnabler{})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	r := &drawingRenderer{ctx: ctx, images: map[renderImageKey]*loadedImage{}, visiting: map[*driver.OffscreenCanvas]bool{}}
@@ -70,6 +77,7 @@ func (r *drawingRenderer) release() {
 }
 
 func (r *drawingRenderer) bitmap(d *driver.Drawing, size driver.Size, scale float64) (uintptr, int, int, error) {
+	ensureCanvas()
 	width, height, err := driver.RenderPixelSize(d, size, scale)
 	if err != nil {
 		return 0, 0, 0, fmt.Errorf("apple: %w", err)
@@ -110,7 +118,27 @@ func (r *drawingRenderer) image(src driver.ImageSource, ratio float64) *loadedIm
 		if base == nil {
 			return nil
 		}
-		img := &loadedImage{image: Retain(base.image), width: base.width, height: base.height, points: key.size}
+		img := &loadedImage{
+			image:            Retain(base.image),
+			width:            base.width,
+			height:           base.height,
+			points:           key.size,
+			compressedFormat: base.compressedFormat,
+			premultiplied:    base.premultiplied,
+		}
+		if base.metal != 0 {
+			base.metal.Send(sel("retain"))
+			img.metal = base.metal
+		}
+		r.images[key] = img
+		return img
+	}
+	if src.Compressed != nil {
+		img := &loadedImage{}
+		if err := loadCompressedCanvas(img, src.Compressed, 1, src.Size); err != nil {
+			r.err = fmt.Errorf("apple: render compressed image: %w", err)
+			return nil
+		}
 		r.images[key] = img
 		return img
 	}
@@ -133,8 +161,25 @@ func (r *drawingRenderer) image(src driver.ImageSource, ratio float64) *loadedIm
 		d = pixelsImage(src, request{})
 	} else {
 		data, err := imageload.Load(r.ctx, src, nil)
+		if err == nil && driver.IsKTX2(data) {
+			comp, cerr := driver.ParseKTX2(data)
+			if cerr != nil {
+				r.err = fmt.Errorf("apple: render image: %w", cerr)
+				return nil
+			}
+			img := &loadedImage{}
+			if lerr := loadCompressedCanvas(img, comp, uriScale(src.URI), src.Size); lerr != nil {
+				r.err = fmt.Errorf("apple: render image: %w", lerr)
+				return nil
+			}
+			r.images[key] = img
+			return img
+		}
 		if err == nil {
 			d, err = decode(r.ctx, data, request{mode: driver.Stretch, ratio: key.ratio, scale: uriScale(src.URI)})
+			if err == nil && d.image != 0 && src.ColorSpace != driver.ImageColorSpaceSRGB {
+				d.image = retagColorSpace(d.image, src.ColorSpace)
+			}
 		}
 		if err != nil {
 			d.release()

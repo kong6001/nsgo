@@ -34,36 +34,41 @@ var (
 	cgDeviceRGBName     uintptr
 )
 
-func loadAtlas(cf, cg uintptr) {
-	registerSyscall(&cgBitmapData, cg, "CGBitmapContextGetData")
-	registerSyscall(&cgBitmapWidth, cg, "CGBitmapContextGetWidth")
-	registerSyscall(&cgBitmapHeight, cg, "CGBitmapContextGetHeight")
-	registerSyscall(&cgBitmapBytesPerRow, cg, "CGBitmapContextGetBytesPerRow")
-	registerSyscall(&cgBitmapBPC, cg, "CGBitmapContextGetBitsPerComponent")
-	registerSyscall(&cgBitmapBPP, cg, "CGBitmapContextGetBitsPerPixel")
-	registerSyscall(&cgBitmapColorSpace, cg, "CGBitmapContextGetColorSpace")
-	registerSyscall(&cgColorSpaceName, cg, "CGColorSpaceGetName")
+var atlasOnce sync.Once
 
-	infoSym := symbol(cg, "CGBitmapContextGetBitmapInfo")
-	cgBitmapInfo = func(ctx uintptr) uint32 {
-		r, _, _ := purego.SyscallN(infoSym, ctx)
-		return uint32(r)
-	}
-	modelSym := symbol(cg, "CGColorSpaceGetModel")
-	cgColorSpaceModel = func(cs uintptr) int32 {
-		r, _, _ := purego.SyscallN(modelSym, cs)
-		return int32(r)
-	}
-	equalSym := symbol(cf, "CFEqual")
-	cfEqual = func(a, b uintptr) bool {
-		r, _, _ := purego.SyscallN(equalSym, a, b)
-		return byte(r) != 0
-	}
-	if cgContextGetClipBoundingBox == nil {
-		purego.RegisterLibFunc(&cgContextGetClipBoundingBox, cg, "CGContextGetClipBoundingBox")
-	}
-	cgSRGBName = constant(cg, "kCGColorSpaceSRGB")
-	cgDeviceRGBName = CFString("kCGColorSpaceDeviceRGB")
+func ensureAtlas() {
+	atlasOnce.Do(func() {
+		cf, cg := cfLib, cgLib
+		registerSyscall(&cgBitmapData, cg, "CGBitmapContextGetData")
+		registerSyscall(&cgBitmapWidth, cg, "CGBitmapContextGetWidth")
+		registerSyscall(&cgBitmapHeight, cg, "CGBitmapContextGetHeight")
+		registerSyscall(&cgBitmapBytesPerRow, cg, "CGBitmapContextGetBytesPerRow")
+		registerSyscall(&cgBitmapBPC, cg, "CGBitmapContextGetBitsPerComponent")
+		registerSyscall(&cgBitmapBPP, cg, "CGBitmapContextGetBitsPerPixel")
+		registerSyscall(&cgBitmapColorSpace, cg, "CGBitmapContextGetColorSpace")
+		registerSyscall(&cgColorSpaceName, cg, "CGColorSpaceGetName")
+
+		infoSym := symbol(cg, "CGBitmapContextGetBitmapInfo")
+		cgBitmapInfo = func(ctx uintptr) uint32 {
+			r, _, _ := purego.SyscallN(infoSym, ctx)
+			return uint32(r)
+		}
+		modelSym := symbol(cg, "CGColorSpaceGetModel")
+		cgColorSpaceModel = func(cs uintptr) int32 {
+			r, _, _ := purego.SyscallN(modelSym, cs)
+			return int32(r)
+		}
+		equalSym := symbol(cf, "CFEqual")
+		cfEqual = func(a, b uintptr) bool {
+			r, _, _ := purego.SyscallN(equalSym, a, b)
+			return byte(r) != 0
+		}
+		if cgContextGetClipBoundingBox == nil {
+			purego.RegisterLibFunc(&cgContextGetClipBoundingBox, cg, "CGContextGetClipBoundingBox")
+		}
+		cgSRGBName = constant(cg, "kCGColorSpaceSRGB")
+		cgDeviceRGBName = CFString("kCGColorSpaceDeviceRGB")
+	})
 }
 
 // atlasScratchMinSprites is the minimum sprite count for the Tier 2 scratch
@@ -97,6 +102,7 @@ func (p *player) atlasFast(op *driver.DrawOp, imgSrc *driver.ImageSource, sprite
 	if disableAtlasFast {
 		return false
 	}
+	ensureAtlas()
 	st := p.st()
 	if st.shadow || st.composite != driver.CompositeSourceOver {
 		return false
@@ -152,7 +158,8 @@ func (p *player) atlasScratch(op *driver.DrawOp, imgSrc *driver.ImageSource, spr
 	anyVisible := false
 	for i := range sprites {
 		sp := &sprites[i]
-		a := stateAlpha * float64(sp.Alpha)
+		_, spriteAlpha := atlasColorParts(sp.Color)
+		a := stateAlpha * spriteAlpha
 		if !(a > 0) {
 			continue
 		}
@@ -166,12 +173,12 @@ func (p *player) atlasScratch(op *driver.DrawOp, imgSrc *driver.ImageSource, spr
 			return false
 		}
 		t := sp.Transform
-		c, s, tx, ty := float64(t.SCos), float64(t.SSin), float64(t.TX), float64(t.TY)
+		ta, tb, tc, td, tx, ty := float64(t.A), float64(t.B), float64(t.C), float64(t.D), float64(t.TX), float64(t.TY)
 		// Map the four local corners (0,0), (rw,0), (0,rh), (rw,rh) to CG device space.
 		ux0, uy0 := tx, ty
-		ux1, uy1 := c*rw+tx, s*rw+ty
-		ux2, uy2 := -s*rh+tx, c*rh+ty
-		ux3, uy3 := c*rw-s*rh+tx, s*rw+c*rh+ty
+		ux1, uy1 := ta*rw+tx, tb*rw+ty
+		ux2, uy2 := tc*rh+tx, td*rh+ty
+		ux3, uy3 := ta*rw+tc*rh+tx, tb*rw+td*rh+ty
 		for _, u := range [4][2]float64{{ux0, uy0}, {ux1, uy1}, {ux2, uy2}, {ux3, uy3}} {
 			dx := ctm.A*u[0] + ctm.C*u[1] + ctm.X
 			dy := ctm.B*u[0] + ctm.D*u[1] + ctm.Y
@@ -246,7 +253,7 @@ func (p *player) atlasScratch(op *driver.DrawOp, imgSrc *driver.ImageSource, spr
 	cgContextConcatCTM(p.ctx, ctm.invert())
 	cgContextSetAlpha(p.ctx, 1)
 	setImageSampling(p.ctx, driver.ImageSamplingNearest)
-	p.draw(func() { cgContextDrawImage(p.ctx, Rect(float64(dxMin), float64(dyMin), float64(bw), float64(bh)), img) })
+	p.draw(p.shares(paintShaded), func() { cgContextDrawImage(p.ctx, Rect(float64(dxMin), float64(dyMin), float64(bw), float64(bh)), img) })
 	cgContextRestoreGState(p.ctx)
 	return true
 }
@@ -389,8 +396,10 @@ type preparedSprite struct {
 	kx, ky         float64
 	duX, dvX       int64
 
-	a255        uint32 // effective alpha in [1..255]
-	axisAligned bool
+	a255           uint32 // effective alpha in [1..255]
+	m0, m1, m2, m3 uint32 // 0..65536 per-channel multipliers in dst byte order when tinted
+	tinted         bool
+	axisAligned    bool
 }
 
 var atlasPreparedPool = sync.Pool{
@@ -429,7 +438,8 @@ func blitAtlasInto(
 
 	for i := range sprites {
 		sp := &sprites[i]
-		effAlpha := stateAlpha * float64(sp.Alpha)
+		rgbTint, spriteAlpha := atlasColorParts(sp.Color)
+		effAlpha := stateAlpha * spriteAlpha
 		if !(effAlpha > 0) {
 			continue
 		}
@@ -439,6 +449,22 @@ func blitAtlasInto(
 		a255 := uint32(math.Round(effAlpha * 255))
 		if a255 == 0 {
 			continue
+		}
+		tinted := rgbTint != untinted
+		var m0, m1, m2, m3 uint32
+		if tinted {
+			tr := float64(rgbTint >> 24 & 0xff)
+			tg := float64(rgbTint >> 16 & 0xff)
+			tb := float64(rgbTint >> 8 & 0xff)
+			mR := uint32(math.Round(effAlpha * (tr / 255.0) * 65536.0))
+			mG := uint32(math.Round(effAlpha * (tg / 255.0) * 65536.0))
+			mB := uint32(math.Round(effAlpha * (tb / 255.0) * 65536.0))
+			mA := uint32(math.Round(effAlpha * 65536.0))
+			if dstBGRA {
+				m0, m1, m2, m3 = mB, mG, mR, mA
+			} else {
+				m0, m1, m2, m3 = mR, mG, mB, mA
+			}
 		}
 		rw, rh := float64(sp.Rect.Size.Width), float64(sp.Rect.Size.Height)
 		if !(rw > 0) || !(rh > 0) || math.IsInf(rw, 0) || math.IsInf(rh, 0) {
@@ -459,12 +485,12 @@ func blitAtlasInto(
 		}
 
 		t := sp.Transform
-		c, s, stx, sty := float64(t.SCos), float64(t.SSin), float64(t.TX), float64(t.TY)
+		ta, tb, tc, td, stx, sty := float64(t.A), float64(t.B), float64(t.C), float64(t.D), float64(t.TX), float64(t.TY)
 		// Combined transform from sprite local (lx, ly) to target buffer (px, py).
-		a := mA*c + mC*s
-		b := mB*c + mD*s
-		e := -mA*s + mC*c
-		d := -mB*s + mD*c
+		a := mA*ta + mC*tb
+		b := mB*ta + mD*tb
+		e := mA*tc + mC*td
+		d := mB*tc + mD*td
 		tx := mA*stx + mC*sty + mX
 		ty := mB*stx + mD*sty + mY
 
@@ -523,6 +549,11 @@ func blitAtlasInto(
 				du:          int64(math.Round(duF * atlasFixed)),
 				dv:          int64(math.Round(dvF * atlasFixed)),
 				a255:        a255,
+				m0:          m0,
+				m1:          m1,
+				m2:          m2,
+				m3:          m3,
+				tinted:      tinted,
 				axisAligned: true,
 			})
 			totalPixels += int64(dx1-dx0) * int64(dy1-dy0)
@@ -563,6 +594,11 @@ func blitAtlasInto(
 			duX:         int64(math.Round(duXF * atlasFixed)),
 			dvX:         int64(math.Round(dvXF * atlasFixed)),
 			a255:        a255,
+			m0:          m0,
+			m1:          m1,
+			m2:          m2,
+			m3:          m3,
+			tinted:      tinted,
 			axisAligned: false,
 		})
 		totalPixels += int64(dx1-dx0) * int64(dy1-dy0)
@@ -645,6 +681,8 @@ func blitAxisAlignedNearest(
 	v := sp.vStart + int64(y0-sp.dy0)*sp.dv
 	dv := sp.dv
 	a255 := sp.a255
+	tinted := sp.tinted
+	m0, m1, m2, m3 := sp.m0, sp.m1, sp.m2, sp.m3
 	cols := sp.dx1 - sp.dx0
 	dstColOff := sp.dx0 * 4
 
@@ -669,7 +707,9 @@ func blitAxisAlignedNearest(
 					if swapRB {
 						px = swapRB32(px)
 					}
-					if a255 != 255 {
+					if tinted {
+						px = mulColor32(px, m0, m1, m2, m3)
+					} else if a255 != 255 {
 						px = mulAlpha32(px, a255)
 					}
 				}
@@ -695,6 +735,8 @@ func blitAxisAlignedLinear(
 	v := sp.vStart + int64(y0-sp.dy0)*sp.dv
 	dv := sp.dv
 	a255 := sp.a255
+	tinted := sp.tinted
+	m0, m1, m2, m3 := sp.m0, sp.m1, sp.m2, sp.m3
 	maxSX := sp.cropX1 - 1
 	maxSY := sp.cropY1 - 1
 	cols := sp.dx1 - sp.dx0
@@ -735,7 +777,9 @@ func blitAxisAlignedLinear(
 				if swapRB {
 					px = swapRB32(px)
 				}
-				if a255 != 255 {
+				if tinted {
+					px = mulColor32(px, m0, m1, m2, m3)
+				} else if a255 != 255 {
 					px = mulAlpha32(px, a255)
 				}
 				if px != 0 {
@@ -772,7 +816,9 @@ func blitAxisAlignedLinear(
 			if swapRB {
 				px = swapRB32(px)
 			}
-			if a255 != 255 {
+			if tinted {
+				px = mulColor32(px, m0, m1, m2, m3)
+			} else if a255 != 255 {
 				px = mulAlpha32(px, a255)
 			}
 			if px != 0 {
@@ -794,6 +840,8 @@ func blitAffine(
 	maxSX := sp.cropX1 - 1
 	maxSY := sp.cropY1 - 1
 	a255 := sp.a255
+	tinted := sp.tinted
+	m0, m1, m2, m3 := sp.m0, sp.m1, sp.m2, sp.m3
 	duX, dvX := sp.duX, sp.dvX
 
 	for y := y0; y < y1; y++ {
@@ -861,7 +909,9 @@ func blitAffine(
 				if swapRB {
 					px = swapRB32(px)
 				}
-				if a255 != 255 {
+				if tinted {
+					px = mulColor32(px, m0, m1, m2, m3)
+				} else if a255 != 255 {
 					px = mulAlpha32(px, a255)
 				}
 				if px != 0 {
@@ -901,7 +951,9 @@ func blitAffine(
 			if swapRB {
 				px = swapRB32(px)
 			}
-			if a255 != 255 {
+			if tinted {
+				px = mulColor32(px, m0, m1, m2, m3)
+			} else if a255 != 255 {
 				px = mulAlpha32(px, a255)
 			}
 			if px != 0 {
@@ -946,6 +998,16 @@ func mulAlpha32(px, a255 uint32) uint32 {
 	t := s64*uint64(a255) + 0x0080008000800080
 	t = (t + ((t >> 8) & mask)) >> 8 & mask
 	return uint32(t&0x00ff00ff) | uint32((t>>24)&0xff00ff00)
+}
+
+// mulColor32 multiplies each 8-bit premultiplied channel of px (in dst byte
+// order) by the corresponding 0..65536 fixed-point factor in m0..m3.
+func mulColor32(px, m0, m1, m2, m3 uint32) uint32 {
+	c0 := ((px&0xff)*m0 + 0x8000) >> 16
+	c1 := (((px>>8)&0xff)*m1 + 0x8000) >> 16
+	c2 := (((px>>16)&0xff)*m2 + 0x8000) >> 16
+	c3 := ((px>>24)*m3 + 0x8000) >> 16
+	return c0 | c1<<8 | c2<<16 | c3<<24
 }
 
 // blendOver32 composites premultiplied src over premultiplied dst in place.

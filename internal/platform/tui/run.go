@@ -15,6 +15,7 @@ import (
 
 	"github.com/gdamore/tcell/v3"
 	"github.com/gdamore/tcell/v3/color"
+	_ "github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/knownfolder"
@@ -67,7 +68,7 @@ func terminalEnvironment() driver.Environment {
 	if locale == "" || locale == "C" || locale == "POSIX" {
 		locale = "en"
 	}
-	return driver.Environment{OS: osname, Idiom: driver.IdiomDesktop, Pointer: driver.PointerFine, Simulated: true, Dark: true, FontScale: 1, PixelRatio: 1, Locale: locale, Lifecycle: driver.LifecycleActive}
+	return driver.Environment{OS: osname, Idiom: driver.IdiomDesktop, Pointer: driver.PointerFine, HardwareKeyboard: true, Simulated: true, Dark: true, FontScale: 1, PixelRatio: 1, Locale: locale, Lifecycle: driver.LifecycleActive, HardwareConcurrency: runtime.NumCPU()}
 }
 
 func openScreen() (tcell.Screen, error) {

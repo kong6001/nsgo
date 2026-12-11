@@ -218,3 +218,429 @@ func TestRichEditNativeEditingUndoMaskingScrollAndDraw(t *testing.T) {
 		}
 	})
 }
+
+// TestRichEditMultiInputFocusAndIMEHandoff verifies that switching directly
+// between two simultaneously mounted windowless RichEdit inputs hands off
+// UI-activation, focus, and IME context cleanly without losing input on the
+// second field (#3411).
+func TestRichEditMultiInputFocusAndIMEHandoff(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if !richEditAvailable() {
+		t.Skip("msftedit.dll windowless RichEdit unavailable on this architecture")
+	}
+
+	const title = "nsgo-richedit-multi"
+	app := func(cx *core.Scope) core.Node {
+		from := core.NewSignal(cx, "")
+		to := core.NewSignal(cx, "")
+		secret := core.NewSignal(cx, "")
+		cx.Effect(func() {
+			cx.SetTitle(fmt.Sprintf("%s|%s|%s|%s", title, from.Get(), to.Get(), secret.Get()))
+		})
+		return core.View{
+			Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(200), Padding: driver.All(10), Gap: 8,
+				Background: driver.RGB(0xffffff)},
+			Children: []core.Node{
+				core.Input{
+					TestID: "from", Value: from.Get, OnChange: from.Set,
+					Style: core.Style{Width: driver.Pt(280), Height: driver.Pt(32), FontSize: 14},
+				},
+				core.Input{
+					TestID: "to", Value: to.Get, OnChange: to.Set,
+					Style: core.Style{Width: driver.Pt(280), Height: driver.Pt(32), FontSize: 14},
+				},
+				core.Input{
+					TestID: "secret", Value: secret.Get, OnChange: secret.Set, Masked: true,
+					Style: core.Style{Width: driver.Pt(280), Height: driver.Pt(32), FontSize: 14},
+				},
+			},
+		}
+	}
+
+	hwnd := startApp(t, title, app, 320, 200)
+	waitForTitle(t, hwnd, title+"|||", 5*time.Second)
+
+	findField := func(w *window, testID string) *textInput {
+		for _, v := range w.views {
+			if v != nil && v.props.TestID == testID && v.field != nil {
+				return v.field
+			}
+		}
+		return nil
+	}
+
+	clickField := func(testID string) {
+		var x, y int32
+		onMain(t, hwnd, func(w *window) {
+			in := findField(w, testID)
+			if in == nil || in.v == nil {
+				t.Fatalf("missing field %q", testID)
+			}
+			b, ok := w.surfaceBounds(in.v)
+			if !ok {
+				t.Fatalf("field %q has no bounds", testID)
+			}
+			x = w.px(b.Origin.X + b.Size.Width/2)
+			y = w.px(b.Origin.Y + b.Size.Height/2)
+		})
+		click(t, hwnd, x, y)
+	}
+
+	// 1. Click the first input and type CJK text via WM_IME_CHAR.
+	clickField("from")
+	onMain(t, hwnd, func(w *window) {
+		from, to := findField(w, "from"), findField(w, "to")
+		if w.focusedField() != from || from.re == nil || !from.re.focused || !from.re.imeActive {
+			t.Fatalf("from focus state = focusedField:%v reFocused:%v imeActive:%v",
+				w.focusedField() == from, from.re != nil && from.re.focused, from.re != nil && from.re.imeActive)
+		}
+		if to.re != nil && (to.re.focused || to.re.imeActive) {
+			t.Fatalf("to should not be focused yet: focused=%v imeActive=%v", to.re.focused, to.re.imeActive)
+		}
+		if !w.imeState.synced || !w.imeState.enabled {
+			t.Fatalf("imeState = %+v, want synced & enabled", w.imeState)
+		}
+		for _, r := range "广州南" {
+			w.ime(wmImeChar, uintptr(r), 1)
+		}
+	})
+	waitForTitle(t, hwnd, title+"|广州南||", 5*time.Second)
+
+	// 2. Click the second input directly while the first is focused and type CJK text.
+	clickField("to")
+	onMain(t, hwnd, func(w *window) {
+		from, to := findField(w, "from"), findField(w, "to")
+		if w.focusedField() != to {
+			t.Fatalf("focusedField = %v, want to", w.focusedField())
+		}
+		if from.re.focused || from.re.imeActive {
+			t.Fatalf("from retained focus/IME after switch: focused=%v imeActive=%v", from.re.focused, from.re.imeActive)
+		}
+		if to.re == nil || !to.re.focused || !to.re.imeActive {
+			t.Fatalf("to did not acquire RichEdit focus/IME: re=%v focused=%v imeActive=%v",
+				to.re != nil, to.re != nil && to.re.focused, to.re != nil && to.re.imeActive)
+		}
+		if !w.imeState.enabled {
+			t.Fatalf("imeState disabled after switching between editable fields")
+		}
+		for _, r := range "上海虹桥" {
+			w.ime(wmImeChar, uintptr(r), 1)
+		}
+	})
+	waitForTitle(t, hwnd, title+"|广州南|上海虹桥|", 5*time.Second)
+
+	// 3. Switch to a masked field (detaches IME), then back to "from" (re-attaches IME) and type.
+	clickField("secret")
+	onMain(t, hwnd, func(w *window) {
+		to, secret := findField(w, "to"), findField(w, "secret")
+		if w.focusedField() != secret || secret.re == nil || !secret.re.focused || secret.re.imeActive {
+			t.Fatalf("secret focus state = focusedField:%v reFocused:%v imeActive:%v",
+				w.focusedField() == secret, secret.re != nil && secret.re.focused, secret.re != nil && secret.re.imeActive)
+		}
+		if to.re.focused || to.re.imeActive {
+			t.Fatalf("to retained focus/IME after switching to secret")
+		}
+		if w.imeState.enabled {
+			t.Fatal("imeState remained enabled on masked field")
+		}
+	})
+
+	clickField("from")
+	onMain(t, hwnd, func(w *window) {
+		from := findField(w, "from")
+		if w.focusedField() != from || from.re == nil || !from.re.focused || !from.re.imeActive || !w.imeState.enabled {
+			t.Fatalf("from did not regain focus/IME after secret: focusedField:%v reFocused:%v imeActive:%v imeEnabled:%v",
+				w.focusedField() == from, from.re != nil && from.re.focused, from.re != nil && from.re.imeActive, w.imeState.enabled)
+		}
+		w.editKey(vkEnd, false, false, false)
+	})
+	typeText(hwnd, "!")
+	waitForTitle(t, hwnd, title+"|广州南!|上海虹桥|", 5*time.Second)
+}
+
+// TestRichEditReportsTSFEditAcrossSelChangeAndSubmit verifies that TSF IME
+// commits written directly into RichEdit report EventChangeText even when
+// EN_SELCHANGE mirrors RichEdit's text before EN_CHANGE fires (or before Enter
+// submits the controlled input).
+func TestRichEditReportsTSFEditAcrossSelChangeAndSubmit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if !richEditAvailable() {
+		t.Skip("msftedit.dll windowless RichEdit unavailable on this architecture")
+	}
+
+	const title = "nsgo-richedit-tsf-commit"
+	app := func(cx *core.Scope) core.Node {
+		draft := core.NewSignal(cx, "")
+		sent := core.NewSignal(cx, "")
+		cx.Effect(func() {
+			cx.SetTitle(fmt.Sprintf("%s|%s|%s", title, draft.Get(), sent.Get()))
+		})
+		return core.Input{
+			Value:          draft.Get,
+			OnChange:       draft.Set,
+			Multiline:      true,
+			AutoFocus:      true,
+			SubmitBehavior: core.SubmitBehaviorSubmit,
+			OnSubmit: func(string) {
+				text := strings.TrimSpace(draft.Get())
+				if text == "" {
+					return
+				}
+				sent.Set(text)
+				draft.Set("")
+			},
+			Style: core.Style{Width: driver.Pt(280), Height: driver.Pt(40), FontSize: 14},
+		}
+	}
+
+	hwnd := startApp(t, title, app, 320, 120)
+	waitForTitle(t, hwnd, title+"||", 5*time.Second)
+
+	// 1. Simulate TSF commit where EN_SELCHANGE fires before EN_CHANGE.
+	onMain(t, hwnd, func(w *window) {
+		in := w.focusedField()
+		if in == nil || in.ensureRichEdit() == nil {
+			t.Fatal("focused field did not initialize RichEdit")
+		}
+		beforeCount := in.fs.Count
+		in.re.suppressNotify++
+		in.re.replaceSel("我的世界", true)
+		in.re.suppressNotify--
+		in.onRichEditSelChange()
+		in.onRichEditChange()
+		if got := in.fs.Count - beforeCount; got != 1 {
+			t.Errorf("EN_SELCHANGE + EN_CHANGE advanced edit count by %d, want 1", got)
+		}
+	})
+	waitForTitle(t, hwnd, title+"|我的世界|", 5*time.Second)
+
+	onMain(t, hwnd, func(w *window) {
+		w.editKey(vkReturn, false, false, false)
+	})
+	waitForTitle(t, hwnd, title+"||我的世界", 5*time.Second)
+
+	// 2. Type English first, then simulate TSF Chinese commit via EN_SELCHANGE only, then submit.
+	typeText(hwnd, "hello")
+	waitForTitle(t, hwnd, title+"|hello|我的世界", 5*time.Second)
+
+	onMain(t, hwnd, func(w *window) {
+		in := w.focusedField()
+		if in == nil || in.re == nil {
+			t.Fatal("focused field lost RichEdit")
+		}
+		in.re.suppressNotify++
+		in.re.replaceSel("我的世界", true)
+		in.re.suppressNotify--
+		in.onRichEditSelChange()
+		w.editKey(vkReturn, false, false, false)
+	})
+	waitForTitle(t, hwnd, title+"||hello我的世界", 5*time.Second)
+
+	// 3. Even if neither EN_SELCHANGE nor EN_CHANGE fired before Enter, richEditKey flushes the edit before submit.
+	onMain(t, hwnd, func(w *window) {
+		in := w.focusedField()
+		if in == nil || in.re == nil {
+			t.Fatal("focused field lost RichEdit")
+		}
+		in.re.suppressNotify++
+		in.re.replaceSel("你好", true)
+		in.re.suppressNotify--
+		w.editKey(vkReturn, false, false, false)
+	})
+	waitForTitle(t, hwnd, title+"||你好", 5*time.Second)
+}
+
+// TestRichEditNormalizedValueDoesNotReportEdits verifies that a value RichEdit
+// normalizes (CRLF to LF) is not reported back as the user's edit when the
+// field only syncs on a selection change, a caret key or Select All, editable
+// or read-only, while a real edit still is.
+func TestRichEditNormalizedValueDoesNotReportEdits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if !richEditAvailable() {
+		t.Skip("msftedit.dll windowless RichEdit unavailable on this architecture")
+	}
+
+	const title = "nsgo-richedit-normalized"
+	app := func(cx *core.Scope) core.Node {
+		edits := core.NewSignal(cx, 0)
+		readonlyEdits := core.NewSignal(cx, 0)
+		value := core.NewSignal(cx, "a\r\nb")
+		cx.Effect(func() {
+			cx.SetTitle(fmt.Sprintf("%s|%d|%d|%q", title, edits.Get(), readonlyEdits.Get(), value.Get()))
+		})
+		return core.View{
+			Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(160)},
+			Children: []core.Node{
+				core.Input{
+					TestID: "editable", Value: value.Get, Multiline: true, AutoFocus: true,
+					OnChange: func(v string) { edits.Set(edits.Get() + 1); value.Set(v) },
+					Style:    core.Style{Width: driver.Pt(280), Height: driver.Pt(50)},
+				},
+				core.Input{
+					TestID: "readonly", Value: func() string { return "x\r\ny" }, Multiline: true, Readonly: true,
+					OnChange: func(string) { readonlyEdits.Set(readonlyEdits.Get() + 1) },
+					Style:    core.Style{Width: driver.Pt(280), Height: driver.Pt(50)},
+				},
+			},
+		}
+	}
+
+	hwnd := startApp(t, title, app, 320, 160)
+	waitForTitle(t, hwnd, title+`|0|0|"a\r\nb"`, 5*time.Second)
+
+	findField := func(w *window, testID string) *textInput {
+		for _, v := range w.views {
+			if v != nil && v.props.TestID == testID && v.field != nil {
+				return v.field
+			}
+		}
+		return nil
+	}
+	syncOnly := func(w *window, in *textInput) {
+		in.onRichEditSelChange()
+		w.editKey(vkLeft, false, false, false)
+		w.editKey('A', true, false, false)
+	}
+
+	onMain(t, hwnd, func(w *window) {
+		editable, readonly := findField(w, "editable"), findField(w, "readonly")
+		if editable == nil || readonly == nil || editable.ensureRichEdit() == nil || readonly.ensureRichEdit() == nil {
+			t.Fatal("the fields did not initialize RichEdit")
+		}
+		if got := editable.re.getText(); got != "a\nb" {
+			t.Fatalf("RichEdit text = %q, want the normalized %q", got, "a\nb")
+		}
+		if editable.re.isEmpty() {
+			t.Error("isEmpty() = true for a RichEdit holding text")
+		}
+
+		before := editable.fs.Count
+		syncOnly(w, editable)
+		if editable.fs.Count != before {
+			t.Errorf("syncing the editable field advanced its edit count from %d to %d", before, editable.fs.Count)
+		}
+
+		w.setFocus(readonly)
+		before = readonly.fs.Count
+		syncOnly(w, readonly)
+		if readonly.fs.Count != before {
+			t.Errorf("syncing the read-only field advanced its edit count from %d to %d", before, readonly.fs.Count)
+		}
+
+		w.setFocus(editable)
+		w.editKey(vkEnd, true, false, false)
+	})
+	typeText(hwnd, "!")
+	waitForTitle(t, hwnd, title+`|1|0|"a\nb!"`, 5*time.Second)
+
+	onMain(t, hwnd, func(w *window) {
+		editable := findField(w, "editable")
+		editable.setText("")
+		if !editable.re.isEmpty() {
+			t.Error("isEmpty() = false after clearing RichEdit")
+		}
+	})
+}
+
+// TestRichEditFirstLineMatchesTextBaseline verifies that a windowless RichEdit
+// input places its first line's ink at the same baseline as core.Text with the
+// same style (multiline) and stays centered without clipping (single-line) (#3261).
+func TestRichEditFirstLineMatchesTextBaseline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if !richEditAvailable() {
+		t.Skip("msftedit.dll windowless RichEdit unavailable on this architecture")
+	}
+
+	const (
+		rowHeight = 64.0
+		padTop    = 8.0
+		padLeft   = 8.0
+		title     = "nsgo-richedit-baseline"
+	)
+	ink := core.RGB(0x000000)
+	textStyle := core.Style{FontFamily: "Segoe UI", FontSize: 16, LineHeight: 23.68, Color: ink}
+	mk := func(child core.Node) core.Node {
+		return core.View{
+			Style:    core.Style{Height: core.Pt(rowHeight), Padding: core.Edges{Top: padTop, Left: padLeft}},
+			Children: []core.Node{child},
+		}
+	}
+	app := func(*core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{
+				Direction:  core.Column,
+				Width:      core.Pt(320),
+				Height:     core.Pt(3 * rowHeight),
+				Background: core.RGB(0xffffff),
+			},
+			Children: []core.Node{
+				mk(core.Text{Content: "H", Style: textStyle}),
+				mk(core.Input{
+					TestID: "multi", Multiline: true, DefaultValue: "H", AutoFocus: true,
+					Style: core.Style{FontFamily: "Segoe UI", FontSize: 16, LineHeight: 23.68, Height: core.Pt(48), Color: ink},
+				}),
+				mk(core.Input{
+					TestID: "single", Multiline: false, DefaultValue: "H",
+					Style: core.Style{FontFamily: "Segoe UI", FontSize: 13, LineHeight: 20, Height: core.Pt(32), Color: ink},
+				}),
+			},
+		}
+	}
+
+	hwnd := startApp(t, title, app, 320, 3*rowHeight)
+	var scale float64
+	onMain(t, hwnd, func(w *window) {
+		scale = float64(w.scale)
+		w.redrawAll()
+		w.paint()
+	})
+
+	img, err := captureClient(hwnd)
+	if err != nil {
+		t.Fatalf("captureClient: %v", err)
+	}
+	firstInk := func(row int) (top, bottom float64) {
+		top, bottom = -1, -1
+		y0 := float64(row) * rowHeight
+		yStart := max(int(y0*scale)+1, 0)
+		yEnd := min(int((y0+rowHeight)*scale), img.Bounds().Dy())
+		xStart := max(int(padLeft*scale)-2, 0)
+		xEnd := min(int((padLeft+60)*scale), img.Bounds().Dx())
+		for py := yStart; py < yEnd; py++ {
+			for px := xStart; px < xEnd; px++ {
+				c := img.RGBAAt(px, py)
+				if c.R < 128 && c.G < 128 && c.B < 128 {
+					y := float64(py)/scale - y0
+					if top < 0 {
+						top = y
+					}
+					bottom = y
+					break
+				}
+			}
+		}
+		return top, bottom
+	}
+
+	textTop, _ := firstInk(0)
+	multiTop, _ := firstInk(1)
+	singleTop, singleBottom := firstInk(2)
+	if textTop < 0 || multiTop < 0 || singleTop < 0 {
+		t.Fatalf("missing ink in capture: text=%.2f multi=%.2f single=%.2f", textTop, multiTop, singleTop)
+	}
+	if diff := multiTop - textTop; diff < -1.0 || diff > 1.0 {
+		t.Errorf("multiline Input ink top = %.2f, Text ink top = %.2f (diff = %.2f, want within 1.0 pt)", multiTop, textTop, diff)
+	}
+	if singleTop < padTop || singleBottom > padTop+32 {
+		t.Errorf("single-line Input ink [%.2f..%.2f] escaped its 32 pt content box [%.2f..%.2f]",
+			singleTop, singleBottom, padTop, padTop+32)
+	}
+}

@@ -599,3 +599,155 @@ func BenchmarkRestyleLayerAnimated(b *testing.B) {
 		})
 	})
 }
+
+func TestCustomKeyframeAnimationBuildsCALayerAnimations(t *testing.T) {
+	layer := objc.ID(objc.GetClass("CALayer")).Send(selNew)
+	defer layer.Send(selRelease)
+	defer ForgetTransform(layer)
+	defer ForgetDecor(layer)
+	layer.Send(sel("setAnchorPoint:"), CGPoint{})
+	layer.Send(sel("setBounds:"), CGRect{Size: CGSize{Width: 100, Height: 40}})
+
+	pulse := driver.ViewStyle{
+		Opacity: 1,
+		Animation: driver.KeyframeAnimation{
+			Keyframes: driver.CustomKeyframes(
+				driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(1), Scale: 1},
+				driver.KeyframeStep{Offset: 0.5, Opacity: driver.Alpha(0.35), TranslateX: 0.25},
+				driver.KeyframeStep{Offset: 1, Opacity: driver.Alpha(1), Scale: 1},
+			),
+			Duration: 1200 * time.Millisecond,
+		},
+	}
+	StyleLayer(layer, nil, &pulse, 0)
+
+	opAnim := layer.Send(sel("animationForKey:"), NSString("nsgo.kf.opacity"))
+	if opAnim == 0 {
+		t.Fatal("nsgo.kf.opacity animation not attached")
+	}
+	if dur := objc.Send[float64](opAnim, sel("duration")); math.Abs(dur-1.2) > 1e-6 {
+		t.Fatalf("duration = %v, want 1.2", dur)
+	}
+	opValues := opAnim.Send(sel("values"))
+	if n := objc.Send[int](opValues, sel("count")); n != 3 {
+		t.Fatalf("opacity values count = %d, want 3", n)
+	}
+	wantFades := []float64{0, -0.65, 0}
+	for i, want := range wantFades {
+		got := objc.Send[float64](opValues.Send(sel("objectAtIndex:"), i), sel("doubleValue"))
+		if math.Abs(got-want) > 1e-5 {
+			t.Errorf("opacity delta[%d] = %v, want %v", i, got, want)
+		}
+	}
+	tfAnim := layer.Send(sel("animationForKey:"), NSString("nsgo.kf.transform"))
+	if tfAnim == 0 {
+		t.Fatal("nsgo.kf.transform animation not attached")
+	}
+	tfValues := tfAnim.Send(sel("values"))
+	mid := objc.Send[transform3D](tfValues.Send(sel("objectAtIndex:"), 1), sel("CATransform3DValue"))
+	if math.Abs(mid.M41-25) > 1e-4 {
+		t.Errorf("mid translateX = %v, want 25 (0.25 * 100)", mid.M41)
+	}
+
+	// Re-styling through RestyleLayer with an equal CustomKeyframes (distinct pointer) keeps the existing animation and takes the fast path.
+	pulseCopy := pulse
+	pulseCopy.Animation.Keyframes = driver.CustomKeyframes(
+		driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(1), Scale: 1},
+		driver.KeyframeStep{Offset: 0.5, Opacity: driver.Alpha(0.35), TranslateX: 0.25},
+		driver.KeyframeStep{Offset: 1, Opacity: driver.Alpha(1), Scale: 1},
+	)
+	if RestyleLayerGeometry(layer, &pulse, &pulseCopy, 0, 0, nil) {
+		t.Error("equal custom keyframes missed RestyleLayer fast path")
+	}
+	if after := layer.Send(sel("animationForKey:"), NSString("nsgo.kf.opacity")); after != opAnim {
+		t.Error("equal custom keyframes restarted CAKeyframeAnimation")
+	}
+
+	// Sub-1.0 Style.Opacity through RestyleLayer rescales additive keyframe opacity (0.5 * 0.35 = 0.175 -> delta -0.325).
+	half := pulseCopy
+	half.Opacity = 0.5
+	RestyleLayer(layer, &pulseCopy, &half, 0, 0)
+	halfOpAnim := layer.Send(sel("animationForKey:"), NSString("nsgo.kf.opacity"))
+	halfValues := halfOpAnim.Send(sel("values"))
+	if got := objc.Send[float64](halfValues.Send(sel("objectAtIndex:"), 1), sel("doubleValue")); math.Abs(got-(-0.325)) > 1e-5 {
+		t.Errorf("sub-1.0 base opacity delta[1] = %v, want -0.325", got)
+	}
+
+	// Eased 360-degree rotation splits into multiple intermediate steps so Core Animation spins.
+	easedSpin := driver.ViewStyle{
+		Opacity: 1,
+		Animation: driver.KeyframeAnimation{
+			Keyframes: driver.CustomKeyframes(
+				driver.KeyframeStep{Offset: 0, Rotate: 0},
+				driver.KeyframeStep{Offset: 1, Rotate: 360},
+			),
+			Duration: time.Second,
+			Easing:   driver.EaseInOut,
+		},
+	}
+	StyleLayer(layer, &half, &easedSpin, 0)
+	spinAnim := layer.Send(sel("animationForKey:"), NSString("nsgo.kf.transform"))
+	if spinAnim == 0 {
+		t.Fatal("eased spin transform animation not attached")
+	}
+	spinValues := spinAnim.Send(sel("values"))
+	if n := objc.Send[int](spinValues, sel("count")); n <= 4 {
+		t.Fatalf("eased 360deg spin values count = %d, want > 4 split steps", n)
+	}
+}
+
+func TestInsertSublayerOrdered(t *testing.T) {
+	newSub := func(z float64) objc.ID {
+		l := objc.ID(objc.GetClass("CALayer")).Send(selNew)
+		MsgSetFloat64(l, selSetZPos, z)
+		return l
+	}
+	host := objc.ID(objc.GetClass("CALayer")).Send(selNew)
+	defer host.Send(selRelease)
+
+	child := newSub(0)
+	content := newSub(Z(-1))
+	selLayer := newSub(Z(-2))
+	bg0 := newSub(TextBackgroundLayerZ(-3, 0))
+	bg1 := newSub(TextBackgroundLayerZ(-3, 1))
+	for _, l := range []objc.ID{child, content, selLayer, bg0, bg1} {
+		defer l.Send(selRelease)
+	}
+
+	host.Send(selAddSublayer, child)
+	InsertSublayerOrdered(host, content)
+	InsertSublayerOrdered(host, selLayer)
+	InsertSublayerOrdered(host, bg0)
+	InsertSublayerOrdered(host, bg1)
+
+	readOrder := func() []objc.ID {
+		subs := objc.ID(Msg(host, selSublayers))
+		n := uint(Msg(subs, selCount))
+		out := make([]objc.ID, n)
+		for i := range n {
+			out[i] = objc.ID(Msg(subs, selObjectAtIndex, uintptr(i)))
+		}
+		return out
+	}
+
+	want := []objc.ID{bg0, bg1, selLayer, content, child}
+	got := readOrder()
+	if len(got) != len(want) {
+		t.Fatalf("sublayers count = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sublayers[%d] = %#x, want %#x (full=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	// Re-inserting an already-attached layer after moving it out of order restores order.
+	host.Send(selAddSublayer, selLayer)
+	InsertSublayerOrdered(host, selLayer)
+	got = readOrder()
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("after reorder sublayers[%d] = %#x, want %#x (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}

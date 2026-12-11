@@ -13,9 +13,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -61,8 +63,6 @@ func MainFunc(run func() int) {
 	mainHeadless(run)
 }
 
-func init() { testhost.PostToTest = func(app any, fn func()) { app.(*App).postTest(fn) } }
-
 // onTarget reports whether `nsgo test -target` runs the tests.
 func onTarget() bool { return os.Getenv("NSGO_TEST_TARGET") != "" }
 
@@ -79,8 +79,9 @@ type target struct {
 	surface testhost.Surface
 	// source is the first native surface, which owns the engine's barrier.
 	source testhost.Surface
-	// owner is the target that follows all of this app's surfaces.
-	owner *target
+	// owner is the target that follows all of this app's surfaces; surfaceID is this surface's ID when owner != nil.
+	owner     *target
+	surfaceID uint32
 	// live is set for a running app's surface the automation follows (automation.go), whose model also drops the alerts the user answers.
 	live bool
 	// quiet reports whether the last settle came to quiet before settleWait.
@@ -111,6 +112,10 @@ type target struct {
 	answered map[core.Permission]bool
 	taken    map[takenRequest]func(driver.Event)
 	applying uint32
+	// popup is the surface whose batch showed the context menu last (applying), in whose window the platform shows it.
+	popup uint32
+	// frameRates keeps the last preferred frame rate range reported for each surface ID; mu guards it.
+	frameRates map[uint32]core.FrameRateRange
 }
 
 // takenRequest names a request a surface's batch carries: its surface's number and the request's.
@@ -122,6 +127,19 @@ func (t *target) root() *target {
 		return t.owner
 	}
 	return t
+}
+
+// traySurface returns the native surface that drives tray clicks for this app,
+// preferring the app's root surface where desktop backends host tray icons.
+func (t *target) traySurface() (testhost.TraySurface, bool) {
+	root := t.root()
+	if s, ok := root.source.(testhost.TraySurface); ok {
+		return s, true
+	}
+	if s, ok := root.surface.(testhost.TraySurface); ok {
+		return s, true
+	}
+	return nil, false
 }
 
 // syncAnswers reads from the model which permissions the test answers in the platform's place (App.Permissions), for take, on the test's goroutine.
@@ -152,7 +170,7 @@ func (t *target) syncAnswers() {
 func (t *target) take(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool {
 	p := core.PermissionNotifications
 	if it.Kind == driver.ItemPermission {
-		p = core.Permission(it.Permission.Name)
+		p = core.Permission(it.Permission().Name)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -207,8 +225,8 @@ func (t *target) observe(surface uint32, b *driver.MountBatch) {
 	}
 	if u.aside {
 		for _, it := range b.Items {
-			if it.Kind == driver.ItemOpenSurface && it.Surface != nil && it.Surface.Main {
-				t.main = it.Surface.ID
+			if it.Kind == driver.ItemOpenSurface && it.Surface() != nil && it.Surface().Main {
+				t.main = it.Surface().ID
 			}
 		}
 	} else {
@@ -224,7 +242,7 @@ func (t *target) observe(surface uint32, b *driver.MountBatch) {
 // destroys reports whether b is the last batch of an opened surface, which the engine sends as its tree goes.
 func destroys(b *driver.MountBatch) bool {
 	return slices.ContainsFunc(b.Items, func(it driver.MountItem) bool {
-		return it.Kind == driver.ItemWindow && it.Window != nil && it.Window.Action == driver.WindowDestroy
+		return it.Kind == driver.ItemWindow && it.Window() != nil && it.Window().Action == driver.WindowDestroy
 	})
 }
 
@@ -236,6 +254,13 @@ func (t *target) surfaceEvent(surface uint32, ev driver.Event) {
 		if !t.live {
 			return
 		}
+	case driver.EventTrayVisible:
+		t.mu.Lock()
+		if t.lost == "" {
+			t.updates = append(t.updates, targetUpdate{surface: surface, event: ev})
+		}
+		t.mu.Unlock()
+		return
 	default:
 		return
 	}
@@ -321,18 +346,18 @@ func (a *App) startTarget(view func(cx *core.Scope) core.Node, fn func(app *core
 	// The test's own graph shares the app's store, as another window
 	// would, for Storage.
 	a.root = core.NewRoot(core.RootOptions{
-		Post:  a.postTest,
+		Post:  a.PostTest,
 		Clock: a.Clock, Storage: a.store, Secrets: a.Secrets,
 	})
 	a.t.Cleanup(func() {
 		// A native context menu tracks outside the test's graph and its window stays open, so one left open would take the next test's first input. Cancel it before disposing the graph, even if its close event has not reached the model yet.
 		if t.surface != nil && a.popupID != 0 {
-			_ = t.surface.ChoosePopup(0)
+			_ = t.popupSurface().ChoosePopup(0)
 		}
 		t.releaseHeld()
 		a.root.Dispose()
 		t.releaseUpdates()
-		a.releaseDrawings()
+		a.releaseSurfaceDrawings()
 	})
 	a.seed()
 	a.anim = driver.NewAnimator(func(driver.Event) {})
@@ -373,7 +398,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	}
 	// The test sets PickImages after Start, so the answer reads it as each pick comes, on the test's goroutine; without one the user cancels, as headless.
 	pickImages := func(r driver.PickRequest, done func([]driver.PickedFile)) {
-		a.postTest(func() {
+		a.PostTest(func() {
 			var files []driver.PickedFile
 			if a.PickImages != nil {
 				files = a.PickImages(imagePick(r))
@@ -381,9 +406,28 @@ func (a *App) targetOptions(t *target) testhost.Options {
 			done(files)
 		})
 	}
+	pickFiles := func(r driver.FilesRequest, done func([]driver.File)) {
+		a.PostTest(func() {
+			var files []driver.File
+			if a.PickFiles != nil {
+				files = a.PickFiles(filePick(r))
+			}
+			done(files)
+		})
+	}
+	pickDirectories := func(r driver.DirectoriesRequest, done func([]driver.Directory)) {
+		a.PostTest(func() {
+			var dirs []driver.Directory
+			if a.PickDirectories != nil {
+				dirs = a.PickDirectories(directoryPick(r))
+			}
+			a.recordPersistedDirectories(r.Persist, dirs)
+			done(dirs)
+		})
+	}
 	// The test sets TakePhoto after Start, so the answer reads it as each request comes, on the test's goroutine; without one the user cancels, as headless.
 	takePhoto := func(r driver.PickRequest, done func(*driver.PickedFile, error)) {
-		a.postTest(func() {
+		a.PostTest(func() {
 			pick := imagePick(r)
 			a.Photos = append(a.Photos, pick)
 			if a.TakePhoto == nil {
@@ -396,7 +440,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	}
 	// ScanCode too, as TakePhoto.
 	scanCode := func(r driver.ScanRequest, done func(*driver.ScannedCode, error)) {
-		a.postTest(func() {
+		a.PostTest(func() {
 			var code *driver.ScannedCode
 			var err error
 			if a.ScanCode != nil {
@@ -408,17 +452,20 @@ func (a *App) targetOptions(t *target) testhost.Options {
 	return testhost.Options{
 		CheckCommits: !automationBuild && !a.measure,
 		Updater:      a.updater,
-		Environment:  testhost.EnvironmentPin{Full: a.env, VerticalBarEdge: a.verticalBarEdge, Locale: a.locale},
+		Environment:  a.environmentPin(),
 		Size:         size, Windows: t.windowed, Storage: a.store, Secrets: a.Secrets, Host: a.host, Clock: clock,
-		FPS:        os.Getenv("NSGO_TEST_FPS") != "",
-		Observe:    t.observe,
-		Event:      t.surfaceEvent,
-		PickImages: pickImages,
-		TakePhoto:  takePhoto,
-		ScanCode:   scanCode,
-		DiskSpace:  a.diskSpace,
-		UserDirs:   a.targetUserDirs(),
-		Answer:     t.take,
+		FPS:             os.Getenv("NSGO_TEST_FPS") != "",
+		Observe:         t.observe,
+		Event:           t.surfaceEvent,
+		FrameRate:       t.observeFrameRate,
+		PickImages:      pickImages,
+		PickFiles:       pickFiles,
+		PickDirectories: pickDirectories,
+		TakePhoto:       takePhoto,
+		ScanCode:        scanCode,
+		DiskSpace:       a.diskSpace,
+		UserDirs:        a.targetUserDirs(),
+		Answer:          t.take,
 		TransitionEnds: func(pending func() bool) {
 			t.mu.Lock()
 			t.transitionsEnding = pending
@@ -473,6 +520,10 @@ func (t *target) drain() bool {
 			}
 			continue
 		}
+		if u.event.Kind == driver.EventTrayVisible {
+			t.a.setTrayVisibleRecord(u.event.Count, u.event.Finished)
+			continue
+		}
 		a := t.a
 		if t.windowed {
 			s := a.surfaceModels[u.surface]
@@ -523,6 +574,9 @@ func (t *target) applySurface(u targetUpdate) {
 			a.apply(u.batch)
 		}
 		a.closeSurface(u.surface)
+		t.mu.Lock()
+		delete(t.frameRates, u.surface)
+		t.mu.Unlock()
 		if u.main {
 			t.mainClosed()
 		}
@@ -540,10 +594,30 @@ func (t *target) applySurface(u targetUpdate) {
 		return
 	}
 	if s.model.target == nil {
-		s.model.target = &target{a: s.model, owner: t, surface: t.windowSurface(u.surface)}
+		s.model.target = &target{a: s.model, owner: t, surfaceID: u.surface, surface: t.windowSurface(u.surface)}
 	}
 	a.applyAside(u.batch)
 	s.model.applySurface(u.batch)
+}
+
+func (t *target) observeFrameRate(surface uint32, rate core.FrameRateRange) {
+	t.mu.Lock()
+	if t.frameRates == nil {
+		t.frameRates = map[uint32]core.FrameRateRange{}
+	}
+	t.frameRates[surface] = rate
+	t.mu.Unlock()
+}
+
+func (t *target) preferredFrameRate() core.FrameRateRange {
+	root := t.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	id := t.surfaceID
+	if t.owner == nil && root.windowed {
+		id = root.main
+	}
+	return root.frameRates[id]
 }
 
 func (t *target) windowSurface(id uint32) testhost.Surface {
@@ -558,7 +632,7 @@ func (t *target) applyOwn(b *driver.MountBatch) {
 	aside := *b
 	aside.Items = slices.DeleteFunc(slices.Clone(b.Items), func(it driver.MountItem) bool {
 		if it.Kind == driver.ItemMenu {
-			t.ownMenu = it.Menu
+			t.ownMenu = it.Menu()
 			return true
 		}
 		return false
@@ -818,11 +892,24 @@ func (t *target) reveal(v *View) driver.Point {
 
 func (t *target) storage() core.Storage { return t.a.root.Storage() }
 
-// menu takes a menu step with the platform's own menus: a platform that
-// shows none skips the test.
-func (t *target) menu(step func(testhost.Surface) error) {
+// popupSurface is the surface whose window shows the context menu, a panel's or another window's as well as the main one's, or the one native steps act on when that window is gone.
+func (t *target) popupSurface() testhost.Surface {
+	if t.windowed {
+		if t.popup == 0 {
+			return t.source
+		}
+		if s := t.windowSurface(t.popup); s != nil {
+			return s
+		}
+	}
+	return t.surface
+}
+
+// menu takes a menu step on s with the platform's own menus: a platform
+// that shows none skips the test.
+func (t *target) menu(s testhost.Surface, step func(testhost.Surface) error) {
 	t.a.t.Helper()
-	if err := step(t.surface); errors.Is(err, testhost.ErrNoMenu) {
+	if err := step(s); errors.Is(err, testhost.ErrNoMenu) {
 		t.a.t.Skipf("nsgotest: %s: %v", t.a.stepName, err)
 	} else {
 		t.check(err)
@@ -890,8 +977,17 @@ func (t *target) advance(d time.Duration, run bool) {
 	t.settle()
 }
 
-func (t *target) setEnvironment(env driver.Environment) {
-	t.check(t.surface.SetEnvironment(env))
+func (a *App) environmentPin() testhost.EnvironmentPin {
+	return testhost.EnvironmentPin{
+		Full:                 a.env,
+		VerticalBarEdge:      a.verticalBarEdge,
+		InterfaceOrientation: a.interfaceOrientation,
+		Locale:               a.locale,
+	}
+}
+
+func (t *target) setEnvironment() {
+	t.check(t.surface.SetEnvironment(t.a.environmentPin()))
 	t.settle()
 }
 
@@ -1248,16 +1344,67 @@ func (a *App) Screenshot(name string) {
 	png, fallback := a.capturePNG()
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(name))
 	// The tool saves it: the app may run on a phone, or in a browser. A device's log keeps lines of a few kilobytes, so it goes in chunks, each with the PNG's length and CRC-32, which the tool checks the joined chunks against: a log that drops or cuts lines, as HarmonyOS's hilog does when it throttles an app, fails the test instead of saving a corrupt image.
-	data := base64.StdEncoding.EncodeToString(png)
 	sum := fmt.Sprintf("%d:%08x", len(png), crc32.ChecksumIEEE(png))
 	if fallback {
 		sum += ":fallback"
 	}
+	// A target whose console cannot carry the chunks, as an iPhone's or Android device's, has the tool copy the PNG from a file instead.
+	if dir := os.Getenv("NSGO_TEST_SCREENSHOT_DIR"); dir != "" {
+		file, err := writeScreenshotFile(dir, png)
+		if err == nil {
+			fmt.Printf("nsgo-screenshot ~%s 1/1 %s @%s\n", encoded, sum, file)
+			return
+		}
+		a.t.Logf("nsgotest: screenshot %q: %v; printing it instead", name, err)
+	}
+	data := base64.StdEncoding.EncodeToString(png)
 	const chunk = 3000
 	n := (len(data) + chunk - 1) / chunk
 	for i := range n {
 		fmt.Printf("nsgo-screenshot ~%s %d/%d %s %s\n", encoded, i+1, n, sum, data[i*chunk:min((i+1)*chunk, len(data))])
 	}
+}
+
+// screenshotFiles numbers the screenshot files a test process writes.
+var screenshotFiles atomic.Int64
+
+// writeScreenshotFile saves png under dir, a directory relative to the app's container root (the home directory on iOS and desktop, or the parent of NSGO_CACHE_DIR / NSGO_DATA_DIR on Android), and returns the file's path relative to it.
+func writeScreenshotFile(dir string, png []byte) (string, error) {
+	root, err := screenshotFileRoot()
+	if err != nil {
+		return "", err
+	}
+	return writeScreenshotFileAt(root, dir, png)
+}
+
+func writeScreenshotFileAt(root, dir string, png []byte) (string, error) {
+	file := filepath.Join(dir, fmt.Sprintf("shot-%d-%d.png", os.Getpid(), screenshotFiles.Add(1)))
+	path := filepath.Join(root, file)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, png, 0o644); err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(file), nil
+}
+
+// screenshotFileRoot returns the app's writable container root for NSGO_TEST_SCREENSHOT_DIR.
+func screenshotFileRoot() (string, error) {
+	return screenshotFileRootFor(runtime.GOOS, os.Getenv, os.UserHomeDir)
+}
+
+func screenshotFileRootFor(goos string, getenv func(string) string, userHomeDir func() (string, error)) (string, error) {
+	if goos == "android" {
+		// Go's os.UserHomeDir falls back to /sdcard on Android when HOME is unset, which scoped storage forbids apps from writing. The Android runtime passes NSGO_CACHE_DIR (<dataDir>/cache) and NSGO_DATA_DIR (<dataDir>/files), whose parent matches run-as's working directory.
+		if dir := getenv("NSGO_CACHE_DIR"); dir != "" {
+			return filepath.Dir(filepath.Clean(dir)), nil
+		}
+		if dir := getenv("NSGO_DATA_DIR"); dir != "" {
+			return filepath.Dir(filepath.Clean(dir)), nil
+		}
+	}
+	return userHomeDir()
 }
 
 // screenshotPNG settles and captures the app as the platform shows it.

@@ -674,3 +674,245 @@ struct P { s: f32, d: vec3f }
 		t.Errorf("center pixel = %v, want %v", got, want)
 	}
 }
+
+func TestD3D11DrawIndirect(t *testing.T) {
+	if !gpuAvailable() {
+		t.Skip("Direct3D 11 unavailable")
+	}
+	const src = `
+struct Out {
+	@builtin(position) pos: vec4<f32>,
+	@location(0) color: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>, @location(1) col: vec4<f32>, @builtin(instance_index) inst: u32) -> Out {
+	var out: Out;
+	let cx = -0.5 + f32(inst) * 1.0;
+	out.pos = vec4<f32>(pos.x + cx, pos.y, 0.0, 1.0);
+	out.color = col;
+	return out;
+}
+
+@fragment
+fn fs_main(in: Out) -> @location(0) vec4<f32> {
+	return in.color;
+}
+`
+	prog, err := wgsl.CompilePipeline(src)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+	const width, height = 16, 8
+	var events []*driver.GPUEvent
+	ctrl := newD3DGPUController(&d3d11NativeOps{}, func(ev *driver.GPUEvent) {
+		events = append(events, ev)
+	})
+	defer ctrl.Release()
+	ctrl.Configure(driver.GPUViewConfig{ColorFormat: driver.GPUFormatBGRA8Unorm, SampleCount: 1})
+	if !ctrl.MountOrResize(width, height) {
+		t.Fatalf("MountOrResize failed: %+v", events)
+	}
+
+	packU32 := func(vals ...uint32) []byte {
+		out := make([]byte, len(vals)*4)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint32(out[i*4:], v)
+		}
+		return out
+	}
+
+	verts := packF32(-0.4, -0.8, 0.4, -0.8, 0.4, 0.8, -0.4, -0.8, 0.4, 0.8, -0.4, 0.8)
+	idxVerts := packF32(-0.4, -0.8, 0.4, -0.8, 0.4, 0.8, -0.4, 0.8)
+	indices := packU16(1, 2, 3, 1, 3, 4) // baseVertex = -1 -> [0, 1, 2, 0, 2, 3]
+	colors := packF32(1, 0, 0, 1, 0, 1, 0, 1)
+	neg1 := int32(-1)
+	indData := packU32(6, 1, 0, 0, 6, 1, 0, uint32(neg1), 1)
+
+	drew := ctrl.Submit(driver.GPUFrame{
+		Generation: 1,
+		Ops: []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateBuffer, ID: 1, Buffer: &driver.GPUBufferDesc{Size: uint64(len(verts)), Usage: driver.GPUBufferVertex, Data: verts}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 2, Buffer: &driver.GPUBufferDesc{Size: uint64(len(idxVerts)), Usage: driver.GPUBufferVertex, Data: idxVerts}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 3, Buffer: &driver.GPUBufferDesc{Size: uint64(len(indices)), Usage: driver.GPUBufferIndex, Data: indices}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 4, Buffer: &driver.GPUBufferDesc{Size: uint64(len(colors)), Usage: driver.GPUBufferVertex, Data: colors}},
+			{Kind: driver.GPUOpCreateBuffer, ID: 5, Buffer: &driver.GPUBufferDesc{Size: uint64(len(indData)), Usage: driver.GPUBufferIndirect, Data: indData}},
+			{Kind: driver.GPUOpCreatePipeline, ID: 6, Pipeline: &driver.GPUPipelineDesc{
+				Vertex:   driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+				Fragment: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+				VertexBuffers: []driver.GPUVertexBufferLayout{
+					{Stride: 8, Attributes: []driver.GPUVertexAttribute{{Location: 0, Format: driver.GPUVertexFloat32x2}}},
+					{Stride: 16, StepMode: driver.GPUStepInstance, Attributes: []driver.GPUVertexAttribute{{Location: 1, Format: driver.GPUVertexFloat32x4}}},
+				},
+				Primitive: driver.GPUPrimitiveState{Topology: driver.GPUTopologyTriangleList},
+				Targets:   []driver.GPUColorTargetState{{Format: driver.GPUFormatBGRA8Unorm, WriteMask: driver.GPUColorWriteAll}},
+			}},
+			{Kind: driver.GPUOpReadTexture, ReadbackID: 7, ReadbackSurface: true},
+		},
+		Passes: []driver.GPUPass{{
+			ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}},
+			Commands: []driver.GPUCommand{
+				{Kind: driver.GPUCmdSetPipeline, ID: 6},
+				{Kind: driver.GPUCmdSetVertexBuffer, Slot: 0, ID: 1},
+				{Kind: driver.GPUCmdSetVertexBuffer, Slot: 1, ID: 4},
+				{Kind: driver.GPUCmdDrawIndirect, ID: 5, Offset: 0},
+				{Kind: driver.GPUCmdSetVertexBuffer, Slot: 0, ID: 2},
+				{Kind: driver.GPUCmdSetIndexBuffer, ID: 3, IndexFormat: driver.GPUIndexUint16},
+				{Kind: driver.GPUCmdDrawIndexedIndirect, ID: 5, Offset: 16},
+			},
+		}},
+		Present: true,
+	})
+	var pixels []byte
+	for _, ev := range events {
+		if ev.Kind == driver.GPUEventError || (ev.Kind == driver.GPUEventReadback && ev.Message != "") {
+			t.Fatalf("D3D11 error: %s", ev.Message)
+		}
+		if ev.Kind == driver.GPUEventReadback && ev.ReadbackID == 7 {
+			pixels = ev.Pixels
+		}
+	}
+	if !drew || len(pixels) != width*height*4 {
+		t.Fatalf("drew=%t, readback length=%d, want %d", drew, len(pixels), width*height*4)
+	}
+	left := (4*width + 4) * 4
+	right := (4*width + 12) * 4
+	if got := [4]byte(pixels[left : left+4]); got != [4]byte{255, 0, 0, 255} {
+		t.Errorf("D3D11 DrawIndirect left pixel = %v, want red", got)
+	}
+	if got := [4]byte(pixels[right : right+4]); got != [4]byte{0, 255, 0, 255} {
+		t.Errorf("D3D11 DrawIndexedIndirect right pixel = %v, want green", got)
+	}
+}
+
+func TestD3D11NativeTimestampQueries(t *testing.T) {
+	if !gpuAvailable() {
+		t.Skip("Direct3D 11 or D3DCompile unavailable")
+	}
+	const timingWGSL = `
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	let x = f32((vid & 1u) * 4u) - 1.0;
+	let y = f32(((vid >> 1u) & 1u) * 4u) - 1.0;
+	return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	var acc = pos.xy * 0.001;
+	for (var i = 0; i < 64; i = i + 1) {
+		acc = vec2<f32>(sin(acc.x + 0.1), cos(acc.y + 0.2));
+	}
+	return vec4<f32>(acc.x * 0.5 + 0.5, acc.y * 0.5 + 0.5, 0.25, 1.0);
+}
+`
+	prog, err := wgsl.CompilePipeline(timingWGSL)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+
+	var events []*driver.GPUEvent
+	ctrl := newD3DGPUController(&d3d11NativeOps{}, func(ev *driver.GPUEvent) { events = append(events, ev) })
+	defer ctrl.Release()
+	if !ctrl.MountOrResize(256, 256) {
+		t.Fatalf("MountOrResize failed: %+v", events)
+	}
+	var ready *driver.GPUEvent
+	for _, ev := range events {
+		if ev.Kind == driver.GPUEventDeviceReady {
+			ready = ev
+		}
+	}
+	if ready == nil || !ready.Features.TimestampQueries {
+		t.Skipf("D3D11 device does not report TimestampQueries: %+v", ready)
+	}
+
+	const (
+		pipeID  driver.GPUID = 1
+		queryID driver.GPUID = 42
+	)
+	// Warm up pipeline creation on frame 1 (untimed).
+	ctrl.Submit(driver.GPUFrame{
+		Generation: ready.Generation,
+		Ops: []driver.GPUResourceOp{{
+			Kind: driver.GPUOpCreatePipeline,
+			ID:   pipeID,
+			Pipeline: &driver.GPUPipelineDesc{
+				Label:     "timing-pipe",
+				Vertex:    driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+				Fragment:  driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+				Primitive: driver.GPUPrimitiveState{Topology: driver.GPUTopologyTriangleList},
+				Targets: []driver.GPUColorTargetState{{
+					Format: ready.SurfaceFormat,
+					Blend: &driver.GPUBlendState{
+						Color: driver.GPUBlendComponent{SrcFactor: driver.GPUBlendOne, DstFactor: driver.GPUBlendOne, Operation: driver.GPUBlendAdd},
+						Alpha: driver.GPUBlendComponent{SrcFactor: driver.GPUBlendOne, DstFactor: driver.GPUBlendOne, Operation: driver.GPUBlendAdd},
+					},
+					WriteMask: driver.GPUColorWriteAll,
+				}},
+			},
+		}},
+		Passes: []driver.GPUPass{{
+			ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}},
+			Commands: []driver.GPUCommand{
+				{Kind: driver.GPUCmdSetPipeline, ID: pipeID},
+				{Kind: driver.GPUCmdDraw, U0: 3},
+			},
+		}},
+	})
+	events = nil
+
+	heavyCmds := make([]driver.GPUCommand, 0, 201)
+	heavyCmds = append(heavyCmds, driver.GPUCommand{Kind: driver.GPUCmdSetPipeline, ID: pipeID})
+	for range 200 {
+		heavyCmds = append(heavyCmds, driver.GPUCommand{Kind: driver.GPUCmdDraw, U0: 3})
+	}
+	ctrl.Submit(driver.GPUFrame{
+		Generation: ready.Generation,
+		Passes: []driver.GPUPass{
+			{
+				TimingLabel:      "light-pass",
+				ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}},
+				Commands: []driver.GPUCommand{
+					{Kind: driver.GPUCmdSetPipeline, ID: pipeID},
+					{Kind: driver.GPUCmdDraw, U0: 3},
+				},
+			},
+			{
+				ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadLoad, StoreOp: driver.GPUStoreStore}},
+			},
+			{
+				TimingLabel:      "heavy-pass",
+				TimestampQueryID: queryID,
+				ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore}},
+				Commands:         heavyCmds,
+			},
+		},
+	})
+	ctrl.FlushTimings()
+
+	var got []driver.GPUPassTiming
+	for _, ev := range events {
+		if ev.Kind == driver.GPUEventError {
+			t.Fatalf("D3D11 error: %s", ev.Message)
+		}
+		if ev.Kind == driver.GPUEventPassTimings {
+			got = ev.PassTimings
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("PassTimings len = %d (%+v), want 2", len(got), got)
+	}
+	if got[0].Label != "light-pass" || got[0].PassIndex != 0 || got[0].QueryID != 0 {
+		t.Errorf("got[0] = %+v, want light-pass index 0 query 0", got[0])
+	}
+	if got[1].Label != "heavy-pass" || got[1].PassIndex != 2 || got[1].QueryID != queryID {
+		t.Errorf("got[1] = %+v, want heavy-pass index 2 query %d", got[1], queryID)
+	}
+	if got[0].Duration <= 0 {
+		t.Errorf("light-pass duration = %v, want > 0", got[0].Duration)
+	}
+	if got[1].Duration <= got[0].Duration {
+		t.Errorf("heavy-pass duration (%v) should exceed light-pass duration (%v)", got[1].Duration, got[0].Duration)
+	}
+}

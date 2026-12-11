@@ -12,7 +12,7 @@ type AlertAction struct {
 	TextFunc func() string
 	Variant  ButtonVariant
 	Color    func() core.Color
-	// Role is core.AlertCancel for the action Escape and back run before the alert closes with ReasonCancel, the first such action; core.AlertDestructive marks one that destroys, for TSX's role names. Variant and Color still choose its look.
+	// Role is core.AlertCancel for the action Escape and back run before the alert closes with ReasonCancel, the first such action; core.AlertDestructive marks one that destroys, for nsgo-tsx's role names. Variant and Color still choose its look.
 	Role core.AlertRole
 	// Default is the action Return chooses, the first such action: it takes the keyboard focus as the alert opens, and Return runs it while the focus is on no other action or field, then closes the alert with ReasonSelect.
 	Default bool
@@ -64,7 +64,7 @@ func (a AlertDialog) Render(cx *core.Scope) core.Node {
 			f()
 		}
 	}
-	var footer []core.Node
+	footer := make([]core.Node, 0, len(a.Actions))
 	var cancel, confirm func()
 	cancelSet, defaultSet := false, false
 	for _, action := range a.Actions {

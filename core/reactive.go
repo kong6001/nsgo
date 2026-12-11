@@ -110,12 +110,18 @@ type RootOptions struct {
 	NetworkWatcher interface {
 		WatchNetwork(changed func(Network)) (initial Network, stop func())
 	}
+	// EnvProbe resolves deferred environment capability groups on first read.
+	EnvProbe interface {
+		ProbeEnv(surface uint32, group uint32, env *Environment)
+	}
 	// ReadAsset reads a slash-separated resource path on a worker goroutine; nil where the host cannot read bundled files.
 	ReadAsset func(context.Context, string) ([]byte, error)
 	// Updater is the initial state of package updater, supplied by the platform.
 	Updater UpdaterState
 	// GameServices is a per-app game services backend (such as nsgotest's fake) for package gameservices; nil uses the platform backend.
 	GameServices GameServices
+	// Attest is a per-app device attestation backend (such as nsgotest's fake) for package attest; nil uses the platform backend.
+	Attest Attester
 	// Cloud is an optional per-app cloud storage backend for package cloud, used by nsgotest to isolate each test app's in-memory cloud store. Nil uses the platform backend.
 	Cloud CloudStore
 	// DataDir, CacheDir and LogsDir are the app's directories, "" where the target has none.
@@ -138,6 +144,8 @@ type RootOptions struct {
 	// Tray is set where the platform supports app-level tray icons without
 	// opening additional windows.
 	Tray bool
+	// AuthoredFontSizes uses the app's own font sizes as the baseline instead of scaling text by Environment.TypeScale (nsgo.UseAuthoredFontSizes).
+	AuthoredFontSizes bool
 }
 
 // NewRoot returns the root scope of a new graph.
@@ -146,8 +154,8 @@ func NewRoot(opts RootOptions) *Scope {
 		opts.Clock = SystemClock{}
 	}
 	rt := &runtime{graphOwner: newGraphOwner(opts.CheckCommits), post: opts.Post, clock: opts.Clock, report: opts.Report, checkCommits: opts.CheckCommits,
-		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, gameServices: opts.GameServices, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, userDir: opts.UserDir,
-		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher}
+		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, gameServices: opts.GameServices, attest: opts.Attest, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, userDir: opts.UserDir,
+		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, authoredFontSizes: opts.AuthoredFontSizes, networkWatcher: opts.NetworkWatcher, envProbe: opts.EnvProbe}
 	rt.root = &Scope{rt: rt}
 	if devtools.Enabled {
 		rt.dev = newDevState()
@@ -164,26 +172,29 @@ const maxRuns = 1_000_000
 type runtime struct {
 	graphOwner
 	causalState
-	workObserved   bool
-	activeWork     *workObserver
-	automation     automationToolRegistry
-	aborted        bool // fault recovery must never schedule another computation
-	checkCommits   bool
-	classCache     parseCache[classSource, *classList]
-	templates      parseCache[GridTracks, *gridTemplate]
-	reported       parseCache[string, bool]
-	styles         styleIntern
-	layoutStyles   layoutStyleIntern
-	viewStyles     parseCache[driver.ViewStyle, *driver.ViewStyle]
-	textFieldCache parseCache[textFields, *textFields]
-	tokenSets      uint64 // the host token sets given so far, which number them
+	workObserved      bool
+	activeWork        *workObserver
+	automation        automationToolRegistry
+	aborted           bool // fault recovery must never schedule another computation
+	checkCommits      bool
+	authoredFontSizes bool
+	classCache        parseCache[classSource, *classList]
+	templates         parseCache[GridTracks, *gridTemplate]
+	reported          parseCache[string, bool]
+	styles            styleIntern
+	layoutStyles      layoutStyleIntern
+	viewStyles        parseCache[driver.ViewStyle, *driver.ViewStyle]
+	textFieldCache    parseCache[textFields, *textFields]
+	iconDrawings      parseCache[iconDrawingKey, *driver.Drawing]
+	tokenSets         uint64 // the host token sets given so far, which number them
 
-	owner    *Scope       // the owner of what running code creates
-	observer *computation // the computation reads subscribe
-	batch    int
-	flushing bool
-	render   []*computation
-	user     []*computation
+	owner      *Scope       // the owner of what running code creates
+	observer   *computation // the computation reads subscribe
+	batch      int
+	flushing   bool
+	committing bool
+	render     []*computation
+	user       []*computation
 	// renderAt and userAt are the next in each queue flush runs.
 	renderAt, userAt int
 	runs             int
@@ -203,11 +214,13 @@ type runtime struct {
 	env                 *Env
 	tree                *Tree
 	root                *Scope
+	appScope            *Scope // the scope AppRoot ran in, which owns the main window and further scenes
 	store               *Store
 	storage             *storageWatch
 	secrets             driver.SecretStore
 	readAsset           func(context.Context, string) ([]byte, error)
 	gameServices        driver.GameServices
+	attest              driver.Attester
 	cloud               CloudStore
 	dataDir             string
 	cacheDir            string
@@ -215,10 +228,13 @@ type runtime struct {
 	userDir             func(StandardDir) string
 	host                *hostApp
 	networkWatcher      driver.NetworkWatcher
+	envProbe            driver.EnvProbe
 	updater             *Signal[UpdaterState]
 	// restricted says an owner was given an Access (ProvideAccess), so
-	// requests look for one.
+	// requests look for one, and access hooks check services and sources against it.
 	restricted bool
+	gate       func(cx *Scope, kind service, resource string) error
+	access     *accessHooks
 	// storageScoped says an owner was given a partition (ProvideStorage), and secretsScoped one of the secrets (ProvideSecrets).
 	storageScoped bool
 	secretsScoped bool
@@ -253,6 +269,9 @@ type runtime struct {
 	// keeps those pressed before any did.
 	notificationPresses []*notificationPressHandler
 	pressesPending      []string
+	// notificationActions hear notifications' actions chosen, and actionsPending keeps those chosen before any did.
+	notificationActions []*notificationActionHandler
+	actionsPending      []NotificationResponse
 	// purchaseUpdates hear transactions the store updates, and updatesPending keeps those updated before any did.
 	purchaseUpdates []*purchaseUpdateHandler
 	updatesPending  []Transaction
@@ -284,8 +303,9 @@ type runtime struct {
 	mainFrame     WindowFrame
 	mainView      *Signal[func(cx *Scope) Node]
 	// rootView is what the first tree mounted, which a platform's further scenes show when the app set no main view (openScene).
-	rootView func(cx *Scope) Node
-	reopens  []*reopenHandler
+	rootView        func(cx *Scope) Node
+	reopens         []*reopenHandler
+	memoryPressures []*memoryPressureHandler
 	// opens hear the files the system opens with the app, and links the app's own links (desktop.OnOpenLinks).
 	opens, links openQueue[string]
 	address      *appAddress
@@ -293,13 +313,18 @@ type runtime struct {
 	// authLinks claim the private redirect URIs whose callbacks arrive as open links, including sessions started in an opened surface.
 	authLinks map[string]*authSession
 	// dock is the app icon's menu, the one a surface set last.
-	dock     dockMenu
-	trays    map[uint32]*Tray
-	trayID   uint32
-	hotKeys  []*hotKey
-	hotKeyID uint32
+	dock   dockMenu
+	trays  map[uint32]*Tray
+	trayID uint32
+	// clickingTray is the tray icon whose primary click is running now, so panels shown during the same event carry its blur guard.
+	clickingTray uint32
+	hotKeys      []*hotKey
+	hotKeyID     uint32
 	// takesHotKeys is RootOptions.HotKeys.
 	takesHotKeys bool
+	// pointerWatchers hear global pointer events across other apps (Scope.WatchPointer).
+	pointerWatchers []*pointerWatcher
+	pointerWatchOn  bool
 	// theme is DefaultTheme's, made on first use; subtreeAppearance
 	// whether any scope has forced one.
 	theme             *Theme
@@ -372,7 +397,7 @@ func (cx *Scope) Dispose() {
 	cx.disposeOwned()
 	rt.endDisposal(disp)
 	cx.disposed.Store(true)
-	if rt.dev != nil {
+	if devtools.Available && rt.dev != nil {
 		rt.dev.forget(cx)
 	}
 	if cx == rt.root {
@@ -380,7 +405,11 @@ func (cx *Scope) Dispose() {
 	}
 	if cx.comp != nil {
 		cx.comp.unlink()
+		cx.comp.clearOnDispose()
 	}
+	cx.catch = nil
+	cx.work = nil
+	cx.park = nil
 	if p := cx.parent; p != nil {
 		if cx.prev != nil {
 			cx.prev.next = cx.next
@@ -452,11 +481,24 @@ func (cx *Scope) disposeDetached() {
 	cx.disposeOwned()
 	cx.rt.endDisposal(disp)
 	cx.disposed.Store(true)
-	if cx.rt != nil && cx.rt.dev != nil {
+	if devtools.Available && cx.rt != nil && cx.rt.dev != nil {
 		cx.rt.dev.forget(cx)
 	}
 	if cx.comp != nil {
 		cx.comp.unlink()
+		cx.comp.clearOnDispose()
+	}
+	cx.catch = nil
+	cx.work = nil
+	cx.park = nil
+}
+
+func (c *computation) clearOnDispose() {
+	c.effect = nil
+	c.fn = nil
+	c.sources = nil
+	if c.subs != nil && len(c.subs.list) == 0 {
+		c.subs.list = nil
 	}
 }
 
@@ -648,8 +690,8 @@ func (cx *Scope) Untrack(fn func()) {
 
 // PauseTracking stops subscribing the running computation to what is
 // read until resume is called: for code that runs within a computation
-// without belonging to it, as a promise's continuation the tsx package's
-// VM runs as a JS call returns.
+// without belonging to it, as a promise's continuation a script runtime
+// runs as a call into it returns.
 func (cx *Scope) PauseTracking() (resume func()) {
 	cx.rt.check()
 	rt := cx.rt
@@ -790,7 +832,13 @@ func (k *Key[T]) Provide(cx *Scope, v T) {
 	o.values[k] = v
 }
 
-// Use returns the value the nearest owner provides, or the default.
+// Use looks up the nearest provided value starting at the running owner in
+// cx's graph, or at cx if no owner is running. It returns the default if
+// neither that owner nor an ancestor provides the key.
+//
+// To look up from cx even under another owner, call Use inside [Scope.Run]
+// on cx. Run is untracked; if the key holds a signal, read the signal after
+// Run returns to track it in the caller.
 func (k *Key[T]) Use(cx *Scope) T {
 	for s := cx.current(); s != nil; s = s.parent {
 		if v, ok := s.values[k]; ok {
@@ -842,7 +890,7 @@ func newComputation(owner *Scope, kind compKind, fn func() bool) *computation {
 	c := &computation{fn: fn, kind: kind}
 	c.comp = c
 	owner.adopt(&c.Scope)
-	if c.rt.dev != nil {
+	if devtools.Available && c.rt.dev != nil {
 		c.rt.dev.computation(c)
 	}
 	c.rt.noteNewComputation(c)
@@ -947,7 +995,7 @@ func (c *computation) run() {
 		c.rt.noteRun(c.kind)
 	}
 	var began time.Time
-	if c.rt.dev != nil {
+	if devtools.Available && c.rt.dev != nil {
 		began = time.Now()
 	}
 	rt := c.rt
@@ -982,7 +1030,7 @@ func (c *computation) run() {
 		end = nil
 	}
 	// Its own time: what its writes run next, in maybeFlush, is theirs.
-	if rt.dev != nil {
+	if devtools.Available && rt.dev != nil {
 		rt.dev.ran(c, time.Since(began))
 	}
 	rt.endCompRun(c, runTok)
@@ -1152,7 +1200,7 @@ type Signal[T any] struct {
 func NewSignal[T comparable](cx *Scope, v T) *Signal[T] {
 	cx.rt.check()
 	s := &Signal[T]{rt: cx.rt, value: v, equal: func(a, b T) bool { return a == b }}
-	if cx.rt.dev != nil {
+	if devtools.Available && cx.rt.dev != nil {
 		devSignal(cx.devOwner(), s)
 	}
 	return s
@@ -1163,7 +1211,7 @@ func NewSignal[T comparable](cx *Scope, v T) *Signal[T] {
 func NewSignalFunc[T any](cx *Scope, v T, equal func(a, b T) bool) *Signal[T] {
 	cx.rt.check()
 	s := &Signal[T]{rt: cx.rt, value: v, equal: equal}
-	if cx.rt.dev != nil {
+	if devtools.Available && cx.rt.dev != nil {
 		devSignal(cx.devOwner(), s)
 	}
 	return s
@@ -1178,9 +1226,17 @@ func (s *Signal[T]) Get() T {
 // GetUntracked returns the value without subscribing.
 func (s *Signal[T]) GetUntracked() T { return s.value }
 
+// seed sets the initial value before the signal has any subscribers, without
+// recording a reactive write or scheduling a flush.
+func (s *Signal[T]) seed(v T) { s.value = v }
+
 // Set stores v and schedules the computations that read the signal.
 func (s *Signal[T]) Set(v T) {
 	s.rt.check()
+	s.set(v)
+}
+
+func (s *Signal[T]) set(v T) {
 	if s.equal != nil && s.equal(s.value, v) {
 		return
 	}
@@ -1200,7 +1256,7 @@ func (s *Signal[T]) Set(v T) {
 }
 
 // Update sets the value fn returns for the current one.
-func (s *Signal[T]) Update(fn func(T) T) { s.rt.check(); s.Set(fn(s.value)) }
+func (s *Signal[T]) Update(fn func(T) T) { s.rt.check(); s.set(fn(s.value)) }
 
 func (s *Signal[T]) readers() *subscribers { return &s.subs }
 func (s *Signal[T]) refresh()              {}
@@ -1238,8 +1294,10 @@ func newMemo[T any](cx *Scope, fn func() T, equal func(a, b T) bool) *Memo[T] {
 		return true
 	})
 	m.c.subs = &subscribers{}
-	if d := m.c.rt.dev; d != nil {
-		d.memo(m.c, func() string { return fmt.Sprint(any(m.value)) })
+	if devtools.Available {
+		if d := m.c.rt.dev; d != nil {
+			d.memo(m.c, func() string { return fmt.Sprint(any(m.value)) })
+		}
 	}
 	m.c.run()
 	return m

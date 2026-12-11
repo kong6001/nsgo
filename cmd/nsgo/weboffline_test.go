@@ -1,19 +1,23 @@
 package main
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
 // TestWebOfflineRelease exercises packaged apps with HTTP caching disabled.
@@ -35,7 +39,7 @@ func TestWebOfflineRelease(t *testing.T) {
 	}
 	appDir := t.TempDir()
 	writeFiles(t, appDir, map[string]string{
-		"go.mod":    "module example.com/offline\n\ngo 1.27.4\n\nrequire github.com/nsgo-dev/nsgo v0.0.0\n\nreplace github.com/nsgo-dev/nsgo => " + root + "\n",
+		"go.mod":    "module example.com/offline\n\ngo 1.27.5\n\nrequire github.com/nsgo-dev/nsgo v0.0.0\n\nreplace github.com/nsgo-dev/nsgo => " + root + "\n",
 		"go.sum":    string(sum),
 		"nsgo.yaml": "name: Example\nid: com.example.offline\nweb:\n  offline: true\n",
 		"main.go": `package main
@@ -57,15 +61,12 @@ func main() {
 }
 `,
 	})
+	const payloadSize = 20 << 20
 	payload, err := os.Create(filepath.Join(appDir, "payload.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := payload.WriteString("!"); err != nil {
-		payload.Close()
-		t.Fatal(err)
-	}
-	if err := payload.Truncate(20 << 20); err != nil {
+	if _, err := payload.Write(bytes.Repeat([]byte("!"), payloadSize)); err != nil {
 		payload.Close()
 		t.Fatal(err)
 	}
@@ -99,7 +100,7 @@ func main() {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Size() < 30<<20 {
+		if info.Size() < payloadSize {
 			t.Fatalf("test module is only %d bytes", info.Size())
 		}
 		return dir, app
@@ -109,7 +110,7 @@ func main() {
 	if oldApp.Wasm == newApp.Wasm {
 		t.Fatal("both releases use the same module")
 	}
-	p.Web.Offline = false
+	p.Web.Offline = projectcfg.WebOfflineConfig{}
 	plainDir, plainApp := build("2.0.0", "new-generation")
 	if plainApp.Wasm != newApp.Wasm || plainApp.Loader != newApp.Loader {
 		t.Fatal("enabling offline delivery changed the app module or loader")
@@ -130,6 +131,10 @@ func main() {
 	var oldDownloads atomic.Int64
 	oldFiles := http.StripPrefix("/game/", http.FileServer(http.Dir(oldDir)))
 	newFiles := http.StripPrefix("/game/", http.FileServer(http.Dir(newDir)))
+	oldModule := oldApp.WasmGzip
+	if oldModule == "" {
+		oldModule = oldApp.Wasm
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if disconnected.Load() {
 			conn, _, err := http.NewResponseController(w).Hijack()
@@ -149,7 +154,7 @@ func main() {
 			newFiles.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == "/game/"+oldApp.Wasm {
+		if r.URL.Path == "/game/"+oldModule {
 			oldDownloads.Add(1)
 		}
 		oldFiles.ServeHTTP(w, r)
@@ -231,6 +236,9 @@ func main() {
 		t.Fatalf("expected one installed offline cache, got %q", initialCache)
 	}
 	downloads := oldDownloads.Load()
+	if downloads == 0 {
+		t.Fatalf("first visit never downloaded %s", oldModule)
+	}
 	returning, returningID := open("/game/index.html?second=1")
 	wait(returning, `document.body?.innerText`, "Release 1.0.0!")
 	if got := oldDownloads.Load(); got != downloads {
@@ -266,46 +274,265 @@ func main() {
 	wait(offline, rangeRead, "206 gene")
 }
 
-// TestWebOfflineTSX launches examples/tsx offline: the realm's scripts and the chunk its import() names load in a frame the service worker controls, which an about:blank frame is not in Chrome.
-func TestWebOfflineTSX(t *testing.T) {
+func parseOfflineWorkerManifest(t *testing.T, source string) (version string, precache, runtime []offlineFile) {
+	t.Helper()
+	vMatch := regexp.MustCompile(`(?m)^const version = "([^"]+)";$`).FindStringSubmatch(source)
+	if vMatch == nil {
+		t.Fatalf("missing version in %s", offlineWorkerName)
+	}
+	fMatch := regexp.MustCompile(`(?m)^const files = (\[.*\]);$`).FindStringSubmatch(source)
+	if fMatch == nil {
+		t.Fatalf("missing files in %s", offlineWorkerName)
+	}
+	rMatch := regexp.MustCompile(`(?m)^const runtime = (\[.*\]);$`).FindStringSubmatch(source)
+	if rMatch == nil {
+		t.Fatalf("missing runtime in %s", offlineWorkerName)
+	}
+	if err := json.Unmarshal([]byte(fMatch[1]), &precache); err != nil {
+		t.Fatalf("unmarshal files: %v", err)
+	}
+	if err := json.Unmarshal([]byte(rMatch[1]), &runtime); err != nil {
+		t.Fatalf("unmarshal runtime: %v", err)
+	}
+	return vMatch[1], precache, runtime
+}
+
+func offlineFileURLs(list []offlineFile) []string {
+	urls := make([]string, len(list))
+	for i, f := range list {
+		urls[i] = f.URL
+	}
+	return urls
+}
+
+func TestWriteOfflineWorkerSplit(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"index.html":       "<!doctype html>",
+		"app.wasm":         "wasm-bytes",
+		"level1/map.json":  `{"level":1}`,
+		"level2/map.json":  `{"level":2}`,
+		"level2/music.bin": "0123456789",
+	})
+	if err := writeOfflineWorker(dir,
+		[]string{"index.html", "app.wasm", "level1/map.json", "app.wasm"},
+		[]string{"level2/map.json", "level1/map.json", "level2/music.bin"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, offlineWorkerName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, precache, runtime := parseOfflineWorkerManifest(t, string(raw))
+	if want := []string{"./app.wasm", "./index.html", "./level1/map.json"}; !slices.Equal(offlineFileURLs(precache), want) {
+		t.Fatalf("files = %v, want %v", offlineFileURLs(precache), want)
+	}
+	if want := []string{"./level2/map.json", "./level2/music.bin"}; !slices.Equal(offlineFileURLs(runtime), want) {
+		t.Fatalf("runtime = %v, want %v", offlineFileURLs(runtime), want)
+	}
+	for _, f := range append(slices.Clone(precache), runtime...) {
+		if !strings.HasPrefix(f.Integrity, "sha256-") {
+			t.Errorf("file %s missing sha256 integrity: %q", f.URL, f.Integrity)
+		}
+	}
+
+	// Changing runtime assets must change the worker version hash.
+	if err := writeOfflineWorker(dir,
+		[]string{"index.html", "app.wasm", "level1/map.json"},
+		[]string{"level2/map.json"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := os.ReadFile(filepath.Join(dir, offlineWorkerName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2, _, _ := parseOfflineWorkerManifest(t, string(raw2))
+	if v1 == v2 {
+		t.Fatalf("version did not change when runtime list changed (%s)", v1)
+	}
+}
+
+func TestWebOfflinePrecacheManifest(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+
+	build := func(offlineYAML string) (webApp, []string, []string) {
+		t.Helper()
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"go.mod":                    "module example.com/precache\n\ngo 1.27.5\n",
+			"main.go":                   "package main\n\nfunc main() {}\n",
+			"nsgo.yaml":                 "name: Precache\nweb:\n  offline:\n" + offlineYAML,
+			"resources/level1/map.json": `{"level":1}`,
+			"resources/level1/sub/a.go": "level1-sub",
+			"resources/level2/map.json": `{"level":2}`,
+			"resources/level2/bgm.bin":  "0123456789",
+		})
+		if offlineYAML == "true\n" {
+			writeFiles(t, dir, map[string]string{
+				"nsgo.yaml": "name: Precache\nweb:\n  offline: true\n",
+			})
+		}
+		p, err := load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := t.TempDir()
+		if err := buildWeb(t.Context(), p, out, false); err != nil {
+			t.Fatal(err)
+		}
+		var app webApp
+		data, err := os.ReadFile(filepath.Join(out, "nsgo.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &app); err != nil {
+			t.Fatal(err)
+		}
+		sw, err := os.ReadFile(filepath.Join(out, offlineWorkerName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, precache, runtime := parseOfflineWorkerManifest(t, string(sw))
+		return app, offlineFileURLs(precache), offlineFileURLs(runtime)
+	}
+
+	t.Run("offline true caches everything", func(t *testing.T) {
+		app, precache, runtime := build("true\n")
+		if len(runtime) != 0 {
+			t.Fatalf("offline: true put %v in runtime, want empty", runtime)
+		}
+		for rel, hashed := range app.Resources {
+			if !slices.Contains(precache, "./"+hashed) {
+				t.Errorf("offline: true omitted resource %s (%s) from precache", rel, hashed)
+			}
+		}
+	})
+
+	t.Run("precache glob splits level1 and level2", func(t *testing.T) {
+		app, precache, runtime := build("    precache: [resources/level1/**]\n    runtime: cache-first\n")
+		wasmCore := app.WasmGzip
+		if wasmCore == "" {
+			wasmCore = app.Wasm
+		}
+		for _, core := range []string{"./index.html", "./" + wasmCore, "./" + app.Loader, "./" + app.Exec} {
+			if !slices.Contains(precache, core) {
+				t.Errorf("core file %s missing from precache %v", core, precache)
+			}
+		}
+		for _, rel := range []string{"level1/map.json", "level1/sub/a.go"} {
+			url := "./" + app.Resources[rel]
+			if !slices.Contains(precache, url) || slices.Contains(runtime, url) {
+				t.Errorf("level1 resource %s (%s) not solely in precache (precache=%v runtime=%v)", rel, url, precache, runtime)
+			}
+		}
+		for _, rel := range []string{"level2/map.json", "level2/bgm.bin"} {
+			url := "./" + app.Resources[rel]
+			if slices.Contains(precache, url) || !slices.Contains(runtime, url) {
+				t.Errorf("level2 resource %s (%s) not solely in runtime (precache=%v runtime=%v)", rel, url, precache, runtime)
+			}
+		}
+	})
+}
+
+// TestWebOfflinePrecacheAndRuntimeCache verifies that with
+// precache: ["resources/level1/**"], a first visit downloads only precached
+// files plus the module and loader, and visiting level 2 online caches it so
+// level 2 loads offline (including Range requests).
+func TestWebOfflinePrecacheAndRuntimeCache(t *testing.T) {
 	if testing.Short() {
-		t.Skip("builds an app for the web")
+		t.Skip("builds a web release and runs a headless browser")
 	}
 	if _, err := findBrowser(); err != nil {
 		t.Skip(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
-	p, err := load("../../examples/tsx")
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	appDir := t.TempDir()
+	writeFiles(t, appDir, map[string]string{
+		"go.mod": "module example.com/offlineprecache\n\ngo 1.27.5\n\nrequire github.com/nsgo-dev/nsgo v0.0.0\n\nreplace github.com/nsgo-dev/nsgo => " + root + "\n",
+		"go.sum": string(sum),
+		"nsgo.yaml": `name: Precache Game
+id: com.example.offlineprecache
+web:
+  offline:
+    precache:
+      - resources/level1/**
+    runtime: cache-first
+`,
+		"resources/level1/data.txt":  "level-1-content",
+		"resources/level2/data.txt":  "level-2-content",
+		"resources/level2/music.bin": "0123456789",
+		"resources/level3/data.txt":  "level-3-content",
+		"main.go": `package main
+
+import (
+	"github.com/nsgo-dev/nsgo"
+	"github.com/nsgo-dev/nsgo/core"
+)
+
+func main() {
+	nsgo.Run(func(*core.Scope) core.Node {
+		return core.Text{Content: "Precache ready"}
+	})
+}
+`,
+	})
+	t.Setenv("GOFLAGS", "-mod=mod")
+	t.Setenv("GOWORK", "off")
+	p, err := load(appDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.Release = true
-	p.Web.Offline = true
-	dir := t.TempDir()
-	if err := buildWeb(ctx, p, dir, false); err != nil {
+	siteDir := t.TempDir()
+	if err := buildWeb(t.Context(), p, siteDir, false); err != nil {
 		t.Fatal(err)
 	}
-	files := http.FileServer(http.Dir(dir))
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var app webApp
+	data, err := os.ReadFile(filepath.Join(siteDir, "nsgo.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &app); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	hits := map[string]int{}
+	files := http.StripPrefix("/game/", http.FileServer(http.Dir(siteDir)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits[r.URL.Path]++
+		mu.Unlock()
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Security-Policy", strictPolicy)
 		files.ServeHTTP(w, r)
-	})}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	}))
+	defer server.Close()
+	hitCount := func(path string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return hits[path]
+	}
+
+	browser, err := startBrowser(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
-	go srv.Serve(ln)
-	b, err := startBrowser(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.close()
-	open := func() *webPage {
+	defer browser.close()
+
+	open := func(path string) (*webPage, string) {
 		t.Helper()
-		raw, err := b.call("", "Target.createTarget", map[string]any{"url": fmt.Sprintf("http://%s/index.html", ln.Addr())})
+		raw, err := browser.call("", "Target.createTarget", map[string]any{"url": "about:blank"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -313,7 +540,7 @@ func TestWebOfflineTSX(t *testing.T) {
 		if err := json.Unmarshal(raw, &target); err != nil {
 			t.Fatal(err)
 		}
-		raw, err = b.call("", "Target.attachToTarget", map[string]any{"targetId": target.TargetID, "flatten": true})
+		raw, err = browser.call("", "Target.attachToTarget", map[string]any{"targetId": target.TargetID, "flatten": true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -321,40 +548,77 @@ func TestWebOfflineTSX(t *testing.T) {
 		if err := json.Unmarshal(raw, &attached); err != nil {
 			t.Fatal(err)
 		}
-		return &webPage{b: b, session: attached.SessionID}
+		pg := &webPage{b: browser, session: attached.SessionID}
+		if _, err := pg.call("Page.navigate", map[string]any{"url": server.URL + path}); err != nil {
+			t.Fatal(err)
+		}
+		return pg, target.TargetID
 	}
-	eval := func(pg *webPage, expr string) any {
+	eval := func(pg *webPage, expression string) any {
 		t.Helper()
-		raw, err := pg.call("Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true})
+		raw, err := pg.call("Runtime.evaluate", map[string]any{"expression": expression, "returnByValue": true, "awaitPromise": true})
 		if err != nil {
 			t.Fatal(err)
 		}
-		var res struct{ Result struct{ Value any } }
-		if err := json.Unmarshal(raw, &res); err != nil {
+		var result struct{ Result struct{ Value any } }
+		if err := json.Unmarshal(raw, &result); err != nil {
 			t.Fatal(err)
 		}
-		return res.Result.Value
+		return result.Result.Value
 	}
-	wait := func(pg *webPage, expr string) {
+	wait := func(pg *webPage, expression string, want any) {
 		t.Helper()
-		for deadline := time.Now().Add(60 * time.Second); eval(pg, expr) != true; time.Sleep(100 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s never held; the page shows %q", expr, eval(pg, "document.body?.innerText"))
+		deadline := time.Now().Add(25 * time.Second)
+		for {
+			if got := eval(pg, expression); got == want {
+				return
+			} else if time.Now().After(deadline) {
+				t.Fatalf("%s = %v, want %v", expression, got, want)
 			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	// The app's heading, and the card of the chunk its import() names.
-	shows := func(pg *webPage) {
-		t.Helper()
-		for _, text := range []string{"Today", "A 25 minute session"} {
-			wait(pg, fmt.Sprintf("Boolean(document.body?.innerText.includes(%q))", text))
-		}
+
+	resPath := func(rel string) string {
+		return (&url.URL{Path: "/game/" + app.Resources[rel]}).EscapedPath()
 	}
-	online := open()
-	shows(online)
-	wait(online, "Boolean(navigator.serviceWorker.controller)")
-	srv.Close()
-	offline := open()
-	shows(offline)
-	wait(offline, `Boolean(document.querySelector("iframe").contentWindow.navigator.serviceWorker.controller)`)
+	level1URL := resPath("level1/data.txt")
+	level2URL := resPath("level2/data.txt")
+	level2MusicURL := resPath("level2/music.bin")
+	level3URL := resPath("level3/data.txt")
+
+	pg, pgID := open("/game/")
+	wait(pg, `document.body?.innerText`, "Precache ready")
+	wait(pg, `Boolean(navigator.serviceWorker.controller)`, true)
+
+	// First visit downloads precached level1 assets, and NOT level2 or level3.
+	if hitCount(level1URL) == 0 {
+		t.Fatalf("first visit did not precache %s", level1URL)
+	}
+	if hitCount(level2URL) != 0 || hitCount(level2MusicURL) != 0 || hitCount(level3URL) != 0 {
+		t.Fatalf("first visit downloaded non-precached resources: level2=%d music=%d level3=%d",
+			hitCount(level2URL), hitCount(level2MusicURL), hitCount(level3URL))
+	}
+
+	// Visit level 2 online (both normal fetch and a Range request on audio/binary).
+	wait(pg, fmt.Sprintf(`fetch(%q).then(r => r.text())`, level2URL), "level-2-content")
+	wait(pg, fmt.Sprintf(`fetch(%q, { headers: { Range: "bytes=2-5" } }).then(async r => r.status + " " + await r.text())`, level2MusicURL), "206 2345")
+	if hitCount(level2URL) != 1 || hitCount(level2MusicURL) != 1 {
+		t.Fatalf("expected one network fetch per visited level2 asset, got level2=%d music=%d",
+			hitCount(level2URL), hitCount(level2MusicURL))
+	}
+	if _, err := browser.call("", "Target.closeTarget", map[string]any{"targetId": pgID}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Go offline: level 1 (precached) and level 2 (visited online) must load;
+	// level 3 (never visited) must fail.
+	server.Close()
+	offlinePg, _ := open("/game/index.html?offline=1")
+	wait(offlinePg, `document.body?.innerText`, "Precache ready")
+	wait(offlinePg, fmt.Sprintf(`fetch(%q).then(r => r.text())`, level1URL), "level-1-content")
+	wait(offlinePg, fmt.Sprintf(`fetch(%q).then(r => r.text())`, level2URL), "level-2-content")
+	wait(offlinePg, fmt.Sprintf(`fetch(%q).then(r => r.text())`, level2MusicURL), "0123456789")
+	wait(offlinePg, fmt.Sprintf(`fetch(%q, { headers: { Range: "bytes=4-7" } }).then(async r => r.status + " " + await r.text())`, level2MusicURL), "206 4567")
+	wait(offlinePg, fmt.Sprintf(`fetch(%q).then(() => "loaded", () => "failed")`, level3URL), "failed")
 }

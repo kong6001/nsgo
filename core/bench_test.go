@@ -2,6 +2,8 @@ package core
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"testing"
 	"time"
 
@@ -207,4 +209,248 @@ func BenchmarkListScroll(b *testing.B) {
 		}
 		tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: list.id, Point: Point{Y: y}})
 	})
+}
+
+// BenchmarkHoverToggle compares toggling visual-only hover state on a 100-card grid:
+// Signal+StyleFunc (Go commit), declarative Hover (Go commit), and main-thread InteractionLook.Apply.
+func BenchmarkHoverToggle(b *testing.B) {
+	const cardCount = 100
+	restBg := RGB(0xffffff)
+	hoverBg := RGB(0xf3f4f6)
+	restBorder := RGB(0xe5e7eb)
+	hoverBorder := RGB(0x2563eb)
+
+	b.Run("SignalStyleFunc", func(b *testing.B) {
+		var hovered *Signal[int]
+		tree := benchTree(b, Size{Width: 1000, Height: 1200}, func(cx *Scope) Node {
+			hovered = NewSignal(cx, -1)
+			cards := make([]Node, cardCount)
+			for i := range cards {
+				idx := i
+				cards[i] = View{
+					StyleFunc: func() Style {
+						bg, border := restBg, restBorder
+						if hovered.Get() == idx {
+							bg, border = hoverBg, hoverBorder
+						}
+						return Style{Width: Pt(180), Height: Pt(120), CornerRadius: 12, BorderWidth: 1, Background: bg, BorderColor: border}
+					},
+					Children: []Node{Text{Content: fmt.Sprintf("Card %d", idx)}},
+				}
+			}
+			return View{Style: Style{Direction: Row, Wrap: Wrap, Gap: 12}, Children: cards}
+		})
+		commitEach(b, tree, func(i int) {
+			hovered.Set(i % cardCount)
+		})
+	})
+
+	b.Run("DeclarativeGoCommit", func(b *testing.B) {
+		var refs [cardCount]Ref
+		tree := benchTree(b, Size{Width: 1000, Height: 1200}, func(cx *Scope) Node {
+			cards := make([]Node, cardCount)
+			for i := range cards {
+				cards[i] = View{
+					Ref: &refs[i],
+					Style: Style{
+						Width: Pt(180), Height: Pt(120), CornerRadius: 12, BorderWidth: 1,
+						Background: restBg, BorderColor: restBorder,
+						Hover: &Style{Background: hoverBg, BorderColor: hoverBorder},
+					},
+					Children: []Node{Text{Content: fmt.Sprintf("Card %d", i)}},
+				}
+			}
+			return View{Style: Style{Direction: Row, Wrap: Wrap, Gap: 12}, Children: cards}
+		})
+		prev := -1
+		commitEach(b, tree, func(i int) {
+			if prev >= 0 {
+				tree.Dispatch(driver.Event{Kind: driver.EventMouseLeave, ID: refs[prev].n.id})
+			}
+			cur := i % cardCount
+			tree.Dispatch(driver.Event{Kind: driver.EventMouseEnter, ID: refs[cur].n.id})
+			prev = cur
+		})
+	})
+
+	b.Run("InteractionLookMainThread", func(b *testing.B) {
+		var ref Ref
+		_ = benchTree(b, Size{Width: 1000, Height: 1200}, func(cx *Scope) Node {
+			return View{
+				Ref: &ref,
+				Style: Style{
+					Width: Pt(180), Height: Pt(120), CornerRadius: 12, BorderWidth: 1,
+					Background: restBg, BorderColor: restBorder,
+					Hover: &Style{Background: hoverBg, BorderColor: hoverBorder},
+				},
+			}
+		})
+		vs := ref.n.viewStyle()
+		prev := vs
+		cur := vs
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			prev = vs.Interaction.Apply(prev, false, false)
+			cur = vs.Interaction.Apply(cur, true, false)
+		}
+		_, _ = prev, cur
+	})
+}
+
+// BenchmarkListHeterogeneousScroll compares scrolling a 1000-row mixed header/item
+// list using Dynamic inside List.Row vs typed pooling with List.RowType.
+func BenchmarkListHeterogeneousScroll(b *testing.B) {
+	const rowCount = 1000
+	kindOf := func(i int) any {
+		if i%5 == 0 {
+			return "header"
+		}
+		return "item"
+	}
+	headerView := func(idx func() int) Node {
+		return View{Style: Style{Direction: Row, Padding: All(8), Height: Pt(40)}, Children: []Node{
+			Text{ContentFunc: func() string { return fmt.Sprintf("Section %d", idx()/5) }, Style: Style{FontSize: 13}},
+			Text{Content: "Pinned", Style: Style{FontSize: 12}},
+		}}
+	}
+	itemView := func(idx func() int) Node {
+		return View{Style: Style{Direction: Row, Padding: All(12), Gap: 12, Height: Pt(76)}, Children: []Node{
+			View{Style: Style{Width: Pt(52), Height: Pt(52), CornerRadius: 26, Background: RGB(0x204080)}},
+			View{Style: Style{FlexGrow: 1}, Children: []Node{
+				Text{ContentFunc: func() string { return fmt.Sprintf("Row %d", idx()) }, Style: Style{FontSize: 16}},
+				Text{ContentFunc: func() string { return fmt.Sprintf("Subtitle of row %d", idx()) }, Style: Style{FontSize: 13}},
+			}},
+		}}
+	}
+
+	for _, mode := range []string{"Dynamic", "RowType"} {
+		b.Run(mode, func(b *testing.B) {
+			oldOut := log.Writer()
+			log.SetOutput(io.Discard)
+			defer log.SetOutput(oldOut)
+
+			tree := benchTree(b, Size{Width: 390, Height: 844}, func(cx *Scope) Node {
+				l := List{
+					Count:         func() int { return rowCount },
+					EstimatedSize: 68,
+					Style:         Style{FlexGrow: 1},
+				}
+				if mode == "RowType" {
+					l.RowType = kindOf
+					l.Row = func(cx *Scope, r ListRow) Node {
+						if r.Type() == "header" {
+							return headerView(r.Index)
+						}
+						return itemView(r.Index)
+					}
+				} else {
+					l.Row = func(cx *Scope, r ListRow) Node {
+						return Dynamic(func(cx *Scope) Node {
+							i := r.Index()
+							if kindOf(i) == "header" {
+								return headerView(func() int { return i })
+							}
+							return itemView(func() int { return i })
+						})
+					}
+				}
+				return l
+			})
+
+			var list *node
+			for _, n := range tree.nodes {
+				if n != nil && n.list != nil && n.scroll != nil {
+					list = n
+				}
+			}
+			y := Points(0)
+			items := 0
+			startNodes := tree.nodesCreated
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				y += 120
+				if y > 55000 {
+					y = 0
+				}
+				tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: list.id, Point: Point{Y: y}})
+				if batch := tree.Commit(); batch != nil {
+					items += len(batch.Items)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(items)/float64(b.N), "items/op")
+			b.ReportMetric(float64(tree.nodesCreated-startNodes)/float64(b.N), "nodes/op")
+		})
+	}
+}
+
+// BenchmarkDisplayNonePanels mounts 8 tab panels (1 visible, 7 DisplayNone,
+// ~3,200 nodes total) and commits startup plus any paced frames, comparing
+// deferred DisplayNone view creation against eager creation (#3540).
+func BenchmarkDisplayNonePanels(b *testing.B) {
+	build := func(*Scope) Node {
+		panels := make([]Node, 8)
+		for p := range panels {
+			rows := make([]Node, 100)
+			for r := range rows {
+				rows[r] = View{Style: Style{Direction: Row, Height: Pt(24), Gap: 4}, Children: []Node{
+					View{Style: Style{Width: Pt(16), Height: Pt(16), Background: RGB(0x3366ff)}},
+					Text{Content: fmt.Sprintf("panel %d row %d", p, r)},
+					View{Style: Style{Width: Pt(40), Height: Pt(16)}},
+				}}
+			}
+			st := Style{FlexGrow: 1}
+			if p > 0 {
+				st = Style{Display: DisplayNone}
+			}
+			panels[p] = View{Style: st, Children: []Node{
+				Scroll{Style: Style{FlexGrow: 1}, Children: rows},
+			}}
+		}
+		return View{Style: Style{FlexGrow: 1}, Children: panels}
+	}
+	for _, mode := range []string{"deferred", "eager"} {
+		b.Run(mode, func(b *testing.B) {
+			var totalItems, totalCreates, totalFrames int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				clock := NewManualClock(time.Unix(0, 0))
+				frameWanted := false
+				root := NewRoot(RootOptions{
+					Post:         func(func()) {},
+					Clock:        clock,
+					RequestFrame: func() { frameWanted = true },
+				})
+				tree := NewTree(root, ApproxTextEngine{})
+				if mode == "eager" {
+					tree.SetViewPacing(false)
+				}
+				tree.Resize(Size{Width: 400, Height: 600}, Geometry{})
+				tree.Mount(build)
+				if batch := tree.Commit(); batch != nil {
+					totalItems += len(batch.Items)
+					totalCreates += created(batch)
+				}
+				for tree.Pacing() {
+					if frameWanted {
+						frameWanted = false
+						root.RunFrame()
+					}
+					totalFrames++
+					if batch := tree.Commit(); batch != nil {
+						totalItems += len(batch.Items)
+						totalCreates += created(batch)
+					}
+				}
+				root.Dispose()
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalCreates)/float64(b.N), "creates/op")
+			b.ReportMetric(float64(totalItems)/float64(b.N), "items/op")
+			b.ReportMetric(float64(totalFrames)/float64(b.N), "frames/op")
+		})
+	}
 }

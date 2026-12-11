@@ -36,6 +36,10 @@ type gfx struct {
 	brush      *comObject
 	brushColor driver.Color
 	brushSet   bool
+	// canvasShade holds per-device Direct3D canvas shader state, set and
+	// released lazily by canvasshade.go so apps without canvas shaders link none of it.
+	canvasShade        any
+	releaseCanvasShade func()
 }
 
 var (
@@ -116,6 +120,11 @@ func newGfx() (*gfx, error) {
 }
 
 func (g *gfx) release() {
+	if g.releaseCanvasShade != nil {
+		g.releaseCanvasShade()
+		g.releaseCanvasShade = nil
+		g.canvasShade = nil
+	}
 	releaseAll(&g.brush, &g.record, &g.bake, &g.dc, &g.device, &g.factory, &g.d3d)
 	g.brushSet = false
 }
@@ -138,14 +147,24 @@ func createD3D(driver uintptr) (*comObject, error) {
 
 // dwriteFactory is DirectWrite's shared factory, nil when DirectWrite
 // cannot start.
-var dwriteFactory = sync.OnceValue(func() *comObject {
-	var f *comObject
-	if hr, _, _ := dwriteCreateFactory.Call(dwFactoryShared, uintptr(unsafe.Pointer(&iidDWriteFactory)),
-		uintptr(unsafe.Pointer(&f))); failed(hr) {
-		return nil
-	}
-	return f
-})
+var (
+	dwriteFactoryOnce sync.Once
+	dwriteFactoryVal  *comObject
+)
+
+func dwriteFactory() *comObject {
+	dwriteFactoryOnce.Do(func() {
+		dwriteFactoryVal = func() *comObject {
+			var f *comObject
+			if hr, _, _ := dwriteCreateFactory.Call(dwFactoryShared, uintptr(unsafe.Pointer(&iidDWriteFactory)),
+				uintptr(unsafe.Pointer(&f))); failed(hr) {
+				return nil
+			}
+			return f
+		}()
+	})
+	return dwriteFactoryVal
+}
 
 // targetProperties are the properties of a bitmap the context draws into
 // at scale pixels per point.

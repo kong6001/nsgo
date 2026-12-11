@@ -83,6 +83,7 @@ type imageSlot struct {
 	canvasTintGeneration      uint64
 	bitmapFrame               int
 	bitmapWidth, bitmapHeight int
+	bitmapColorSpace          driver.ImageColorSpace
 	tint                      driver.Color
 	generation                uint64
 	// shade is the picture as a texture canvas passes read (canvasshade.go).
@@ -157,7 +158,16 @@ func (s *imageSlot) alpha(now time.Time) float32 {
 
 func sameSource(a, b driver.ImageSource) bool {
 	return a.URI == b.URI && a.Size == b.Size && len(a.Data) == len(b.Data) &&
-		(len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) && a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
+		(len(a.Data) == 0 || &a.Data[0] == &b.Data[0]) && a.Compressed.Same(b.Compressed) &&
+		a.Pixels == b.Pixels && a.Offscreen.Same(b.Offscreen) && a.Version == b.Version
+}
+
+func decodeCompressedPicture(c *driver.CompressedImage) (*picture, error) {
+	img, err := imagedecode.FromCompressed(c, imagedecode.BGRA)
+	if err != nil {
+		return nil, err
+	}
+	return &picture{width: img.Width, height: img.Height, frames: img.Frames, size: img.Size}, nil
 }
 
 // setImage applies an image view's configuration and reports whether a
@@ -214,10 +224,16 @@ func (w *window) load(v *view, s *imageSlot, report bool) {
 	}
 	src := s.src
 	go func() {
-		data, err := imageload.Load(ctx, src, progress)
 		var pic *picture
-		if err == nil {
-			pic, err = decode(ctx, data)
+		var err error
+		if src.Compressed != nil {
+			pic, err = decodeCompressedPicture(src.Compressed)
+		} else {
+			var data []byte
+			data, err = imageload.Load(ctx, src, progress)
+			if err == nil {
+				pic, err = decode(ctx, data)
+			}
 		}
 		if ctx.Err() != nil {
 			return // replaced or deleted
@@ -321,12 +337,13 @@ func (s *imageSlot) bitmapOf(dc *comObject, tint driver.Color) *comObject {
 		return nil
 	}
 	frame := s.shownFrame(tint)
+	cs := s.src.ColorSpace
 	if s.bitmap != nil {
-		if s.tint == tint && s.generation == gfxGeneration && s.bitmapFrame == frame {
+		if s.tint == tint && s.generation == gfxGeneration && s.bitmapFrame == frame && s.bitmapColorSpace == cs {
 			return s.bitmap
 		}
 		pix := s.pic.frames[frame].Pix
-		if s.generation == gfxGeneration && s.bitmapWidth == s.pic.width && s.bitmapHeight == s.pic.height {
+		if s.generation == gfxGeneration && s.bitmapWidth == s.pic.width && s.bitmapHeight == s.pic.height && s.bitmapColorSpace == cs {
 			if tint&0xff != 0 {
 				pix = make([]byte, len(pix))
 				tintInto(pix, s.pic.frames[frame].Pix, tint)
@@ -343,18 +360,49 @@ func (s *imageSlot) bitmapOf(dc *comObject, tint driver.Color) *comObject {
 		pix = make([]byte, len(pix))
 		tintInto(pix, s.pic.frames[frame].Pix, tint)
 	}
-	s.bitmap = pictureBitmap(dc, s.pic, pix)
+	s.bitmap = pictureBitmap(dc, s.pic, pix, cs)
 	if s.bitmap == nil {
 		return nil
 	}
-	s.tint, s.generation, s.bitmapFrame = tint, gfxGeneration, frame
+	s.tint, s.generation, s.bitmapFrame, s.bitmapColorSpace = tint, gfxGeneration, frame, cs
 	s.bitmapWidth, s.bitmapHeight = s.pic.width, s.pic.height
 	return s.bitmap
 }
 
-// pictureBitmap copies the picture's pixels to a Direct2D bitmap.
-func pictureBitmap(dc *comObject, p *picture, pix []byte) *comObject {
+const (
+	d2dColorSpaceCustom = 0
+	d2dColorSpaceSCRGB  = 2
+)
+
+// createColorContext creates an ID2D1ColorContext for cs, or nil for sRGB (the
+// default, bit-identical zero value).
+func createColorContext(dc *comObject, cs driver.ImageColorSpace) *comObject {
+	if dc == nil || cs == driver.ImageColorSpaceSRGB {
+		return nil
+	}
+	var cc *comObject
+	switch cs {
+	case driver.ImageColorSpaceDisplayP3:
+		icc := displayP3ICCProfile()
+		if failed(dc.call(dcCreateColorContext, d2dColorSpaceCustom, uintptr(unsafe.Pointer(&icc[0])), uintptr(len(icc)), uintptr(unsafe.Pointer(&cc)))) {
+			return nil
+		}
+	case driver.ImageColorSpaceExtendedLinearSRGB:
+		if failed(dc.call(dcCreateColorContext, d2dColorSpaceSCRGB, 0, 0, uintptr(unsafe.Pointer(&cc)))) {
+			return nil
+		}
+	}
+	return cc
+}
+
+// pictureBitmap copies the picture's pixels to a Direct2D bitmap, attaching a
+// color context when cs is not sRGB.
+func pictureBitmap(dc *comObject, p *picture, pix []byte, cs driver.ImageColorSpace) *comObject {
 	props := bitmapProperties1{format: dxgiFormatBGRA, alphaMode: d2dAlphaPremultiplied, dpiX: 96, dpiY: 96}
+	if cc := createColorContext(dc, cs); cc != nil {
+		defer cc.release()
+		props.colorContext = cc.ptr()
+	}
 	var bmp *comObject
 	if failed(dc.callSize(dcCreateBitmap, uint32(p.width), uint32(p.height), uintptr(unsafe.Pointer(&pix[0])),
 		uintptr(p.width*4), uintptr(unsafe.Pointer(&props)), uintptr(unsafe.Pointer(&bmp)))) {
@@ -442,8 +490,8 @@ func (p *painter) drawImage(v *view, tint driver.Color, r rectF) {
 	if v.source.src.Offscreen != nil {
 		p.pushClipRect(r)
 		defer p.pop()
-		if ch := canvases.Load(); ch != nil {
-			ch.drawOffscreen(p, v, &v.source, r)
+		if drawOff, ok := winOffscreenDraw.Get(); ok {
+			drawOff(p, v, &v.source, r)
 		}
 		return
 	}

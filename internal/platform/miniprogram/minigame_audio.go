@@ -25,7 +25,7 @@ import (
 //
 // Go calls the host's APIs through the bridge (nsgoMP.api) rather than through a Web Audio AudioContext polyfilled on the global object Go runs in: the web backend's audio is DOM-bound and cannot be linked here anyway, and the host's objects already have the Web Audio node API this code uses, so a polyfill would only wrap decodeAudioData in a Promise. A mini game is under no autoplay policy, so audio starts activated, with no gesture gate. When the game goes to the background the sounds' context is suspended, playing players pause and outputs stop pumping; all of them carry on when it shows again, without reporting a pause, as the game's frames stop meanwhile too.
 //
-// Every host callback (decoding, InnerAudioContext events, the progress and pump timers) takes the surface's lock, which Mount, and so every ItemAudio, holds. Hosts answer asynchronously, so no callback runs inside a call made with the lock held.
+// Every host callback (decoding, InnerAudioContext events, the progress and pump timers) takes the surface's lock, which Mount, and so every ItemAudio, holds. Decoding, requests and timers answer asynchronously, and a voice's onended is cleared before it is stopped; an InnerAudioContext's events can come from within the call that caused them, so they reach the player through hostCallback, which never waits for the lock inside a call made with it held.
 
 // gameAudio owns one engine's decoded sounds, their playbacks, its players and its outputs.
 type gameAudio struct {
@@ -37,8 +37,10 @@ type gameAudio struct {
 	// readAsset reads an asset: path from the package's resource roots; assets knows the package path an asset: path's file is at and loads the subpackage it is in.
 	readAsset func(context.Context, string) ([]byte, error)
 	assets    gameAssetFinder
-	// output is the WebAudioContext sounds decode and play on, made on the first load.
+	// output is the WebAudioContext sounds decode and play on, made on the first load; master is its output gain node for mono downmix.
 	output  js.Value
+	master  js.Value
+	mono    bool
 	sounds  map[uint32]*gameSound
 	voices  []*gameVoice
 	players map[uint32]*gamePlayer
@@ -54,6 +56,49 @@ type gameAudio struct {
 	outputsMu     sync.Mutex
 	outputs       []*gameOutput
 	outputsHidden bool
+
+	// callbacksMu guards callbacks and draining, the host callbacks waiting for the surface's lock; it is never held while waiting for that lock or across a call to the host.
+	callbacksMu sync.Mutex
+	callbacks   []func()
+	draining    bool
+}
+
+// hostCallback runs fn with the lock held, for a host callback that may come synchronously from within a call Go made with the lock held: WeChat's developer tools call an InnerAudioContext's onPlay from within play. Waiting for the lock there would deadlock. So fn runs at once only when the lock is free and no earlier callback waits; otherwise it joins a queue that a goroutine carries out under the lock once the call has returned, in the order the callbacks came, as an asynchronous host's would.
+func (a *gameAudio) hostCallback(fn func()) {
+	a.callbacksMu.Lock()
+	if !a.draining && a.mu.TryLock() {
+		a.callbacksMu.Unlock()
+		defer a.mu.Unlock()
+		fn()
+		return
+	}
+	a.callbacks = append(a.callbacks, fn)
+	start := !a.draining
+	a.draining = true
+	a.callbacksMu.Unlock()
+	if start {
+		go a.drainCallbacks()
+	}
+}
+
+// drainCallbacks carries out the queued host callbacks with the lock held, including those they queue themselves.
+func (a *gameAudio) drainCallbacks() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for {
+		a.callbacksMu.Lock()
+		queued := a.callbacks
+		a.callbacks = nil
+		if len(queued) == 0 {
+			a.draining = false
+			a.callbacksMu.Unlock()
+			return
+		}
+		a.callbacksMu.Unlock()
+		for _, fn := range queued {
+			fn()
+		}
+	}
 }
 
 type gameSound struct {
@@ -62,10 +107,15 @@ type gameSound struct {
 }
 
 type gameVoice struct {
-	sound, playback      uint32
-	source, gain, panner js.Value
-	ended                js.Func
-	restricted           bool
+	sound, playback              uint32
+	buffer, source, gain, panner js.Value
+	ended                        js.Func
+	volume, rate, pan            float32
+	loop                         bool
+	startedAt, offset            float64
+	pendingDelay                 float64
+	paused                       bool
+	restricted                   bool
 }
 
 // gameAssetFinder is what players need of gameAssets: a resource's package path, and its subpackage loaded before the player's src names it.
@@ -81,10 +131,10 @@ func newGameAudio(api js.Value, mu *sync.Mutex, dispatch func(driver.Event), rea
 
 // audio carries out it when it is audio, reporting whether it did.
 func (gm *game) audio(it *driver.MountItem) bool {
-	if it.Kind != driver.ItemAudio || it.Audio == nil {
+	if it.Kind != driver.ItemAudio || it.Audio() == nil {
 		return false
 	}
-	gm.speaker.handle(it.Count, it.Audio)
+	gm.speaker.handle(it.Count, it.Audio())
 	return true
 }
 
@@ -111,11 +161,15 @@ func (a *gameAudio) fail(id uint32, code, message string) {
 // handle carries out r for sound or player id, with the lock held.
 func (a *gameAudio) handle(id uint32, r *driver.AudioRequest) {
 	switch r.Command {
+	case driver.AudioSetMono:
+		a.setMono(r.Mono)
+	case driver.AudioObserve:
+		return
 	case driver.AudioLoad:
 		a.load(id, r.Source, r.MaxBytes, r.MaxDecodedBytes, r.MaxDuration)
 	case driver.AudioPlay:
 		a.play(id, r)
-	case driver.AudioPlaybackSet, driver.AudioPlaybackStop:
+	case driver.AudioPlaybackSet, driver.AudioPlaybackStop, driver.AudioPlaybackPause, driver.AudioPlaybackResume:
 		a.controlPlayback(id, r)
 	case driver.AudioReadLatency:
 		a.report(id, driver.AudioEvent{Phase: driver.AudioLatency, Latency: a.outputLatency()})
@@ -414,7 +468,46 @@ func audioBytes(data []byte) js.Value {
 	return bytes
 }
 
-// play starts a playback of sound id, as the web's does: at the request's playback limit the oldest voice stops, and a restricted playback past driver.MaxSoundVoices restricted voices stops the oldest of those.
+func (a *gameAudio) destination() js.Value {
+	if !a.master.Truthy() {
+		a.master = a.output.Call("createGain")
+		a.configureMaster()
+		a.master.Call("connect", a.output.Get("destination"))
+	}
+	return a.master
+}
+
+func (a *gameAudio) configureMaster() {
+	if !a.master.Truthy() {
+		return
+	}
+	mode, channels := "max", 2
+	if a.mono {
+		mode, channels = "explicit", 1
+	}
+	a.master.Set("channelCount", channels)
+	a.master.Set("channelCountMode", mode)
+	a.master.Set("channelInterpretation", "speakers")
+}
+
+func (a *gameAudio) setMono(on bool) {
+	if a.mono == on {
+		return
+	}
+	a.mono = on
+	a.configureMaster()
+	for _, voice := range a.voices {
+		if voice.panner.Truthy() {
+			pan := voice.pan
+			if on {
+				pan = 0
+			}
+			voice.panner.Get("pan").Set("value", pan)
+		}
+	}
+}
+
+// play starts a playback of sound id, as the web's does: at the request's playback limit the oldest playing voice stops (or oldest paused voice if all eligible voices are paused), and a restricted playback past driver.MaxSoundVoices restricted voices stops the oldest eligible restricted one.
 func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 	sound := a.sounds[id]
 	if sound == nil || !sound.buffer.Truthy() || !a.output.Truthy() {
@@ -422,21 +515,30 @@ func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 		return
 	}
 	if r.Restricted {
-		oldest, n := -1, 0
+		oldestPlaying, oldestPaused, n := -1, -1, 0
 		for i, v := range a.voices {
 			if v.restricted {
-				if n == 0 {
-					oldest = i
+				if v.paused {
+					if oldestPaused < 0 {
+						oldestPaused = i
+					}
+				} else if oldestPlaying < 0 {
+					oldestPlaying = i
 				}
 				n++
 			}
 		}
 		if n >= driver.MaxSoundVoices {
-			a.endVoice(a.voices[oldest], true)
+			evict := oldestPlaying
+			if evict < 0 {
+				evict = oldestPaused
+			}
+			a.endVoice(a.voices[evict], true)
 		}
 	}
 	for len(a.voices) >= max(1, cmp.Or(r.MaxPlaybacks, driver.MaxSoundVoices)) {
-		a.endVoice(a.voices[0], true)
+		evict := max(slices.IndexFunc(a.voices, func(v *gameVoice) bool { return !v.paused }), 0)
+		a.endVoice(a.voices[evict], true)
 	}
 	source, gain := a.output.Call("createBufferSource"), a.output.Call("createGain")
 	source.Set("buffer", sound.buffer)
@@ -444,15 +546,23 @@ func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 	source.Get("playbackRate").Set("value", r.Rate)
 	gain.Get("gain").Set("value", r.Volume)
 	source.Call("connect", gain)
-	voice := &gameVoice{sound: id, playback: r.Playback, source: source, gain: gain, restricted: r.Restricted}
+	voice := &gameVoice{
+		sound: id, playback: r.Playback, buffer: sound.buffer, source: source, gain: gain,
+		volume: r.Volume, rate: r.Rate, pan: r.Pan, loop: r.Loop, restricted: r.Restricted,
+	}
+	dest := a.destination()
 	// A host without StereoPannerNode plays every voice centered.
 	if a.output.Get("createStereoPanner").Type() == js.TypeFunction {
 		voice.panner = a.output.Call("createStereoPanner")
-		voice.panner.Get("pan").Set("value", r.Pan)
+		pan := r.Pan
+		if a.mono {
+			pan = 0
+		}
+		voice.panner.Get("pan").Set("value", pan)
 		gain.Call("connect", voice.panner)
-		voice.panner.Call("connect", a.output.Get("destination"))
+		voice.panner.Call("connect", dest)
 	} else {
-		gain.Call("connect", a.output.Get("destination"))
+		gain.Call("connect", dest)
 	}
 	voice.ended = js.FuncOf(func(js.Value, []js.Value) any {
 		a.mu.Lock()
@@ -462,9 +572,13 @@ func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 	})
 	source.Set("onended", voice.ended)
 	a.voices = append(a.voices, voice)
+	now := a.output.Get("currentTime").Float()
 	if !r.StartAt.IsZero() && time.Until(r.StartAt) > 0 {
-		source.Call("start", a.contextTime(r.StartAt))
+		when := a.contextTime(r.StartAt)
+		voice.startedAt = when
+		source.Call("start", when)
 	} else {
+		voice.startedAt = now
 		source.Call("start")
 	}
 }
@@ -494,19 +608,109 @@ func (a *gameAudio) outputLatency() time.Duration {
 	return audioTime(js.ValueOf(seconds))
 }
 
+func (v *gameVoice) offsetAt(now float64) float64 {
+	if v.paused || now <= v.startedAt {
+		return v.offset
+	}
+	pos := v.offset + (now-v.startedAt)*float64(v.rate)
+	dur := v.buffer.Get("duration").Float()
+	if dur <= 0 {
+		return pos
+	}
+	if v.loop {
+		return math.Mod(pos, dur)
+	}
+	return min(pos, dur)
+}
+
+func (a *gameAudio) pauseVoice(voice *gameVoice) {
+	if voice.paused || !a.output.Truthy() {
+		return
+	}
+	now := a.output.Get("currentTime").Float()
+	if now < voice.startedAt {
+		voice.pendingDelay = voice.startedAt - now
+	} else {
+		voice.pendingDelay = 0
+		voice.offset = voice.offsetAt(now)
+	}
+	if dur := voice.buffer.Get("duration").Float(); !voice.loop && dur > 0 && voice.offset >= dur {
+		a.endVoice(voice, true)
+		return
+	}
+	if voice.source.Truthy() {
+		voice.source.Set("onended", js.Null())
+		if voice.ended.Truthy() {
+			voice.ended.Release()
+			voice.ended = js.Func{}
+		}
+		_ = jsCatch(func() { voice.source.Call("stop") })
+		voice.source.Call("disconnect")
+		voice.source = js.Undefined()
+	}
+	voice.paused = true
+}
+
+func (a *gameAudio) resumeVoice(voice *gameVoice) {
+	if !voice.paused || !a.output.Truthy() {
+		return
+	}
+	source := a.output.Call("createBufferSource")
+	source.Set("buffer", voice.buffer)
+	source.Set("loop", voice.loop)
+	source.Get("playbackRate").Set("value", voice.rate)
+	source.Call("connect", voice.gain)
+	voice.source = source
+	voice.paused = false
+	voice.ended = js.FuncOf(func(js.Value, []js.Value) any {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.endVoice(voice, false)
+		return nil
+	})
+	source.Set("onended", voice.ended)
+	now := a.output.Get("currentTime").Float()
+	when := now + voice.pendingDelay
+	voice.startedAt = when
+	voice.pendingDelay = 0
+	if when > now {
+		source.Call("start", when, voice.offset)
+	} else {
+		source.Call("start", 0, voice.offset)
+	}
+}
+
 func (a *gameAudio) controlPlayback(id uint32, r *driver.AudioRequest) {
 	if r.Playback == 0 {
 		return
 	}
 	for _, voice := range a.voices {
 		if voice.sound == id && voice.playback == r.Playback {
-			if r.Command == driver.AudioPlaybackStop {
+			switch r.Command {
+			case driver.AudioPlaybackStop:
 				a.endVoice(voice, true)
-			} else {
+			case driver.AudioPlaybackPause:
+				a.pauseVoice(voice)
+			case driver.AudioPlaybackResume:
+				a.resumeVoice(voice)
+			default:
+				if !voice.paused && a.output.Truthy() {
+					if now := a.output.Get("currentTime").Float(); now > voice.startedAt {
+						voice.offset = voice.offsetAt(now)
+						voice.startedAt = now
+					}
+				}
+				voice.volume, voice.rate, voice.pan = r.Volume, r.Rate, r.Pan
 				voice.gain.Get("gain").Set("value", r.Volume)
-				voice.source.Get("playbackRate").Set("value", r.Rate)
+				if voice.source.Truthy() {
+					voice.source.Get("playbackRate").Set("value", r.Rate)
+				}
 				if voice.panner.Truthy() {
-					voice.panner.Get("pan").Set("value", r.Pan)
+					pan := r.Pan
+					if a.mono {
+						pan = 0
+					}
+					voice.panner.Get("pan").Set("value", pan)
 				}
 			}
 			return
@@ -526,12 +730,18 @@ func (a *gameAudio) endVoice(voice *gameVoice, stop bool) {
 		return
 	}
 	a.voices = slices.Delete(a.voices, i, i+1)
-	voice.source.Set("onended", js.Null())
-	voice.ended.Release()
-	if stop {
-		_ = jsCatch(func() { voice.source.Call("stop") })
+	if voice.source.Truthy() {
+		voice.source.Set("onended", js.Null())
+		if stop {
+			_ = jsCatch(func() { voice.source.Call("stop") })
+		}
+		voice.source.Call("disconnect")
+		voice.source = js.Undefined()
 	}
-	voice.source.Call("disconnect")
+	if voice.ended.Truthy() {
+		voice.ended.Release()
+		voice.ended = js.Func{}
+	}
 	voice.gain.Call("disconnect")
 	if voice.panner.Truthy() {
 		voice.panner.Call("disconnect")
@@ -632,6 +842,16 @@ func callQuietly(v js.Value, name string) {
 	}
 }
 
-var ignoreRejection = sync.OnceValue(func() js.Func {
-	return js.FuncOf(func(js.Value, []js.Value) any { return nil })
-})
+var (
+	ignoreRejectionOnce sync.Once
+	ignoreRejectionVal  js.Func
+)
+
+func ignoreRejection() js.Func {
+	ignoreRejectionOnce.Do(func() {
+		ignoreRejectionVal = func() js.Func {
+			return js.FuncOf(func(js.Value, []js.Value) any { return nil })
+		}()
+	})
+	return ignoreRejectionVal
+}

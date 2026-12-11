@@ -60,7 +60,6 @@
 - **元件。** `base` 提供無樣式元件，從按鈕到百萬列的 `DataTable`、圖表、流程圖、程式碼編輯器、富文字編輯器與終端機；`ui` 則為它們加上 NSGo 的外觀。
 - **平台服務。** 導覽、通知、權限、選擇器、分享、觸覺回饋、App 內購買、小工具與即時動態；桌面上還有視窗、面板、選單、系統匣圖示與全域快速鍵。
 - **在地化。** YAML 訊息目錄，支援 CLDR 複數規則、數字與日期格式，以及由右至左的版面配置。
-- **TSX 應用程式。** 像 NSH 一樣以 TSX 撰寫應用程式，熱更新會保留狀態，並打包成由 Go 應用程式執行、經過簽署且沙盒化的套件。
 - **像使用者一樣操作的測試。** `nsgotest` 會點按、輸入並讀取畫面上的內容，可無介面執行，也可在各平台上以原生輸入執行並截圖。
 - **`nsgo` 工具。** 建立應用程式，以熱重載與 DevTools 執行，並打包發布到應用程式商店、Flathub，或提供含自動更新的直接下載。
 - **小而快。** 一個計數器應用程式在桌面上打包後約 8 MB，在 NSGo 的效能測試中啟動速度勝過 NSH、MyGo 與 GPUI。
@@ -77,19 +76,20 @@
 | Windows | Direct2D 與 DirectWrite | 可用 |
 | Linux | GTK 4、Pango 與 Cairo | 可用 |
 | Web | 由 WebAssembly 驅動的 DOM 元素 | 可用 |
-| 鴻蒙 | ArkUI | 預覽 |
+| 鴻蒙 | ArkUI | 實驗性 |
 | 微信、QQ、支付寶與抖音小程式 | 各平台自己的視圖 | 實驗性，受小程式 2 MB 的大小限制 |
+| 微信與抖音小遊戲 | Go 繪製視圖的畫布 | 實驗性 |
 
 應用程式也可以嵌入既有的 iOS、Android、Go 桌面與 Web 應用程式。各目標平台如何對接系統，請參閱 [ARCHITECTURE.md](../../ARCHITECTURE.md#platforms)。
 
 ## 快速開始
 
-安裝 [Go](https://go.dev/dl/) 1.27.4 或更新版本（建置 iOS、tvOS 與 watchOS 還需要 Xcode）與 `nsgo`（[其他安裝方式](../../docs/public/en/getting-started.md#install-nsgo)）後，建立應用程式並以熱重載執行：
+安裝 [Go](https://go.dev/dl/) 1.27.5 或更新版本（建置 iOS、tvOS 與 watchOS 還需要 Xcode）與 `nsgo`（[其他安裝方式](../../docs/public/en/getting-started.md#install-nsgo)）後，建立應用程式並以熱重載執行：
 
 ```sh
 brew install nsgo-dev/tap/nsgo
 curl -fsSL https://nsgo.dev/install.sh | sh # 不用 Homebrew 時（macOS 與 Linux）
-nsgo init -module example.com/hello hello   # 加上 -template tsx 建立 TSX 應用程式
+nsgo init -module example.com/hello hello
 cd hello
 nsgo dev    # 加上 -target web、ios_simulator、tvos_simulator、watchos_simulator、android 或 miniprogram_wechat 在其他平台執行
 nsgo doctor # 列出本機能建置、執行哪些目標平台，以及其餘平台缺少什麼
@@ -137,7 +137,7 @@ NSGo 仍處於早期階段，API 尚未穩定。各版本的變更請見 [Releas
 
 ## 文件
 
-[文件](https://nsgo.dev/zh-tw/docs/)介紹元件與狀態、版面配置、樣式、導覽、元件參考、TSX 應用程式、在地化、測試、嵌入，以及建置與發布；[線上展示](https://nsgo.dev/gallery/)可在瀏覽器中執行 gallery。
+[文件](https://nsgo.dev/zh-tw/docs/)介紹元件與狀態、版面配置、樣式、導覽、元件參考、在地化、測試、嵌入，以及建置與發布；[線上展示](https://nsgo.dev/gallery/)可在瀏覽器中執行 gallery。
 
 程式設計代理可以透過 NSGo 的技能學習它（`bunx skills add nsgo-dev/nsgo`），並從 [llms.txt](https://nsgo.dev/llms.txt) 以 Markdown 閱讀文件。
 
@@ -145,6 +145,12 @@ NSGo 仍處於早期階段，API 尚未穩定。各版本的變更請見 [Releas
 
 ```sh
 nsgo init platformer2d mygame
+```
+
+以 TSX 撰寫應用程式可以用 [NSGo TSX](https://github.com/nsgo-dev/nsgo-tsx)，像 NSH 一樣撰寫，熱更新會保留狀態，並打包成由 Go 應用程式執行、經過簽署且沙盒化的套件。可以從它的範本開始：
+
+```sh
+nsgo init -template github.com/nsgo-dev/nsgo-tsx#tsx myapp
 ```
 
 ## 開發
@@ -165,14 +171,12 @@ go tool nsgo test                   # 執行所有套件的測試
   <a href="https://t.me/nsgo_dev"><img src="../../docs/assets/telegram-qr.png" alt="Telegram 群組 @nsgo_dev 的 QR 碼" width="200"></a>
 </p>
 
-## 贊助
-
-[Depot](https://depot.dev) 贊助 NSGo 的 CI：它的 runner 在 Linux、macOS 與 Windows 上建置並測試 NSGo。
+## Star 歷史
 
 <p align="center">
-  <a href="https://depot.dev"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../website/src/assets/sponsors/depot-dark.svg">
-    <img src="../../website/src/assets/sponsors/depot-light.svg" alt="Depot" height="40">
+  <a href="https://www.starhistory.link/nsgo-dev/nsgo"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=default&theme=blue">
+    <img src="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=light&theme=blue" alt="Star 成長曲線" width="100%">
   </picture></a>
 </p>
 

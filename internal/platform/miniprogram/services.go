@@ -72,7 +72,7 @@ func (s *surface) service(it *driver.MountItem) {
 			s.applyUpdate()
 		}
 	case driver.ItemAlert:
-		s.alert(it.Alert)
+		s.alert(it.Alert())
 	case driver.ItemSetClipboard:
 		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
 	case driver.ItemDiskSpace:
@@ -90,18 +90,18 @@ func (s *surface) service(it *driver.MountItem) {
 		// the clipboard for the user to paste, as the platforms' own pages do.
 		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
 		s.engine.Dispatch(driver.Event{Kind: driver.EventOpenURL, Count: it.Count})
-	case driver.ItemPickImages:
-		s.pickImages(*it.Pick, it.Count, "album")
+	case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemOpenFile:
+		if handle, ok := mpFilePickers.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemTakePhoto:
-		s.pickImages(*it.Pick, it.Count, "camera")
-	case driver.ItemPickFiles:
-		s.pickFiles(*it.Files, it.Count)
+		if handle, ok := mpCameras.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemPickDirectories:
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPicker})
 	case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPersistence})
-	case driver.ItemOpenFile:
-		s.openFile(it.Open, it.Count)
 	case driver.ItemRevealFile, driver.ItemTrashFile:
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoFileRevealer})
 	case driver.ItemCapture:
@@ -129,29 +129,41 @@ func (s *surface) service(it *driver.MountItem) {
 			s.engine.Dispatch(ev)
 		}
 	case driver.ItemImageInfo:
-		s.imageInfo(it)
+		if handle, ok := mpImageSizes.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemKeepImage:
-		s.images.keep(it.Value)
+		if keep, ok := mpImageKeep.Get(); ok {
+			keep(s, it.Value)
+		}
 	case driver.ItemReleaseImage:
-		s.images.release(it.Value)
+		if rel, ok := mpImageRelease.Get(); ok {
+			rel(s, it.Value)
+		}
 	case driver.ItemImageCacheLimit:
-		s.images.setLimit(it.Bytes)
+		if lim, ok := mpImageLimit.Get(); ok {
+			lim(s, it.Bytes)
+		}
 	case driver.ItemAppearance:
 		s.appearance = it.Appearance
 		s.navigationColors()
 	case driver.ItemStatusBar:
-		s.statusBar(it.StatusBar)
+		s.statusBar(it.StatusBar())
 	case driver.ItemSensor:
-		if it.Sensor.Command != driver.SensorStop {
+		if it.Sensor().Command != driver.SensorStop {
 			s.engine.Dispatch(driver.NoSensor(it))
 		}
 	case driver.ItemSpeech:
 		// The environment says it has no speech: the core sends none.
 	case driver.ItemSpeak:
-		s.speak(it)
+		if handle, ok := mpSpeaks.Get(); ok {
+			handle(s, it)
+		}
 	case driver.ItemPermission:
-		if it.Permission != nil {
-			s.permission(it.Count, *it.Permission)
+		if it.Permission() != nil {
+			if handle, ok := mpPermissions.Get(); ok {
+				handle(s, it.Count, *it.Permission())
+			}
 		}
 	case driver.ItemNotificationPermission, driver.ItemShowNotification:
 		// A mini program shows no system notifications: its platforms' subscription messages are sent by a server.
@@ -362,18 +374,34 @@ func (s *surface) openFile(f *driver.SharedFile, count uint32) {
 
 func (s *surface) imageInfo(it *driver.MountItem) {
 	ev := driver.Event{Kind: driver.EventImageInfo, Count: it.Count}
-	s.call("getImageInfo", map[string]any{"src": s.imageURL(it.Image.Source)}, func(res js.Value, ok bool) {
-		var w, h js.Value
-		if ok && res.Type() == js.TypeObject {
-			w, h = res.Get("width"), res.Get("height")
+	src := it.Image().Source
+	fetch := func() {
+		s.call("getImageInfo", map[string]any{"src": s.imageURL(src)}, func(res js.Value, ok bool) {
+			var w, h js.Value
+			if ok && res.Type() == js.TypeObject {
+				w, h = res.Get("width"), res.Get("height")
+			}
+			if w.Type() == js.TypeNumber && h.Type() == js.TypeNumber {
+				ev.Size = driver.Size{Width: driver.Points(w.Float()), Height: driver.Points(h.Float())}
+			} else {
+				ev.Text = hostError(res, "the image did not load").Error()
+			}
+			s.engine.Dispatch(ev)
+		})
+	}
+	if asset, ok := assetRelPath(src); ok && s.assetNeed != nil {
+		if !s.assetNeed(asset, func(err error) {
+			if err != nil {
+				ev.Text = err.Error()
+				s.engine.Dispatch(ev)
+				return
+			}
+			fetch()
+		}) {
+			return
 		}
-		if w.Type() == js.TypeNumber && h.Type() == js.TypeNumber {
-			ev.Size = driver.Size{Width: driver.Points(w.Float()), Height: driver.Points(h.Float())}
-		} else {
-			ev.Text = hostError(res, "the image did not load").Error()
-		}
-		s.engine.Dispatch(ev)
-	})
+	}
+	fetch()
 }
 
 // statusBar sets the navigation bar's text, which the status bar takes.

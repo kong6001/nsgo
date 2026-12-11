@@ -1,6 +1,6 @@
 # Images
 
-`Image` shows a picture the platform loads: a URL, a file, an `asset:` path in the app's resources, or bytes the app holds; or the pixels the app draws, which load nothing ([pixel buffers](#pixel-buffers)). Bitmaps, animated GIF and WebP files and SVG documents all load as images, as in NSH's `docs/dev/images.md`. An `asset:` source lists the `@Nx` variants it ships in `Scales`, and the core sends the one for the pixel ratio, as NSH's does; without `Scales` the plain file loads. Read this before changing how a backend loads, decodes or plays images.
+`Image` shows a picture the platform loads: a URL, a file, an `asset:` path in the app's resources, or bytes the app holds; or the pixels the app draws, which load nothing ([pixel buffers](#pixel-buffers)). Bitmaps, animated GIF, WebP and PNG files and SVG documents all load as images, as in NSH's `docs/dev/images.md`. An `asset:` source lists the `@Nx` variants it ships in `Scales`, and the core sends the one for the pixel ratio, as NSH's does; without `Scales` the plain file loads. Read this before changing how a backend loads, decodes or plays images.
 
 ## Fit, position, blur and fade
 
@@ -48,18 +48,45 @@ On a Pixel 3 XL running Android 12, a 960 × 540 image view rewrote 2,073,600 by
 
 `Scope.ImageSize` answers a pixel source at once with its buffer's size, `PrefetchImage` with success, and `KeepImage` with a no-op release, without asking the platform.
 
+## GPU-compressed textures
+
+`ImageSource.Compressed` (`*driver.CompressedImage`) carries block-compressed texture data (`BC1`, `BC3`, `BC7`, `ETC2` RGB8/RGBA8 linear and sRGB, and `ASTC` 4×4 linear and sRGB) with optional mip levels, and `ImageSource.Data` / `URI` recognize Khronos KTX 2.0 (`.ktx2`) containers (`driver.ParseKTX2`, supporting uncompressed and zlib-supercompressed payloads and DFD premultiplied alpha). `Scope.ImageSize` answers a `Compressed` source immediately and `Scope.KeepImage` pins its key in the backend image caches.
+
+| Target | Supported GPU format | Unsupported format / fallback |
+| --- | --- | --- |
+| Apple (`internal/platform/apple/compressed.go`) | Uploaded directly as a compressed `MTLTexture` (no full RGBA copy in memory) and drawn by a tight-bounds Metal quad/atlas/mesh blitter for `DrawImage*`, `DrawAtlas` and `DrawVertices`, and bound directly in `core.Shader` / `canvasshade` | Decoded once on CPU via `driver.DecodeCompressedImageToRGBA` into a cached `CGImage` |
+| Android (`internal/platform/android/compressed.go`, `CompressedCanvasBlitter.java`) | Packed in the compact `NSGC` envelope when the runtime advertises `capCompressedETC2` / `capCompressedASTC`, uploaded with `glCompressedTexImage2D` on the shared GL thread, and blitted through a tight-bounds FBO in `CanvasNode` or bound directly in `ShaderNode` | Decoded once on Go side to PNG when unsupported (e.g. BCn) or on older runtimes |
+| Web (`internal/platform/web/compressed.go`) | Uploaded directly via `compressedTexImage2D` in WebGL 2 `core.Shader` and shaded canvas paths when the browser exposes the matching compressed texture extension | Decoded once on CPU into a cached `<canvas>` for 2D canvas, `core.Image` and `RenderDrawing` |
+| Windows, Linux, HarmonyOS, mini programs | One-time CPU decode via `imagedecode.FromCompressed` / `driver.DecodeCompressedImageToRGBA`, cached under `src.Key()` | Same |
+
 ## Capturing a surface
 
 `Scope.Capture` asks the backend for one PNG of its surface or the visible part of that surface within a mounted `Ref`'s bounds, in device pixels. `ItemCapture` carries the node ID or zero for the surface. The backend answers through `EventFiles`, and the engine runs the callback once under the same ownership rules as other service requests. A scope held to `Access` or confined to an embedded view cannot capture the host's pixels. `ImageSource.Data` accepts the PNG directly, and a file written with those bytes can go to `Scope.Share`.
 
 | Target | Capture |
 | --- | --- |
-| macOS | ScreenCaptureKit enumerates this process’s windows and captures the owning window without the pointer or its shadow, including Metal `gpu.View` layers, then crops to the surface or view. Older systems use `CGWindowListCreateImage` with the owning window ID. |
+| macOS | ScreenCaptureKit enumerates this process’s windows and captures an on-screen owning window without the pointer or its shadow, including Metal `gpu.View` layers, then crops to the surface or view. Older systems use `CGWindowListCreateImage` with the owning window ID. When the window or panel is hidden, placed off screen (such as a background `NoActivate` panel) or ScreenCaptureKit cannot capture it, capture falls back to rendering the surface's Core Animation layer tree (`apple.LayerImage`) without activating the app; windows marked `ExcludeFromCapture` are still refused before either path runs. |
 | iOS and tvOS | UIKit draws the owning window into a `UIGraphicsImageRenderer` clipped to the surface or view, including Metal `gpu.View` layers (`framebufferOnly: false`). |
 | Windows | Windows Graphics Capture targets the app's window, including its DirectComposition layers and Direct3D 11 `gpu.View` surfaces, and copies a frame to a CPU-readable texture on a worker (falling back to WARP D3D11 when hardware is absent, and to `PrintWindow` when WGC is unavailable). Embedded child windows use `PrintWindow`. |
 | Linux | A GTK widget paintable and the surface's GSK renderer render the region (including `GtkGLArea` shaders and `gpu.View`s) to a `GdkTexture` and download its pixels on the GTK loop before swizzling and PNG encoding on a worker. |
 | Android | `PixelCopy` copies the region from the activity window (or via `PixelCopy.Request.Builder.ofWindow(View)` on API 34+ for overlay windows, with a `Canvas` + `TextureView.getBitmap()` fallback on API < 34), including `ShaderEffect` and `GpuView` surfaces. The Java runtime encodes it off the UI thread and returns the PNG over the pipe. |
 | Web | Before painting, WebGPU `gpu.View`s copy their retained last-presented swapchain texture into the canvas's current drawing buffer (WebGL 2 keeps `preserveDrawingBuffer: true`) and the surface redraws its shaders in the same animation callback. The DOM painter paints into a 2D canvas and encodes via asynchronous `toBlob`. Canvas, shader output, GPU views, readable images and ordinary fields render. Embedded frames, unreadable images and CSS effects outside the painter's coverage are omitted. |
+
+A `WebView` captures as what covers its rectangle in the window: a view outside the window or scrolled out of sight has no visible pixels and fails, one under another view captures that view, and one on a hidden or off-screen window omits the web process's content on macOS (use `Ref.Snapshot` to render a hidden `WebView`) and captures nothing of the page on the web, which omits embedded frames.
+
+### Snapshotting a web view
+
+`Ref.Snapshot` has the web view render its page instead, through `ItemWebCommand` with `WebSnapshotPage` and a `WebSnapshot` in `Data`, answered as `ItemCapture` is (`CaptureResult`), and refused under `Access` or confinement as capture is. `FullPage` renders the whole document, else the viewport, both at the surface's pixel scale.
+
+| Target | Viewport | Whole document | A view outside the window or covered |
+| --- | --- | --- | --- |
+| macOS, iOS | `WKWebView takeSnapshotWithConfiguration:` | `createPDFWithConfiguration:`, one page as tall as the document, drawn with Core Graphics | Renders, in WebKit's web process |
+| Windows | DevTools `Page.captureScreenshot` | The same with `captureBeyondViewport` and a clip of `Page.getLayoutMetrics`'s `cssContentSize` | Covered renders; WebView2 paints only a shown controller, so a view NSGo hides, sized zero or outside the window's visible part fails |
+| Linux | `webkit_web_view_get_snapshot` with `WEBKIT_SNAPSHOT_REGION_VISIBLE` | `WEBKIT_SNAPSHOT_REGION_FULL_DOCUMENT` | Renders, in WebKit's web process |
+| Android | The `WebView` drawn into a bitmap of its size, encoded off the UI thread | `CodeUnavailable`: drawing beyond the viewport needs `WebView.enableSlowWholeDocumentDraw`, which slows every web view of the process and must precede the first | Renders while it has a size |
+| Web, mini programs, HarmonyOS, tvOS, watchOS, terminals | `CodeUnavailable` | `CodeUnavailable` | |
+
+The web cannot read a cross-origin frame's pixels, and HarmonyOS's ArkWeb snapshot is not bridged yet. Android needs a runtime that sets `capWebSnapshot` in the environment's fifth capability byte; Go answers an older runtime's snapshots unavailable. Headless `nsgotest` answers through `App.SnapshotWeb`.
 
 PNG encoding runs on a worker or via the browser's asynchronous `toBlob`. The platform thread still computes geometry and, on some backends, snapshots or copies the frame. Headless `nsgotest` answers `Scope.Capture` through `App.CaptureSurface`, reporting `CodeUnavailable` when nil.
 
@@ -93,7 +120,7 @@ Every native backend loads `http(s)` images through `imageload`, which keeps the
 - At most as many images as processors decode at once, each in a slot of `imagedecode.Wait`, as NSH's decode on a dispatch queue the system sizes; Android's Java decodes bitmaps one at a time, from bytes the Go process sends it over the pipe: a message there is at most 64 MiB (`maxMessage`, `Protocol.MAX_MESSAGE_SIZE`), so the Go side refuses a larger one rather than end the app as a corrupt pipe would: a view's source fails with `OnError`, a canvas's image is logged and not drawn, and a font the app registers returns an error. A load cancelled while it waits never decodes, so a fast scroll down a grid of pictures decodes about the visible ones and stays near its resting footprint.
 - `OnLoad` reports the source's size in pixels, whatever size a view decodes it at, and an SVG's intrinsic size in whole points.
 - An animated image plays on its own in each view, with each frame's delay (10 ms or less shows for 100 ms, as in browsers) and its loop count. A tinted one shows its first frame, as NSH's does, and so does a blurred one on Apple platforms.
-- `internal/platform/imagedecode` decodes in pure Go for the backends without a decoder of their own: PNG, JPEG, every frame of GIF and WebP animations (at most 600 frames and 48 MiB of them), and SVG through its own rasterizer within NSH's bounds ([icons](icons.md#svg-documents)).
+- `internal/platform/imagedecode` decodes in pure Go for the backends without a decoder of their own: PNG, JPEG, every frame of GIF, WebP and APNG animations (at most 600 frames and 48 MiB of them), and SVG through its own rasterizer within NSH's bounds ([icons](icons.md#svg-documents)).
 
 | Target | Bitmaps and animations | SVG |
 | --- | --- | --- |

@@ -93,11 +93,22 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
     static final int FILL = 0, EFFECT = 1, TRANSITION = 2, SCREEN = 3, SCREEN_TRANSITION = 4, NAV = 5;
     static final int CONTENT = 0, BACKDROP = 1, FROM = 2, TO = 3;
     int role, reads, margin;
-    boolean running, backwards;
+    boolean running, backwards, wgsl;
     private ShaderPicture[] inputs;
     private int requiredPictures, generation;
     private volatile int shownGeneration = -1;
     Runnable pictureShown;
+
+    private static int pictureSlot(int i, int role, boolean wgsl) {
+        if (wgsl) return i < 4 ? i : -1;
+        if (role == FILL) return -1;
+        if (role == TRANSITION || role == SCREEN_TRANSITION || role == NAV) {
+            if (i == 0) return FROM;
+            if (i == 1) return TO;
+            return -1;
+        }
+        return i == 0 ? CONTENT : -1;
+    }
 
     boolean available() {
         return program != null && !program.source.isEmpty();
@@ -131,8 +142,10 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
     private String[] frameImages;
     private Pixels[] framePixels;
     private ShaderPicture[] frameInputs;
-    private int frameRequired, frameGeneration;
+    private int frameRequired, frameGeneration, frameRole;
+    private boolean frameWgsl;
     private Bitmap[] frameBitmaps;
+    private int[] frameCompressedTex;
     private List<CanvasImages<CanvasNode.Picture>.Lease> frameLeases;
     private final CanvasImages<CanvasNode.Picture> pictures;
     private boolean pending;
@@ -163,6 +176,7 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
         int flags = in.readUnsignedByte();
         running = Protocol.flag(flags, 0);
         backwards = Protocol.flag(flags, 1);
+        wgsl = Protocol.flag(flags, 2);
         margin = Math.round((float) in.readDouble() * density);
         if ((in.readUnsignedByte() & 1) != 0) {
             String source = Protocol.readString(in);
@@ -238,23 +252,30 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
                 if (lane >= 0 && lane < lanes.length) all[3 + 2 * p.images + lane] = values[i];
             }
         }
-        if (inputs != null && lanes.length >= 3) {
-            // Android lays out the padding in whole pixels.
-            all[3 + 2 * p.images + 2] = margin / density;
+        if (inputs != null) {
+            if (wgsl && lanes.length >= 3) {
+                // Android lays out the padding in whole pixels.
+                all[3 + 2 * p.images + 2] = margin / density;
+            }
             for (int i = 0; i < p.images; i++) {
-                ShaderPicture picture = inputs[i];
-                all[3 + 2 * i] = picture != null ? picture.width : 1;
-                all[4 + 2 * i] = picture != null ? picture.height : 1;
+                int slot = pictureSlot(i, role, wgsl);
+                if (slot >= 0) {
+                    ShaderPicture picture = inputs[slot];
+                    all[3 + 2 * i] = picture != null ? picture.width : 1;
+                    all[4 + 2 * i] = picture != null ? picture.height : 1;
+                }
             }
         }
-        float w = Math.max(0, getWidth() - 2 * margin) / density;
-        float h = Math.max(0, getHeight() - 2 * margin) / density;
+        float w = (wgsl ? Math.max(0, getWidth() - 2 * margin) : getWidth()) / density;
+        float h = (wgsl ? Math.max(0, getHeight() - 2 * margin) : getHeight()) / density;
         all[0] = w;
         all[1] = h;
         all[2] = density;
         Bitmap[] bitmaps = new Bitmap[images.length];
+        int[] compressedTex = new int[images.length];
         List<CanvasImages<CanvasNode.Picture>.Lease> leases = new ArrayList<>();
         for (int i = 0; i < images.length; i++) {
+            if (inputs != null && pictureSlot(i, role, wgsl) >= 0) continue;
             if (pixels[i] != null) {
                 if (i < p.images) {
                     all[3 + 2 * i] = pixels[i].width;
@@ -268,9 +289,10 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
             leases.add(lease);
             CanvasNode.Picture pic = lease.value;
             bitmaps[i] = pic.bitmap;
+            if (pic.compressed != null) compressedTex[i] = pic.compressed.glId;
             if (i < p.images) {
-                all[3 + 2 * i] = pic.bitmap.getWidth();
-                all[4 + 2 * i] = pic.bitmap.getHeight();
+                all[3 + 2 * i] = pic.width();
+                all[4 + 2 * i] = pic.height();
             }
         }
         ByteBuffer block = ByteBuffer.allocateDirect(Math.max(p.size, 16)).order(ByteOrder.LITTLE_ENDIAN);
@@ -293,9 +315,12 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
             frameInputs = inputs;
             frameRequired = requiredPictures;
             frameGeneration = generation;
+            frameRole = role;
+            frameWgsl = wgsl;
             releaseLeases(frameLeases);
             frameLeases = leases;
             frameBitmaps = bitmaps;
+            frameCompressedTex = compressedTex;
             width = getWidth();
             height = getHeight();
             if (pending) return;
@@ -395,6 +420,7 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
         context = null;
         config = null;
         failed = false;
+        CompressedCanvasBlitter.resetGL();
         makeContext();
     }
 
@@ -514,8 +540,10 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
         String[] imgs;
         Pixels[] px;
         ShaderPicture[] inputs;
-        int required, generation;
+        int required, generation, roleVal;
+        boolean isWgsl;
         Bitmap[] bitmaps;
+        int[] compressedTex;
         List<CanvasImages<CanvasNode.Picture>.Lease> leases;
         int w, h;
         Program p;
@@ -531,10 +559,14 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
             inputs = frameInputs;
             required = frameRequired;
             generation = frameGeneration;
+            roleVal = frameRole;
+            isWgsl = frameWgsl;
             bitmaps = frameBitmaps;
+            compressedTex = frameCompressedTex;
             leases = frameLeases;
             frameLeases = null;
             frameBitmaps = null;
+            frameCompressedTex = null;
             frame = null;
             w = width;
             h = height;
@@ -558,8 +590,9 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
                 for (int i = 0; i < p.images; i++) {
                     GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + i);
                     int t = 0;
-                    if (inputs != null) {
-                        ShaderPicture pic = inputs[i];
+                    int slot = inputs != null ? pictureSlot(i, roleVal, isWgsl) : -1;
+                    if (slot >= 0) {
+                        ShaderPicture pic = inputs[slot];
                         t = pic != null && pic.texture != 0 ? pic.texture : emptyPicture();
                     } else if (i < px.length && px[i] != null) {
                         t = pixelTexture(i, px[i]);
@@ -570,7 +603,11 @@ final class ShaderNode extends TextureView implements TextureView.SurfaceTexture
                             pixelTextures[i] = 0;
                             uploaded[i] = null;
                         }
-                        if (i < imgs.length && imgs[i] != null) t = texture(imgs[i], bitmaps[i]);
+                        if (compressedTex != null && i < compressedTex.length && compressedTex[i] != 0) {
+                            t = compressedTex[i];
+                        } else if (i < imgs.length && imgs[i] != null) {
+                            t = texture(imgs[i], bitmaps[i]);
+                        }
                     }
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t);
                 }

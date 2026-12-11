@@ -167,6 +167,7 @@ func (t *testSurface) BlurWindow() error {
 	t.onLoop(func() {
 		t.w.releaseKeys()
 		t.w.releaseMouseButtons()
+		t.w.cancelPan()
 	})
 	return nil
 }
@@ -421,6 +422,7 @@ var keyvals = map[string]uint32{
 	"pageup": 0xff55, "pagedown": 0xff56, "delete": 0xffff,
 	"shift": 0xffe1, "ctrl": 0xffe3, "control": 0xffe3, "mod": 0xffe3, "alt": 0xffe9, "option": 0xffe9,
 	"meta": 0xffeb, "super": 0xffeb, "cmd": 0xffeb,
+	"+": gdkKPAdd,
 }
 
 // GtkMovementStep's values for moveSteps.
@@ -450,9 +452,8 @@ var moveSteps = map[string]moveStep{
 
 // parseKey reads a key as Key takes it, with modifiers: its name, its GDK keyval and the state bits of the modifiers.
 func parseKey(key string) (name string, keyval, state uint32, err error) {
-	parts := strings.Split(strings.ToLower(key), "+")
-	name = parts[len(parts)-1]
-	for _, m := range parts[:len(parts)-1] {
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
+	for _, m := range modifiers {
 		switch m {
 		case "mod", "ctrl", "control":
 			state |= 1 << 2
@@ -481,7 +482,7 @@ func parseKey(key string) (name string, keyval, state uint32, err error) {
 
 // parseOneKey reads a key as KeyDown and KeyUp take it: one key, without modifiers.
 func parseOneKey(key string) (name string, keyval uint32, err error) {
-	if strings.Contains(key, "+") {
+	if mods, _ := driver.SplitKeyStroke(key); len(mods) != 0 {
 		return "", 0, fmt.Errorf("%q is not one key", key)
 	}
 	name, keyval, _, err = parseKey(key)
@@ -826,12 +827,12 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return nil
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	test := t.w.opts.test
 	if test == nil {
 		return errors.New("a running app uses the system's environment")
 	}
-	test.pin.Set(&env)
+	test.pin.Set(pin)
 	t.w.engine.Repin()
 	return nil
 }
@@ -875,12 +876,62 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	return err
 }
 
+var _ testhost.TraySurface = (*testSurface)(nil)
+
+// ClickTray implements testhost.TraySurface through the StatusNotifierItem
+// activation path on the GTK loop.
+func (t *testSurface) ClickTray(id uint32, button driver.MouseButton) error {
+	var index int
+	switch button {
+	case driver.MouseButtonLeft:
+		index = 0
+	case driver.MouseButtonRight:
+		index = 1
+	default:
+		return fmt.Errorf("unsupported tray click button %s", button)
+	}
+	var err error
+	t.onLoop(func() {
+		root := t.w.launcherRoot()
+		tr := root.trays[id]
+		if tr == nil {
+			trayBind()
+			if sessionBus() == 0 {
+				err = testhost.ErrNoTray
+				return
+			}
+			err = fmt.Errorf("no tray icon %d", id)
+			return
+		}
+		root.clickTray(tr, index)
+	})
+	return err
+}
+
 // ChoosePopup implements testhost.Surface: the context menu's item's action is activated and the popover pops down, as a click on the item does.
 func (t *testSurface) ChoosePopup(id uint32) error {
 	var err error
 	t.onLoop(func() {
 		w := t.w
 		if w.popover == 0 {
+			root := w.launcherRoot()
+			for _, tr := range root.trays {
+				if tr.popupID == 0 {
+					continue
+				}
+				if id == 0 {
+					root.trayMenuEvent(tr, 0, "closed")
+					return
+				}
+				for nativeID, item := range tr.menu.items {
+					if item.entry.ID == id {
+						root.trayMenuEvent(tr, nativeID, "clicked")
+						return
+					}
+				}
+				err = fmt.Errorf("the tray menu has no item %d", id)
+				return
+			}
 			if id != 0 {
 				err = fmt.Errorf("no context menu shows")
 			}

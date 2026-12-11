@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,17 +167,24 @@ func TestPlayCredentialsLeaveTheirValueOutOfErrors(t *testing.T) {
 	}
 }
 
-func testPlayServiceAccountJSON(t *testing.T, email, tokenURI string) ([]byte, string) {
-	t.Helper()
+var cachedPlayServiceAccountPEM = sync.OnceValues(func() (string, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
+		return "", err
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
+})
+
+func testPlayServiceAccountJSON(t *testing.T, email, tokenURI string) ([]byte, string) {
+	t.Helper()
+	pemText, err := cachedPlayServiceAccountPEM()
+	if err != nil {
 		t.Fatal(err)
 	}
-	pemText := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 	data, err := json.Marshal(map[string]string{
 		"type":         "service_account",
 		"client_email": email,
@@ -1070,18 +1078,19 @@ func TestPlayPublishCommand(t *testing.T) {
 	}{
 		{[]string{"-target", "android", "--track", "internal", "missing.aab"}, "open the App Bundle"},
 		{[]string{"-target", "android"}, "requires -track"},
-		{[]string{"-target", "android", "-track", "internal", "-cert", "package.cert"}, "-target android takes -track"},
+		{[]string{"-target", "android", "-track", "internal", "-platform", "ios"}, "-target android takes -track"},
 		{[]string{"-target", "android", "-track", "internal", "-store", "play"}, "-target android takes -track"},
 		{[]string{"-target", "android", "-track", "production", "-rollout", "NaN", "missing.aab"}, "strictly between 0 and 1"},
 		{[]string{"-target", "android", "-track", "production", "-rollout-action", "increase"}, "increase requires -rollout"},
 		{[]string{"-target", "android", "-track", "production", "-rollout-action", "complete", "-rollout", "0.5"}, "only rollout increase takes -rollout"},
 		{[]string{"-target", "android", "-track", "production", "-rollout-action", "resume", "-release-name", "Next"}, "apply only to bundle uploads"},
 		{[]string{"-target", "android", "-track", "production", "-in-app-update-priority", "6", "missing.aab"}, "priority must be between 0 and 5"},
-		{[]string{"-store", "play", "-track", "production", "-rollout", "0.1"}, "require -target android"},
+		{[]string{"-store", "play", "-track", "production", "-rollout", "0.1"}, "requires -target android or -store microsoft"},
 		{[]string{"-store", "play", "-version-code", "0"}, "version code must be a positive integer"},
 		{[]string{"-store", "appstore", "-changes-not-sent-for-review"}, "require Google Play"},
 		{[]string{"-target", "ios", "-track", "internal"}, "unknown target"},
-		{nil, "-cert is required"},
+		{nil, "name what to publish"},
+		{[]string{"-cert", "package.cert"}, "flag provided but not defined: -cert"},
 	} {
 		cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestCLIProcess$", "--", "publish"}, tc.args...)...)
 		cmd.Dir = t.TempDir()

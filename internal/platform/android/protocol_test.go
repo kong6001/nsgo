@@ -235,7 +235,7 @@ func TestJavaMessagesMatchTheBackend(t *testing.T) {
 		return string(data)
 	}
 	goSource, java := read("android.go"), read("java", "dev", "oneo", "nsgo", "Protocol.java")
-	for goName, javaName := range map[string]string{"msgBulkReply": "BULK_REPLY", "msgGeometryReport": "GEOMETRY_REPORT", "msgRecording": "RECORDING", "msgAssetReply": "ASSET_REPLY", "msgRecordingReport": "RECORDING_REPORT", "msgCookies": "COOKIES", "msgCookiesSet": "COOKIES_SET", "msgCanvasImage": "CANVAS_IMAGE", "msgCanvasRequest": "CANVAS_REQUEST", "msgPixelFrame": "PIXEL_FRAME", "msgDiskSpace": "DISK_SPACE", "msgDiskSpaceReply": "DISK_SPACE_REPLY", "msgPerfPanel": "PERF_PANEL", "msgPerfFrame": "PERF_FRAME", "msgDiscoveryReply": "DISCOVERY_REPLY", "msgPlayUpdateReply": "PLAY_UPDATE_REPLY", "msgShaderRelease": "SHADER_RELEASE", "msgDownloadReport": "DOWNLOAD_REPORT", "msgGPUEvent": "GPU_EVENT", "msgAudioOutputReport": "AUDIO_OUTPUT_REPORT", "msgCloudStorageReport": "CLOUD_STORAGE_REPORT", "msgCaptureReply": "CAPTURE_REPLY"} {
+	for goName, javaName := range map[string]string{"msgBulkReply": "BULK_REPLY", "msgGeometryReport": "GEOMETRY_REPORT", "msgRecording": "RECORDING", "msgAssetReply": "ASSET_REPLY", "msgRecordingReport": "RECORDING_REPORT", "msgCookies": "COOKIES", "msgCookiesSet": "COOKIES_SET", "msgCanvasImage": "CANVAS_IMAGE", "msgCanvasRequest": "CANVAS_REQUEST", "msgPixelFrame": "PIXEL_FRAME", "msgDiskSpace": "DISK_SPACE", "msgDiskSpaceReply": "DISK_SPACE_REPLY", "msgPerfPanel": "PERF_PANEL", "msgPerfFrame": "PERF_FRAME", "msgDiscoveryReply": "DISCOVERY_REPLY", "msgPlayUpdateReply": "PLAY_UPDATE_REPLY", "msgShaderRelease": "SHADER_RELEASE", "msgDownloadReport": "DOWNLOAD_REPORT", "msgGPUEvent": "GPU_EVENT", "msgAudioOutputReport": "AUDIO_OUTPUT_REPORT", "msgCloudStorageReport": "CLOUD_STORAGE_REPORT", "msgCaptureReply": "CAPTURE_REPLY", "msgAgeSignalsReply": "AGE_SIGNALS_REPLY", "msgAttestReport": "ATTEST_REPORT", "msgMemoryPressure": "MEMORY_PRESSURE"} {
 		g := regexp.MustCompile(`\b` + goName + ` += (\d+)`).FindStringSubmatch(goSource)
 		j := regexp.MustCompile(`static final int ` + javaName + ` = (\d+);`).FindStringSubmatch(java)
 		if g == nil || j == nil || g[1] != j[1] {
@@ -1090,6 +1090,13 @@ func TestReadEventMouse(t *testing.T) {
 			t.Errorf("%s: decoded %+v, want kind=%v id=%d pt=%+v page=%+v mods=%+v button=%v",
 				tc.name, ev, tc.kind, tc.id, tc.pt, tc.page, tc.wantMod, tc.button)
 		}
+	}
+	// EventPan copies Page into PagePosition and ScreenPosition.
+	panRaw := encode(0, driver.EventPan, 19, driver.Point{X: 12, Y: -4}, driver.Point{X: 80, Y: 120}, 0, 0, true)
+	panReader := reader{panRaw}
+	_, panEv, _ := readEvent(&panReader)
+	if panEv.PagePosition != (driver.Point{X: 80, Y: 120}) || panEv.ScreenPosition != panEv.PagePosition {
+		t.Errorf("pan event decoded %+v, want PagePosition and ScreenPosition {80 120}", panEv)
 	}
 	// Legacy payload without a trailing button byte decodes Button as MouseButtonNone.
 	legacy := encode(0, driver.EventMouseMove, 5, driver.Point{X: 2, Y: 3}, driver.Point{X: 2, Y: 3}, 1, 0, false)

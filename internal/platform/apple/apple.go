@@ -10,6 +10,7 @@ package apple
 import (
 	"runtime"
 	"structs"
+	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -67,10 +68,35 @@ var (
 	keyCallBacks, valueCBs     uintptr
 	cfArrayCreate              func(alloc uintptr, values *uintptr, n int, cb uintptr) uintptr
 	arrayCallBacks             uintptr
+	contentsFormatRGBA8        uintptr
 )
 
+var (
+	libsMu     sync.RWMutex
+	loadedLibs = map[string]uintptr{}
+	cfLib      uintptr
+	cgLib      uintptr
+)
+
+func loadOptional(path string) (uintptr, error) {
+	libsMu.RLock()
+	lib, ok := loadedLibs[path]
+	libsMu.RUnlock()
+	if ok {
+		return lib, nil
+	}
+	lib, err := purego.Dlopen(path, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	if err != nil {
+		return 0, err
+	}
+	libsMu.Lock()
+	loadedLibs[path] = lib
+	libsMu.Unlock()
+	return lib, nil
+}
+
 func load(path string) uintptr {
-	lib, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	lib, err := loadOptional(path)
 	if err != nil {
 		panic(err)
 	}
@@ -125,6 +151,8 @@ func constant(lib uintptr, name string) uintptr {
 func init() {
 	cf := load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 	cg := load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+	cfLib = cf
+	cgLib = cg
 	registerSyscall(&cfRelease, cf, "CFRelease")
 	registerSyscall(&cfRetain, cf, "CFRetain")
 	symCFStringCreateWithBytes = symbol(cf, "CFStringCreateWithBytes")
@@ -136,20 +164,26 @@ func init() {
 	arrayCallBacks = symbol(cf, "kCFTypeArrayCallBacks")
 	purego.RegisterLibFunc(&cgColorCreateSRGB, cg, "CGColorCreateSRGB")
 	loadText(cf, cg)
+	loadWord(cf)
 	loadSystem()
 	loadImage(cf, cg)
-	loadCanvas(cg)
-	loadAtlas(cf, cg)
-	loadCanvasLayer(cg)
+	loadSharedCG(cg)
 	loadBorders(cg)
+	loadSelectionLayer(cg)
+	loadTextBackgroundLayer(cg)
 	qc := load("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
 	purego.RegisterLibFunc(&caCurrentMediaTime, qc, "CACurrentMediaTime")
+	if addr, err := purego.Dlsym(qc, "kCAContentsFormatRGBA8Uint"); err == nil && addr != 0 {
+		contentsFormatRGBA8 = **(**uintptr)(unsafe.Pointer(&addr))
+	}
 	libObjc := load("/usr/lib/libobjc.A.dylib")
 	purego.RegisterLibFunc(&msgSendFloat64, libObjc, "objc_msgSend")
 	purego.RegisterLibFunc(&msgSendSetFloat64, libObjc, "objc_msgSend")
 	purego.RegisterLibFunc(&msgSendSetFloat32, libObjc, "objc_msgSend")
 	purego.RegisterLibFunc(&msgSendSetSize, libObjc, "objc_msgSend")
 	purego.RegisterLibFunc(&msgSendSetRect, libObjc, "objc_msgSend")
+	purego.RegisterLibFunc(&msgSendSetPoint, libObjc, "objc_msgSend")
+	purego.RegisterLibFunc(&msgSendPointID, libObjc, "objc_msgSend")
 	loadTimeZone()
 }
 
@@ -242,6 +276,45 @@ func Modifiers(flags uint) driver.Modifiers {
 // BoundsRect returns a Core Graphics rectangle for the driver's box.
 func BoundsRect(bounds driver.Bounds) CGRect {
 	return Rect(float64(bounds.Origin.X), float64(bounds.Origin.Y), float64(bounds.Size.Width), float64(bounds.Size.Height))
+}
+
+// SelectionGeometry measures a selection area's selection in area, converting each text's range and caret rectangles from its native view, so zooms and transforms around the texts count; text returns a text's native view, layout and box in that view.
+func SelectionGeometry(area objc.ID, ranges []driver.SelectedRange, focus driver.SelectedCaret, text func(driver.NodeID) (objc.ID, *Layout, driver.Bounds)) driver.SelectionGeometry {
+	convert := func(native objc.ID, box, rect driver.Bounds) driver.Bounds {
+		rect.Origin.X += box.Origin.X
+		rect.Origin.Y += box.Origin.Y
+		r := objc.Send[CGRect](area, Sel("convertRect:fromView:"), BoundsRect(rect), native)
+		return driver.Bounds{Origin: driver.Point{X: driver.Points(r.Origin.X), Y: driver.Points(r.Origin.Y)}, Size: driver.Size{Width: driver.Points(r.Size.Width), Height: driver.Points(r.Size.Height)}}
+	}
+	var geometry driver.SelectionGeometry
+	var boxes []driver.Bounds
+	measured := false
+	for _, r := range ranges {
+		native, layout, box := text(r.ID)
+		boxes = layout.RangeRects(r.Start, r.End, boxes[:0])
+		for _, rect := range boxes {
+			if rect.Size.Width <= 0 && rect.Size.Height <= 0 {
+				continue
+			}
+			b := convert(native, box, rect)
+			if !measured {
+				geometry.Range, measured = b, true
+				continue
+			}
+			a := geometry.Range
+			x, y := min(a.Origin.X, b.Origin.X), min(a.Origin.Y, b.Origin.Y)
+			geometry.Range = driver.Bounds{Origin: driver.Point{X: x, Y: y}, Size: driver.Size{
+				Width: max(a.Origin.X+a.Size.Width, b.Origin.X+b.Size.Width) - x, Height: max(a.Origin.Y+a.Size.Height, b.Origin.Y+b.Size.Height) - y,
+			}}
+		}
+	}
+	if focus.ID != 0 {
+		native, layout, box := text(focus.ID)
+		if rect, ok := layout.CaretRect(focus.Caret); ok {
+			geometry.Focus = convert(native, box, rect)
+		}
+	}
+	return geometry
 }
 
 // OptionalNSString returns a string, or nil for an empty accessibility attribute.

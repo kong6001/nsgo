@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.astro/
+.web-build/
+_live/
+public/gallery/
+public/live/

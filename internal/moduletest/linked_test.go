@@ -3,12 +3,13 @@ package moduletest
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
+	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -29,6 +30,11 @@ var unlinked = map[string][]string{
 		// Markdown and i18n formatting use NSGo's own compact implementations instead of goldmark and golang.org/x/text's plural/message/number tables.
 		"github.com/yuin/goldmark",
 		"golang.org/x/text/feature/plural", "golang.org/x/text/message", "golang.org/x/text/number",
+		"golang.org/x/text/language",
+		// YAML links only when an app asks for it.
+		"go.yaml.in/yaml/v3",
+		// Device attestation and its server-side App Attest verifier link only when imported.
+		"github.com/nsgo-dev/nsgo/attest", "github.com/nsgo-dev/nsgo/attest/appattest",
 	},
 	// The page decodes and encodes images with the browser's codecs, and links its 2D canvas player only when an app draws a canvas or icon. Web and mini-program builds also keep YAML, regexp, SVG/XML, updates/ed25519, mime and x/text unlinked when unused.
 	"js": {
@@ -39,12 +45,27 @@ var unlinked = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/updates",
 		"encoding/xml", "golang.org/x/text/language", "mime",
 	},
-	// Android's DNS resolver links only when an app uses Go networking of its own.
-	"android": {"net", "github.com/nsgo-dev/nsgo/internal/shaderir/glsl", "go.yaml.in/yaml/v3"},
-	// Only Android reads its resources from a zip, the APK. macOS and Windows verify updates through Sparkle/WinSparkle rather than Go's ed25519.
-	"darwin":  {"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/msl", "go.yaml.in/yaml/v3", "crypto/ed25519"},
-	"windows": {"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/hlsl", "go.yaml.in/yaml/v3", "crypto/ed25519"},
-	"linux":   {"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/glsl"},
+	// Android's DNS resolver links only when an app uses Go networking of its own; raster images decode in Java, APK assets read via imageload's ZipIndex without archive/zip, and pure-Go JPEG/GIF/WebP decoders and codescan stay unlinked.
+	"android": {
+		"net", "archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/glsl", "go.yaml.in/yaml/v3",
+		"image/jpeg", "image/gif", "golang.org/x/image/webp",
+		"github.com/nsgo-dev/nsgo/internal/platform/imagedecode",
+		"github.com/nsgo-dev/nsgo/internal/platform/codescan",
+	},
+	// macOS decodes raster images with CoreGraphics and verifies updates through Sparkle.
+	"darwin": {
+		"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/msl", "go.yaml.in/yaml/v3", "crypto/ed25519",
+		"image/png", "image/jpeg", "image/gif", "golang.org/x/image/webp",
+		"github.com/nsgo-dev/nsgo/internal/platform/imagedecode",
+	},
+	"windows": {
+		"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/hlsl", "go.yaml.in/yaml/v3", "crypto/ed25519",
+		"github.com/nsgo-dev/nsgo/internal/platform/codescan",
+	},
+	"linux": {
+		"archive/zip", "github.com/nsgo-dev/nsgo/internal/shaderir/glsl", "go.yaml.in/yaml/v3",
+		"github.com/nsgo-dev/nsgo/internal/platform/codescan",
+	},
 }
 
 // featureSymbols names each backend's entry points for shaders, canvases, videos, web views, native components and GPU views. Minimal apps must link none of them; testdata/features must link all of them.
@@ -97,6 +118,74 @@ var featureSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).configureGPU",
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).initPendingGPUs",
 	},
+}
+
+// serviceSymbols names, per target ("" for all), what handles the services testdata/services calls, which link only when an app asks for them (driver/features.go's service enablers): testdata/minimal must link none of them, and testdata/services all.
+var serviceSymbols = map[string][]string{
+	"": {
+		// An Access's checks, which ProvideAccess sets.
+		"github.com/nsgo-dev/nsgo/core.gateScopes",
+		// A tray icon's clicks, menus and panels, which NewTray sets.
+		"github.com/nsgo-dev/nsgo/core.(*Tray).clicked",
+	},
+	"darwin": {
+		"github.com/nsgo-dev/nsgo/internal/platform/macos.(*surface).authSession",
+		"github.com/nsgo-dev/nsgo/internal/platform/macos.setClipboardImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/macos.(*surface).permission",
+		"github.com/nsgo-dev/nsgo/internal/platform/macos.(*surface).openCamera",
+		"github.com/nsgo-dev/nsgo/internal/platform/macos.setMenuIcon",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.NewImageView",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.ImageInfo",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.(*Audio).Handle",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.HandleSpeech",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.(*Sensors).Handle",
+	},
+	"windows": {
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).authSession",
+		"github.com/nsgo-dev/nsgo/internal/platform/loopback.(*Sessions).Handle",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).setClipboardImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).permission",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).scanCode",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).menuIconBitmap",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).setImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).imageInfo",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).audioCommand",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).speech",
+		"github.com/nsgo-dev/nsgo/internal/platform/windows.(*window).sensorLocation",
+	},
+	"linux": {
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).authSession",
+		"github.com/nsgo-dev/nsgo/internal/platform/loopback.(*Sessions).Handle",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.setClipboardImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).permission",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).scanCode",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.menuIconPNG",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).setImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).imageInfo",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.(*window).audioCommand",
+		"github.com/nsgo-dev/nsgo/internal/platform/linux.handleGeoClue",
+	},
+	"android": {
+		"github.com/nsgo-dev/nsgo/internal/platform/android.(*surface).withoutScans",
+		"github.com/nsgo-dev/nsgo/internal/platform/android.(*surface).trackImages",
+		"github.com/nsgo-dev/nsgo/internal/platform/android.(*surface).stageAudio",
+	},
+	"js": {
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).authSession",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setClipboardImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).permission",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).scanCode",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setImage",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).imageInfo",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.speech",
+		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).sensor",
+	},
+}
+
+// restartSymbols start the program again, which an app links only by restarting (Scope.Restart) or, without nsgo_noupdates, through the update checks that may restart it.
+var restartSymbols = map[string][]string{
+	"darwin": {"github.com/nsgo-dev/nsgo/internal/backend.restarter.RestartApp"},
+	"linux":  {"github.com/nsgo-dev/nsgo/internal/backend.restarter.RestartApp"},
 }
 
 // featurePackages names the optional packages testdata/features must link per target.
@@ -267,6 +356,28 @@ func TestNetworkWatchersLinkOnUse(t *testing.T) {
 	}
 }
 
+// TestWebSVGLinksNoXML verifies that a web build drawing SVG icons through
+// Icon, SVGView, Drawing.DrawSVGIn and icons/lucide renders them via the
+// browser without linking encoding/xml or the Go SVG parser.
+func TestWebSVGLinksNoXML(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	linked, syms := linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/svgapp", "js", "wasm", "")
+	if linked["encoding/xml"] {
+		t.Error("web app drawing SVG icons links encoding/xml")
+	}
+	if syms["github.com/nsgo-dev/nsgo/internal/driver.parseSVGTree"] {
+		t.Error("web app drawing SVG icons links internal/driver.parseSVGTree")
+	}
+	if !syms["github.com/nsgo-dev/nsgo/internal/driver.ParseSVG"] {
+		t.Error("web app drawing SVG icons does not link internal/driver.ParseSVG")
+	}
+	if !syms["github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).canvasImageResolver"] {
+		t.Error("web app drawing SVG icons does not enable canvas image playback")
+	}
+}
+
 // TestAutomationAppLinks verifies that calling automation.Register in ordinary
 // app source brings no automation code into the release.
 func TestAutomationAppLinks(t *testing.T) {
@@ -283,6 +394,35 @@ func TestAutomationAppLinks(t *testing.T) {
 }
 
 // TestFeatureAppLinks verifies that an app constructing a shader, canvas, video, web view, native component and GPU view links each backend's implementation for all of them.
+// TestServiceAppLinks checks that each backend links a service's handling when an app calls it, and not otherwise: an app showing one text links none, and, built as nsgo build builds an app of the none channel (nsgo_noupdates), nothing that restarts it.
+func TestServiceAppLinks(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	for _, target := range linkTargets {
+		t.Run(target[0]+"_"+target[1], func(t *testing.T) {
+			t.Parallel()
+			want := append(append([]string(nil), serviceSymbols[""]...), serviceSymbols[target[0]]...)
+			_, syms := linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/services", target[0], target[1], "")
+			for _, sym := range append(want, restartSymbols[target[0]]...) {
+				if !syms[sym] {
+					t.Errorf("an app calling the services does not link %s", sym)
+				}
+			}
+			minTags := ""
+			if len(restartSymbols[target[0]]) > 0 {
+				minTags = "nsgo_noupdates"
+			}
+			_, syms = linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/minimal", target[0], target[1], minTags)
+			for _, sym := range append(want, restartSymbols[target[0]]...) {
+				if syms[sym] {
+					t.Errorf("an app showing one text links %s", sym)
+				}
+			}
+		})
+	}
+}
+
 func TestFeatureAppLinks(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("needs the go command")
@@ -303,6 +443,80 @@ func TestFeatureAppLinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPrecompiledShaderWebLinksNoParser verifies that a web build of an app
+// using custom precompiled shaders links GLSL emission and shader rendering
+// without linking go/parser, go/ast, go/scanner or internal/shader, and that
+// with nsgo_nokage (which nsgo build adds automatically for release builds
+// without runtime Kage compilation) those packages are absent from both the
+// linked binary and go list -deps.
+func TestPrecompiledShaderWebLinksNoParser(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	t.Run("link_nsgo_nokage", func(t *testing.T) {
+		t.Parallel()
+		linked, syms := linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/shaderir", "js", "wasm", "nsgo_nokage")
+		if !linked["github.com/nsgo-dev/nsgo/internal/shaderir/glsl"] {
+			t.Errorf("precompiled shader web build does not link internal/shaderir/glsl")
+		}
+		if !syms["github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setShader"] {
+			t.Errorf("precompiled shader web build does not link web.(*surface).setShader")
+		}
+		for _, pkg := range []string{
+			"go/parser",
+			"go/ast",
+			"go/scanner",
+			"github.com/nsgo-dev/nsgo/internal/shader",
+			"github.com/nsgo-dev/nsgo/internal/shader/wgsl",
+		} {
+			if linked[pkg] {
+				t.Errorf("precompiled shader web build (nsgo_nokage) links %s", pkg)
+			}
+		}
+	})
+	t.Run("link_default", func(t *testing.T) {
+		t.Parallel()
+		linked, syms := linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/shaderir", "js", "wasm", "")
+		if !linked["github.com/nsgo-dev/nsgo/internal/shaderir/glsl"] {
+			t.Errorf("precompiled shader web build does not link internal/shaderir/glsl")
+		}
+		if !syms["github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).setShader"] {
+			t.Errorf("precompiled shader web build does not link web.(*surface).setShader")
+		}
+		for _, pkg := range []string{
+			"go/parser",
+			"go/scanner",
+			"github.com/nsgo-dev/nsgo/internal/shader",
+			"github.com/nsgo-dev/nsgo/internal/shader/wgsl",
+		} {
+			if linked[pkg] {
+				t.Errorf("precompiled shader web build (default) links %s", pkg)
+			}
+		}
+	})
+	t.Run("deps_nsgo_nokage", func(t *testing.T) {
+		t.Parallel()
+		cmd := exec.Command("go", "list", "-deps", "-tags=nsgo_nokage", "-f", "{{.ImportPath}}", "./testdata/shaderir", modulePath+"/core", modulePath+"/gpu")
+		cmd.Dir = moduleRoot
+		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go list: %v\n%s", err, stderr.Bytes())
+		}
+		deps := map[string]bool{}
+		for pkg := range strings.FieldsSeq(string(out)) {
+			deps[pkg] = true
+		}
+		for _, pkg := range []string{"go/parser", "go/ast", "go/scanner", "github.com/nsgo-dev/nsgo/internal/shader"} {
+			if deps[pkg] {
+				t.Errorf("js/wasm build with nsgo_nokage imports %s", pkg)
+			}
+		}
+	})
 }
 
 // TestAndroidDNSLinks verifies that building for Android with nsgo_android_dns (which nsgo build adds when an app imports net) links Android's DNS resolver.
@@ -423,35 +637,80 @@ func linkedPackagesOf(t *testing.T, dir, goos, goarch, tags string) map[string]b
 	return packages
 }
 
+type linkedBuildKey struct {
+	dir, goos, goarch, tags string
+}
+
+type linkedBuildResult struct {
+	once    sync.Once
+	linked  map[string]bool
+	symbols map[string]bool
+	err     error
+	output  string
+}
+
+var (
+	linkedCacheMu  sync.Mutex
+	linkedCache    = map[linkedBuildKey]*linkedBuildResult{}
+	linkedBuildSem = make(chan struct{}, 2)
+)
+
 // linkedPackagesAndSymbolsOf also keeps concrete linker symbols for optional backend methods.
 func linkedPackagesAndSymbolsOf(t *testing.T, dir, goos, goarch, tags string) (map[string]bool, map[string]bool) {
 	t.Helper()
-	cmd := exec.Command("go", "build", "-trimpath", "-tags="+tags, "-ldflags=-dumpdep", "-o", os.DevNull, dir)
-	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0", "GOFLAGS=")
-	var dump bytes.Buffer
-	cmd.Stderr = &dump
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, dump.Bytes())
+	key := linkedBuildKey{dir: dir, goos: goos, goarch: goarch, tags: tags}
+	linkedCacheMu.Lock()
+	entry := linkedCache[key]
+	if entry == nil {
+		entry = &linkedBuildResult{}
+		linkedCache[key] = entry
 	}
-	linked := map[string]bool{}
-	symbols := map[string]bool{}
-	sc := bufio.NewScanner(&dump)
-	sc.Buffer(nil, 1<<20)
-	for sc.Scan() {
-		from, to, ok := strings.Cut(sc.Text(), " -> ")
-		if !ok {
-			continue
+	linkedCacheMu.Unlock()
+
+	entry.once.Do(func() {
+		// Serialize go build invocations inside moduletest so parallel subtests do
+		// not launch 10+ concurrent cross-compilers that thrash the CPU and compile
+		// overlapping uncached packages simultaneously. Omit -trimpath so builds
+		// reuse the host/CI build cache (linker -dumpdep output is unaffected).
+		linkedBuildSem <- struct{}{}
+		defer func() { <-linkedBuildSem }()
+
+		// GOFLAGS= drops the caller's flags, so the build skips VCS stamping itself: it needs no VCS metadata, which a checkout copied without usable git state cannot give.
+		// -s -w skips DWARF and symbol table emission on the discarded output binary while keeping -dumpdep identical.
+		cmd := exec.Command("go", "build", "-p=2", "-buildvcs=false", "-tags="+tags, "-ldflags=-s -w -dumpdep", "-o", os.DevNull, dir)
+		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0", "GOFLAGS=")
+		var dump bytes.Buffer
+		cmd.Stderr = &dump
+		if err := cmd.Run(); err != nil {
+			entry.err = err
+			entry.output = dump.String()
+			return
 		}
-		to, _, _ = strings.Cut(to, " ")
-		if pseudoSymbol(from) || pseudoSymbol(to) {
-			continue
+		linked := map[string]bool{}
+		symbols := map[string]bool{}
+		sc := bufio.NewScanner(&dump)
+		sc.Buffer(nil, 1<<20)
+		for sc.Scan() {
+			from, to, ok := strings.Cut(sc.Text(), " -> ")
+			if !ok {
+				continue
+			}
+			to, _, _ = strings.Cut(to, " ")
+			if pseudoSymbol(from) || pseudoSymbol(to) {
+				continue
+			}
+			symbols[to] = true
+			if pkg := symbolPackage(to); pkg != symbolPackage(from) {
+				linked[pkg] = true
+			}
 		}
-		symbols[to] = true
-		if pkg := symbolPackage(to); pkg != symbolPackage(from) {
-			linked[pkg] = true
-		}
+		entry.linked = linked
+		entry.symbols = symbols
+	})
+	if entry.err != nil {
+		t.Fatalf("go build: %v\n%s", entry.err, entry.output)
 	}
-	return linked, symbols
+	return entry.linked, entry.symbols
 }
 
 // pseudoSymbol reports whether sym is no code of its package's: the
@@ -493,19 +752,16 @@ func TestIOSPrivateAutomationLookupsAreGated(t *testing.T) {
 	}
 	listFiles := func(pkg, tags string) (dir string, files []string) {
 		t.Helper()
-		cmd := exec.Command("go", "list", "-tags="+tags, "-json=Dir,GoFiles", pkg)
-		cmd.Dir = moduleRoot
-		cmd.Env = append(os.Environ(), "GOOS=ios", "GOARCH=arm64", "CGO_ENABLED=1", "GOFLAGS=")
-		out, err := cmd.CombinedOutput()
+		ctx := build.Default
+		ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = "ios", "arm64", true
+		ctx.BuildTags = nil
+		if tags != "" {
+			ctx.BuildTags = strings.Split(tags, ",")
+		}
+		dir = filepath.Join(moduleRoot, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
+		p, err := ctx.ImportDir(dir, 0)
 		if err != nil {
-			t.Fatalf("go list -tags=%s %s: %v\n%s", tags, pkg, err, out)
-		}
-		var p struct {
-			Dir     string
-			GoFiles []string
-		}
-		if err := json.Unmarshal(out, &p); err != nil {
-			t.Fatal(err)
+			t.Fatalf("ImportDir(%s, tags=%q): %v", pkg, tags, err)
 		}
 		return p.Dir, p.GoFiles
 	}
@@ -574,16 +830,16 @@ func TestMiniProgramAutomationIsGated(t *testing.T) {
 	}
 	listFiles := func(pkg, tags string) []string {
 		t.Helper()
-		cmd := exec.Command("go", "list", "-tags="+tags, "-json=GoFiles", pkg)
-		cmd.Dir = moduleRoot
-		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm", "CGO_ENABLED=0", "GOFLAGS=")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("go list -tags=%s %s: %v\n%s", tags, pkg, err, out)
+		ctx := build.Default
+		ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = "js", "wasm", false
+		ctx.BuildTags = nil
+		if tags != "" {
+			ctx.BuildTags = strings.Split(tags, ",")
 		}
-		var p struct{ GoFiles []string }
-		if err := json.Unmarshal(out, &p); err != nil {
-			t.Fatal(err)
+		dir := filepath.Join(moduleRoot, filepath.FromSlash(strings.TrimPrefix(pkg, "./")))
+		p, err := ctx.ImportDir(dir, 0)
+		if err != nil {
+			t.Fatalf("ImportDir(%s, tags=%q): %v", pkg, tags, err)
 		}
 		return p.GoFiles
 	}
@@ -626,5 +882,117 @@ func TestMiniProgramAutomationIsGated(t *testing.T) {
 		if linked[pkg] {
 			t.Errorf("release minimal mini-program build unexpectedly links %s", pkg)
 		}
+	}
+}
+
+// TestGPUShaderTranslatorImports verifies that package gpu imports only the
+// shader translators its target platform can run, while nsgotest, nsgocheck and
+// nsgo_allshaders import all four translators (and nsgo_noshader imports none).
+func TestGPUShaderTranslatorImports(t *testing.T) {
+	const (
+		mslPkg  = modulePath + "/internal/shaderir/msl"
+		hlslPkg = modulePath + "/internal/shaderir/hlsl"
+		glslPkg = modulePath + "/internal/shaderir/glsl"
+		wgslPkg = modulePath + "/internal/shaderir/wgsl"
+	)
+	allTranslators := []string{mslPkg, hlslPkg, glslPkg, wgslPkg}
+	dir := filepath.Join(moduleRoot, "gpu")
+
+	cases := []struct {
+		name, goos, goarch, tags string
+		want                     []string
+	}{
+		{name: "web_release", goos: "js", goarch: "wasm", want: []string{glslPkg, wgslPkg}},
+		{name: "web_dev", goos: "js", goarch: "wasm", tags: "nsgodev", want: []string{glslPkg, wgslPkg}},
+		{name: "minigame_webgl", goos: "js", goarch: "wasm", tags: "nsgominiprogram,nsgominigame", want: []string{glslPkg}},
+		{name: "miniprogram_noshader", goos: "js", goarch: "wasm", tags: "nsgominiprogram,nsgo_noshader"},
+		{name: "harmonyos", goos: "js", goarch: "wasm", tags: "nsgoharmony", want: []string{glslPkg}},
+		{name: "darwin", goos: "darwin", goarch: "arm64", want: []string{mslPkg}},
+		{name: "ios", goos: "ios", goarch: "arm64", want: []string{mslPkg}},
+		{name: "windows", goos: "windows", goarch: "amd64", want: []string{hlslPkg}},
+		{name: "linux", goos: "linux", goarch: "amd64", want: []string{glslPkg}},
+		{name: "android", goos: "android", goarch: "arm64", want: []string{glslPkg}},
+		{name: "web_allshaders", goos: "js", goarch: "wasm", tags: "nsgo_allshaders", want: allTranslators},
+		{name: "web_nsgocheck", goos: "js", goarch: "wasm", tags: "nsgocheck", want: allTranslators},
+		{name: "web_nsgotest", goos: "js", goarch: "wasm", tags: "nsgotest", want: allTranslators},
+		{name: "darwin_allshaders", goos: "darwin", goarch: "arm64", tags: "nsgo_allshaders", want: allTranslators},
+		{name: "noshader_overrides_allshaders", goos: "darwin", goarch: "arm64", tags: "nsgo_noshader,nsgo_allshaders"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := build.Default
+			ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = tc.goos, tc.goarch, false
+			ctx.BuildTags = nil
+			if tc.tags != "" {
+				ctx.BuildTags = strings.Split(tc.tags, ",")
+			}
+			p, err := ctx.ImportDir(dir, 0)
+			if err != nil {
+				t.Fatalf("ImportDir(gpu, %s/%s tags=%q): %v", tc.goos, tc.goarch, tc.tags, err)
+			}
+			for _, pkg := range allTranslators {
+				got := slices.Contains(p.Imports, pkg)
+				want := slices.Contains(tc.want, pkg)
+				if got != want {
+					t.Errorf("gpu on %s/%s (tags=%q) imports %s = %t, want %t", tc.goos, tc.goarch, tc.tags, pkg, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestGPUAppShaderTranslatorLinks builds testdata/gpuapp (which compiles WGSL
+// pipelines through gpu.PipelineCache) and verifies that Go's linker keeps only
+// the shader translators each target can run, while nsgo_allshaders links all four.
+func TestGPUAppShaderTranslatorLinks(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	const (
+		mslPkg  = modulePath + "/internal/shaderir/msl"
+		hlslPkg = modulePath + "/internal/shaderir/hlsl"
+		glslPkg = modulePath + "/internal/shaderir/glsl"
+		wgslPkg = modulePath + "/internal/shaderir/wgsl"
+	)
+	allTranslators := []string{mslPkg, hlslPkg, glslPkg, wgslPkg}
+	appDir := moduleRoot + "/testdata/gpuapp"
+
+	for _, tc := range []struct {
+		name, goos, goarch, tags string
+		want                     []string
+	}{
+		{name: "web", goos: "js", goarch: "wasm", want: []string{glslPkg, wgslPkg}},
+		{name: "minigame_webgl", goos: "js", goarch: "wasm", tags: "nsgominiprogram,nsgominigame", want: []string{glslPkg}},
+		{name: "darwin_arm64", goos: "darwin", goarch: "arm64", want: []string{mslPkg}},
+		{name: "windows_amd64", goos: "windows", goarch: "amd64", want: []string{hlslPkg}},
+		{name: "linux_amd64", goos: "linux", goarch: "amd64", want: []string{glslPkg}},
+		{name: "android_arm64", goos: "android", goarch: "arm64", want: []string{glslPkg}},
+		{name: "web_allshaders", goos: "js", goarch: "wasm", tags: "nsgo_allshaders", want: allTranslators},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			linked := linkedPackagesOf(t, appDir, tc.goos, tc.goarch, tc.tags)
+			for _, pkg := range allTranslators {
+				got := linked[pkg]
+				want := slices.Contains(tc.want, pkg)
+				if got != want {
+					t.Errorf("gpuapp on %s/%s (tags=%q) links %s = %t, want %t", tc.goos, tc.goarch, tc.tags, pkg, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestSoftwareGPUNeedsNoLinkedTranslator runs testdata/softgpucache without nsgotest's tags, so the software GPU creates a storage-buffer pipeline with a PipelineCache attached while only the host's app-build translators are linked: GLSL 3.30 and ES 3.00 on Linux, which reject storage buffers (#3686).
+func TestSoftwareGPUNeedsNoLinkedTranslator(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	cmd := exec.Command("go", "run", "-buildvcs=false", "./testdata/softgpucache")
+	cmd.Dir = moduleRoot
+	// GOFLAGS= drops the caller's flags, nsgotest's tags among them.
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go run ./testdata/softgpucache: %v\n%s", err, out)
 	}
 }

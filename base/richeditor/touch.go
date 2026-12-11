@@ -12,6 +12,8 @@ const (
 	doubleTapWindow = 300 * time.Millisecond
 	// doubleTapSlop is how far from the first tap, in points, a second one still counts.
 	doubleTapSlop = 24.0
+	// sweepSlop is how far a long press's finger moves, in points, before it sweeps.
+	sweepSlop = 8.0
 	// wordSlop is how far beside a word's box a long press still lands on the word.
 	wordSlop = 4.0
 	// handleWidth is the width of a handle's touch hit area, centered on its end.
@@ -20,6 +22,10 @@ const (
 	knobRoom = 16.0
 	// knobSize is the knob's default diameter.
 	knobSize = 10.0
+	// stemWidth is the width of the bar a handle draws along the selection's edge.
+	stemWidth = 2.0
+	// handleSlop is how far beyond its box a handle still takes a touch.
+	handleSlop = 8.0
 )
 
 type handleEdge uint8
@@ -56,12 +62,16 @@ type editMenuState struct {
 
 // touchState holds a View's touch selection, handles, long-press sweep and edit menu state.
 type touchState struct {
-	hasRange   bool
-	from, to   int
-	drag       *handleDrag
-	hasSweep   bool
-	sweepFrom  int
-	sweepTo    int
+	hasRange  bool
+	from, to  int
+	drag      *handleDrag
+	hasSweep  bool
+	sweepFrom int
+	sweepTo   int
+	// dragged says the touch now ending dragged a handle: the platform may report it as a tap of the content where it went down.
+	dragged bool
+	// pressPage is where on the page the long press that armed the sweep is held.
+	pressPage  core.Point
 	hasLastTap bool
 	lastTap    core.Point
 	lastTapAt  time.Time
@@ -82,7 +92,7 @@ func rectContains(r Rect2, pt core.Point, slop float64) bool {
 	return x >= r.X-slop && x <= r.X+r.Width+slop && y >= r.Y-slop && y <= r.Y+r.Height+slop
 }
 
-// sweepSelection is the selection a long-press sweep makes from the pressed word to the word under the finger: the pressed word and every word up to the finger's.
+// sweepSelection keeps the initial range and extends it to the target range.
 func sweepSelection(wordFrom, wordTo, atFrom, atTo int) (anchor, head int) {
 	switch {
 	case atTo > wordTo:
@@ -202,6 +212,10 @@ func (v *rv) forgetTap() {
 
 // tap handles a tap on a touch screen: single tap places the caret (or reopens the edit menu on the current touch selection / toggles it on the caret), double tap selects a word and triple tap selects the textblock.
 func (v *rv) tap(pt, page core.Point, mods core.Modifiers, clicks int) {
+	if v.touch.dragged {
+		v.touch.dragged = false
+		return
+	}
 	now := v.cx.Now()
 	var n int
 	if v.touch.hasLastTap {
@@ -269,9 +283,12 @@ func (v *rv) tap(pt, page core.Point, mods core.Modifiers, clicks int) {
 }
 
 // longPress selects the word (or selectable leaf) under the finger, or places the caret on blank space, arms a word-by-word sweep, and opens the edit menu on lift.
-func (v *rv) longPress(pt, _ core.Point) {
+func (v *rv) longPress(pt, page core.Point) {
+	// Focus is applied after layout. Queue it during the long press, while
+	// user activation still lets a confined editor take focus.
+	defer v.sinkRef.Focus()
 	v.forgetTap()
-	v.sinkRef.Focus()
+	v.touch.pressPage = page
 	x, y := float64(pt.X), float64(pt.Y)
 	st := v.s.State()
 	doc := st.Doc
@@ -293,7 +310,6 @@ func (v *rv) longPress(pt, _ core.Point) {
 			sel = NewTextSelection(doc.Resolve(pos), nil)
 		}
 	}
-	v.clearSink()
 	v.closeEditMenu()
 	if !sel.Empty() {
 		v.touch.hasRange, v.touch.from, v.touch.to = true, sel.From(), sel.To()
@@ -321,7 +337,7 @@ func (v *rv) wordUnder(pt core.Point, pos int) (int, int, bool) {
 	if !r.Parent().InlineContent() {
 		return 0, 0, false
 	}
-	a, z := wordAround(r)
+	a, z := v.wordAt(pt, pos)
 	if a >= z {
 		return 0, 0, false
 	}
@@ -356,17 +372,23 @@ func (v *rv) takeTouchSelection() {
 	v.openEditMenu()
 }
 
-func (v *rv) sweepArmed() bool {
-	return v.touch.hasSweep
+// sweepArmed reports whether a move to page sweeps on from a long press: its finger has left where it pressed. The content moving under a finger held still, as when the keyboard the press brings up scrolls the page, sweeps nothing.
+func (v *rv) sweepArmed(page core.Point) bool {
+	return v.touch.hasSweep && !nearPoint(v.touch.pressPage, page, sweepSlop)
 }
 
 func (v *rv) touchDown() {
+	v.touch.dragged = false
 	v.touch.hasSweep = false
 	v.touch.sweeping = false
 	v.touch.menuOnLift = false
 }
 
 func (v *rv) touchUp() {
+	// A sweep extends the word of a long press while its finger stays down: a later touch scrolls or taps. The press also ends as the sweep takes its touch.
+	if !v.touch.sweeping {
+		v.touch.hasSweep = false
+	}
 	open := v.touch.menuOnLift && !v.touch.sweeping
 	v.touch.menuOnLift = false
 	if open {
@@ -398,7 +420,7 @@ func (v *rv) sweepTo(page core.Point) {
 	r := doc.Resolve(pos)
 	a, z := pos, pos
 	if r.Parent().InlineContent() {
-		wa, wz := wordAround(r)
+		wa, wz := v.wordAt(at, pos)
 		if wa < wz {
 			a, z = wa, wz
 		}
@@ -513,6 +535,7 @@ func (v *rv) endHandleDrag() {
 		return
 	}
 	v.touch.drag = nil
+	v.touch.dragged = true
 	v.bumpTouch()
 	v.openEditMenu()
 }
@@ -596,7 +619,6 @@ func (v *rv) editAction(act core.EditAction) {
 	case core.EditCut:
 		v.cut()
 	case core.EditSelectAll:
-		v.clearSink()
 		v.s.Run(SelectAll)
 		v.takeTouchSelection()
 	}
@@ -642,19 +664,33 @@ func (v *rv) handleView(cx *core.Scope, edge handleEdge) core.Node {
 		Style:         core.Style{Height: core.Pt(knobRoom), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 		Children:      []core.Node{knob},
 	}
+	// The stem runs along the selected text's edge, in the knob's color.
+	stem := core.View{
+		Class:         v.p.Classes.SelectionHandle,
+		PointerEvents: core.PointerEventsNone,
+		StyleFunc: func() core.Style {
+			return v.looks.Get().SelectionHandle.Merge(core.Style{Width: core.Pt(stemWidth), Height: core.Pct(100), CornerRadius: stemWidth / 2})
+		},
+	}
 	line := core.View{
 		PointerEvents: core.PointerEventsNone,
 		StyleFunc: func() core.Style {
 			h := max(at.Get().r.Height-knobRoom, 0)
-			return core.Style{Height: core.Pt(core.Points(h))}
+			return core.Style{Height: core.Pt(core.Points(h)), AlignItems: core.AlignCenter}
 		},
+		Children: []core.Node{stem},
 	}
 	kids := []core.Node{line, slot}
+	slop := core.Edges{Right: handleSlop, Bottom: handleSlop}
 	if edge == edgeStart {
 		kids = []core.Node{slot, line}
+		slop = core.Edges{Top: handleSlop, Left: handleSlop}
 	}
 	return core.View{
 		TestID: id,
+		// A finger finds a handle a little past its knob, away from the
+		// other handle, which a short selection brings close.
+		HitSlop: slop,
 		StyleFunc: func() core.Style {
 			s := at.Get()
 			st := core.Style{

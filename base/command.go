@@ -94,7 +94,9 @@ type Command struct {
 	// gets them and the query, and must not change them.
 	Filter      func(items []CommandItem, query string) []CommandItem
 	Placeholder string
-	AutoFocus   bool
+	// PlaceholderFunc replaces Placeholder and may change.
+	PlaceholderFunc func() string
+	AutoFocus       bool
 	// ExpandOnSearch shows no rows, nor Empty, Pending or the error, until
 	// the query holds more than spaces, and ExpandedClass and ExpandedStyle
 	// join the command's from then on, for a height the rows fill.
@@ -118,8 +120,10 @@ type Command struct {
 	// NoSeparator leaves the separators between sections out.
 	NoSeparator bool
 	// SearchLabel names the field for assistive technology, over Label.
-	SearchLabel string
-	Ref         *CommandRef
+	// SearchLabelFunc replaces SearchLabel and may change.
+	SearchLabel     string
+	SearchLabelFunc func() string
+	Ref             *CommandRef
 
 	Class          string
 	Style          core.Style
@@ -640,11 +644,17 @@ func (c Command) Render(cx *core.Scope) core.Node {
 		if c.SearchPrefix != nil {
 			bar = append(bar, c.SearchPrefix)
 		}
-		label := c.SearchLabel
-		if label == "" {
+		label, labelFunc := c.SearchLabel, c.SearchLabelFunc
+		if labelFunc != nil {
+			read := labelFunc
+			label = ""
+			labelFunc = func() string {
+				return cmp.Or(read(), c.Label)
+			}
+		} else if label == "" {
 			label = c.Label
 		}
-		bar = append(bar, drawnField(c.SearchField, core.Input{Ref: field, Value: query, Placeholder: c.Placeholder, AutoFocus: c.AutoFocus, Label: label,
+		bar = append(bar, drawnField(c.SearchField, core.Input{Ref: field, Value: query, Placeholder: c.Placeholder, PlaceholderFunc: c.PlaceholderFunc, AutoFocus: c.AutoFocus, Label: label, LabelFunc: labelFunc,
 			// A touch keyboard's return key chooses and keeps the field.
 			SubmitBehavior: core.SubmitBehaviorSubmit, Class: c.SearchClass, Style: c.SearchStyle,
 			InputSource: c.InputSource, KeepInputSource: c.KeepInputSource,
@@ -754,7 +764,7 @@ func commandEntry(cx *core.Scope, item CommandItem) CommandEntry {
 	e := CommandEntry{ID: item.ID, Label: item.Label, Description: item.Description, Keywords: item.Keywords, Group: item.Group, Shortcut: item.Shortcut,
 		Icon: item.Icon, Leading: item.Leading, Trailing: item.Trailing, Disabled: item.Disabled, Checked: item.Checked}
 	if item.Shortcut != "" {
-		e.ShortcutLabel = core.Untracked(cx, func() string { return cx.KeyLabel(item.Shortcut) })
+		e.ShortcutLabel = cx.KeyLabel(item.Shortcut)
 	}
 	return e
 }

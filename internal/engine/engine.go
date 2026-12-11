@@ -4,7 +4,6 @@ package engine
 
 import (
 	"context"
-	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // SharedMounter is a Platform that applies each batch within Mount, on
@@ -132,9 +132,9 @@ func (o observed) Mount(b *driver.MountBatch) {
 			if slices.Contains(answered, i) {
 				continue
 			}
-			if o.takePhoto != nil && b.Items[i].Kind == driver.ItemTakePhoto && b.Items[i].Pick != nil {
+			if o.takePhoto != nil && b.Items[i].Kind == driver.ItemTakePhoto && b.Items[i].Pick() != nil {
 				item := b.Items[i]
-				o.takePhoto(*item.Pick, func(photo *driver.PickedFile, err error) {
+				o.takePhoto(*item.Pick(), func(photo *driver.PickedFile, err error) {
 					ev := driver.Event{Kind: driver.EventPick, Count: item.Count}
 					switch {
 					case err != nil:
@@ -184,7 +184,7 @@ func answerable(kind driver.ItemKind) bool {
 
 // answerScan answers it, a code to scan, from o's scanCode instead of the platform's camera.
 func (o observed) answerScan(it driver.MountItem) {
-	o.scanCode(*it.Scan, func(code *driver.ScannedCode, err error) {
+	o.scanCode(*it.Scan(), func(code *driver.ScannedCode, err error) {
 		ev := driver.Event{Kind: driver.EventPick, Count: it.Count}
 		switch {
 		case err != nil:
@@ -211,6 +211,8 @@ type Options struct {
 	Environment driver.Environment
 	// NetworkWatcher reads and follows the system route on the app's first network read.
 	NetworkWatcher driver.NetworkWatcher
+	// EnvProbe resolves deferred environment groups (driver.EnvLazy) on first read.
+	EnvProbe driver.EnvProbe
 	// Updater is known before the app runs, without a network request.
 	Updater driver.UpdaterState
 	// Clock runs the app's timers; the system's when nil.
@@ -231,6 +233,8 @@ type Options struct {
 	// Appearance is the appearance the app starts in, forced as
 	// Scope.SetAppearance forces it; the system's by default.
 	Appearance driver.Appearance
+	// AuthoredFontSizes uses the app's own font sizes as the baseline instead of scaling text by Environment.TypeScale (core.RootOptions.AuthoredFontSizes).
+	AuthoredFontSizes bool
 	// Host is what an embedding host gives the view the app runs in.
 	Host HostOptions
 	// Windows, set where the platform opens windows, are the main
@@ -254,10 +258,11 @@ type Options struct {
 	// main thread: a platform whose scheduler would put it on slower
 	// cores raises its priority here.
 	Thread func()
-	// Observe sees each batch of every surface before the platform does, and Event each event the platform reports, with the surface's number (0 for the first), as a test host follows the app; Pin turns each environment the platform reports into the app's. None may block.
-	Observe func(surface uint32, b *driver.MountBatch)
-	Event   func(surface uint32, ev driver.Event)
-	Pin     func(driver.Environment) driver.Environment
+	// Observe sees each batch of every surface before the platform does, Event each event the platform reports, and FrameRate each preferred frame rate change, with the surface's number (0 for the first), as a test host follows the app; Pin turns each environment the platform reports into the app's. None may block.
+	Observe   func(surface uint32, b *driver.MountBatch)
+	Event     func(surface uint32, ev driver.Event)
+	FrameRate func(surface uint32, rate core.FrameRateRange)
+	Pin       func(driver.Environment) driver.Environment
 	// Clipboard, with Observe, is the clipboard of a test's own, which
 	// the app's clipboard commands use instead of the platform's.
 	Clipboard *driver.MemoryClipboard
@@ -371,16 +376,17 @@ type Engine struct {
 
 // runner is what an app's surfaces share.
 type runner struct {
-	mu      sync.Mutex
-	event   func(uint32, driver.Event)
-	pin     func(driver.Environment) driver.Environment
-	raw     driver.Environment // the first surface's last, before pinning
-	host    HostEnvironment
-	queue   []message
-	stopped bool // protected by mu; stopped engines reject new messages
-	wake    chan struct{}
-	done    chan struct{}
-	exited  chan struct{}
+	mu                sync.Mutex
+	event             func(uint32, driver.Event)
+	pin               func(driver.Environment) driver.Environment
+	authoredFontSizes bool
+	raw               driver.Environment // the first surface's last, before pinning
+	host              HostEnvironment
+	queue             []message
+	stopped           bool // protected by mu; stopped engines reject new messages
+	wake              chan struct{}
+	done              chan struct{}
+	exited            chan struct{}
 	// quitted is closed once the OnQuit handlers returned.
 	quitted chan struct{}
 	once    sync.Once
@@ -438,12 +444,13 @@ var Trace func(b *driver.MountBatch, took time.Duration)
 // Start runs app on a new goroutine, its first surface on p.
 func Start(p Platform, app App, opts Options) *Engine {
 	e := &Engine{runner: &runner{
-		wake:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
-		exited:  make(chan struct{}),
-		quitted: make(chan struct{}),
-		event:   opts.Event,
-		pin:     opts.Pin,
+		wake:              make(chan struct{}, 1),
+		done:              make(chan struct{}),
+		exited:            make(chan struct{}),
+		quitted:           make(chan struct{}),
+		event:             opts.Event,
+		pin:               opts.Pin,
+		authoredFontSizes: opts.AuthoredFontSizes,
 	}}
 	var tokens Tokens
 	if hs := opts.Host.Settings; hs != nil {
@@ -457,7 +464,7 @@ func Start(p Platform, app App, opts Options) *Engine {
 	}
 	e.raw = opts.Environment
 	opts.Environment = e.effective(opts.Environment)
-	if observe := opts.Observe; observe != nil {
+	if observe := opts.Observe; driver.DevToolsAvailable && observe != nil {
 		p = observed{Platform: p, surface: 0, observe: observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: e.Dispatch}.platform()
 	}
 	go e.run(p, app, opts, tokens)
@@ -476,7 +483,7 @@ func (e *Engine) logPerf(m *PerfMonitor) {
 		case <-e.done:
 			return
 		case <-tick.C:
-			log.Print("nsgo: perf ", m.Snapshot())
+			logging.Infof("nsgo: perf %v", m.Snapshot())
 		}
 	}
 }
@@ -505,7 +512,7 @@ type surface struct {
 // tree is gone.
 func destroyed() *driver.MountBatch {
 	return &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemWindow,
-		Window: &driver.WindowCommand{Action: driver.WindowDestroy}}}}
+		Payload: &driver.WindowCommand{Action: driver.WindowDestroy}}}}
 }
 
 func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
@@ -515,7 +522,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	var pending []chan struct{}
 	var taken []message
 	report := func(err error) {
-		log.Printf("nsgo: the app failed: %v", err)
+		logging.Errorf("nsgo: the app failed: %v", err)
 		if opts.Host.OnError != nil {
 			opts.Host.OnError(err)
 		}
@@ -558,7 +565,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			continue
 		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			log.Printf("nsgo: the app's directory could not be made: %v", err)
+			logging.Errorf("nsgo: the app's directory could not be made: %v", err)
 		}
 	}
 	if opts.DataDir != "" && opts.Observe == nil {
@@ -583,26 +590,32 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		// The platform owns the display frame: the engine only asks.
 		RequestSurfaceFrame: requestFrame,
 		SetFrameRate: func(id uint32, rate core.FrameRateRange) {
+			if opts.FrameRate != nil {
+				opts.FrameRate(id, rate)
+			}
 			if s := surfaces[id]; s != nil {
 				setPreferredFrameRate(s.p, driver.FrameRateRange(rate))
 			}
 		},
-		Storage:      opts.Storage,
-		Secrets:      opts.Secrets,
-		ReadAsset:    opts.ReadAsset,
-		DataDir:      opts.DataDir,
-		CacheDir:     opts.CacheDir,
-		LogsDir:      opts.LogsDir,
-		UserDir:      opts.UserDir,
-		Host:         opts.Host.Channel,
-		Windows:      opts.Windows,
-		PlatformMain: opts.PlatformMain,
-		HotKeys:      opts.HotKeys,
-		Tray:         opts.Tray,
+		Storage:           opts.Storage,
+		Secrets:           opts.Secrets,
+		ReadAsset:         opts.ReadAsset,
+		DataDir:           opts.DataDir,
+		CacheDir:          opts.CacheDir,
+		LogsDir:           opts.LogsDir,
+		UserDir:           opts.UserDir,
+		Host:              opts.Host.Channel,
+		Windows:           opts.Windows,
+		PlatformMain:      opts.PlatformMain,
+		HotKeys:           opts.HotKeys,
+		Tray:              opts.Tray,
+		AuthoredFontSizes: opts.AuthoredFontSizes,
 		Updater: core.UpdaterState{Managed: core.UpdaterManaged(opts.Updater.Managed), Store: opts.Updater.Store,
 			NativePreferences: opts.Updater.NativePreferences, AutomaticChecks: opts.Updater.AutomaticChecks,
-			AutomaticDownloads: opts.Updater.AutomaticDownloads, Available: opts.Updater.Available, Notes: opts.Updater.Notes, LastCheck: opts.Updater.LastCheck},
+			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Available: opts.Updater.Available, Notes: opts.Updater.Notes,
+			LastCheck: opts.Updater.LastCheck, CheckInterval: opts.Updater.CheckInterval},
 		NetworkWatcher: opts.NetworkWatcher,
+		EnvProbe:       e.wrapEnvProbe(opts.EnvProbe),
 	})
 	tree := core.NewTree(root, p)
 	e.tree = tree
@@ -620,8 +633,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	attach := func(t *core.Tree, p Platform) *surface {
 		s := &surface{id: t.ID(), tree: t, p: p, commit: t.Commit}
 		t.SetPlatform(p)
-		if source := platformGeometrySource(p); source != nil {
-			t.SetDevGeometrySource(source.ObserveGeometry)
+		if driver.DevToolsAvailable {
+			if source := platformGeometrySource(p); source != nil {
+				t.SetDevGeometrySource(source.ObserveGeometry)
+			}
 		}
 		if _, ok := p.(SharedMounter); ok && opts.Observe == nil {
 			s.commit = t.CommitShared
@@ -779,7 +794,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 					continue
 				}
 				opened := m.attach
-				if opts.Observe != nil {
+				if driver.DevToolsAvailable && opts.Observe != nil {
 					// A test host follows the windows the app opens too, and their clipboard commands use the test's clipboard.
 					opened = observed{Platform: opened, surface: m.surface, observe: opts.Observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: (&Engine{runner: e.runner, surface: m.surface}).Dispatch}.platform()
 				}
@@ -843,7 +858,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 func faultCleanup(fn func()) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("nsgo: fault cleanup failed: %v\n%s", r, debug.Stack())
+			logging.Errorf("nsgo: fault cleanup failed: %v\n%s", r, debug.Stack())
 		}
 	}()
 	fn()
@@ -1059,15 +1074,16 @@ func parsedFiles(args []string, parse func([]string) []string) []string {
 	return paths
 }
 
-// launchFiles takes existing regular files (including local file URLs, as a
-// Linux desktop entry's %U passes them) and returns their absolute paths.
+// launchFiles takes existing regular files and directories (including local
+// file URLs, as a Linux desktop entry's %U passes them) and returns their
+// absolute paths.
 func launchFiles(args []string) []string {
 	var paths []string
 	for _, arg := range args {
 		if path, ok := fileURLPath(arg); ok {
 			arg = path
 		}
-		if fi, err := os.Stat(arg); err != nil || !fi.Mode().IsRegular() {
+		if fi, err := os.Stat(arg); err != nil || (!fi.Mode().IsRegular() && !fi.IsDir()) {
 			continue
 		}
 		if abs, err := filepath.Abs(arg); err == nil {
@@ -1244,6 +1260,9 @@ func (e *Engine) effective(env driver.Environment) driver.Environment {
 	if e.pin != nil {
 		env = e.pin(env)
 	}
+	if e.authoredFontSizes {
+		env.TypeScale = 1
+	}
 	return env
 }
 
@@ -1263,6 +1282,30 @@ func (e *Engine) SetHostEnvironment(h HostEnvironment) {
 	e.host = h
 	e.mu.Unlock()
 	e.Repin()
+}
+
+func (e *Engine) wrapEnvProbe(probe driver.EnvProbe) driver.EnvProbe {
+	if probe == nil {
+		return nil
+	}
+	return engineEnvProbe{e: e, inner: probe}
+}
+
+type engineEnvProbe struct {
+	e     *Engine
+	inner driver.EnvProbe
+}
+
+func (p engineEnvProbe) ProbeEnv(surface uint32, group driver.EnvLazy, env *driver.Environment) {
+	p.inner.ProbeEnv(surface, group, env)
+	if surface == 0 {
+		p.e.mu.Lock()
+		p.e.raw.MergeLazy(group, *env)
+		p.e.mu.Unlock()
+	}
+	if p.e.pin != nil {
+		*env = p.e.pin(*env)
+	}
 }
 
 // SetTokens gives the app an embedding host's tokens (core.Tokens).
@@ -1306,7 +1349,7 @@ func (e *Engine) close(forced bool) {
 		<-e.exited
 	case <-e.exited:
 	case <-timer.C:
-		log.Print("nsgo: an OnQuit handler outlasted its time; the app ends without it")
+		logging.Warnf("nsgo: an OnQuit handler outlasted its time; the app ends without it")
 	}
 }
 
@@ -1322,7 +1365,7 @@ func (e *Engine) Hide() {
 	case <-done:
 	case <-e.exited:
 	case <-timer.C:
-		log.Print("nsgo: an OnQuit handler outlasted its time; the app hides without it")
+		logging.Warnf("nsgo: an OnQuit handler outlasted its time; the app hides without it")
 	}
 }
 

@@ -1,11 +1,11 @@
 ---
 title: Tabs
-description: A tab list, a segmented control and the system tab bar.
+description: Tab lists, segmented controls and tab bars.
 group: Components
-order: 40
+order: 50
 ---
 
-`ui.Tabs[T]` chooses one of a few values, as a segmented control or a tab list; the app shows the chosen value's content beside it. A tab list is one Tab stop: the arrows move through the tabs.
+`ui.Tabs` picks one of a few values, as a segmented control or a tab list. The app shows the content for the chosen value.
 
 ```go preview=tabs/basic
 section := core.NewSignal(cx, "overview")
@@ -23,40 +23,40 @@ ui.Tabs[string]{
 
 ## Variants and sizes
 
-`Variant` is `TabsSegmented` (the default, a raised thumb in a recessed track) or `TabsUnderline` (an accent line under the selected tab). An underline can set `IndicatorColor` and use `IndicatorFit: TabsIndicatorContent` to follow its label and icon rather than the whole tab; in TSX they are `indicatorColor` and `indicatorFit="content"`. `Size` is `SizeDefault`, `SizeSmall` or `SizeLarge`, and `Equal` gives every tab the same width instead of fitting its label.
+- `Variant`: `TabsSegmented` (default) or `TabsUnderline`.
+- `Size`: `SizeDefault`, `SizeSmall` or `SizeLarge`.
+- `Equal` makes tabs the same width.
+- An option can have an `Icon`, `Disabled` or its own `Content`.
 
 ```go preview=tabs/underline
 ui.Tabs[string]{Variant: ui.TabsUnderline, Equal: true, Size: ui.SizeSmall, Options: tabs, Value: section.Get, OnChange: section.Set}
 ```
 
-An option can carry an `Icon`, a `Disabled` function, a `Content` node and a `TestID`. `Content` replaces the label and inherits the tab's text style.
-
-Use `OptionsFunc` when the tabs follow a signal. NSGo updates rows in place by their values, keeping the selected tab and keyboard focus when that value remains offered; a value that disappears is left unselected until the app changes it.
-
 ## Tab bars
 
-`ui.TabShell` keeps top-level sections beside a tab bar at every window width — on the bottom by default, or vertically along the leading or trailing edge when `Edge` (or `EdgeFunc`) is `mobile.TabBarLeading`, `mobile.TabBarTrailing`, or `mobile.TabBarAutomatic` (which follows `cx.Env().VerticalBarEdge()`). It uses the system's bar when every tab supplies `SystemIcon` or an SVG `Icon`, on any edge on iOS and on the bottom edge on Android; a `SystemIcon` that names an SF Symbol on iOS or a drawable on Android takes precedence, and the SVG shows otherwise. Otherwise it draws the bar with the supplied SVG icons. A bar that takes room of its own keeps clear of its edge's safe area itself, so `core.EnvSafeArea` on that edge of a section beside it, a `base.Nav` page's included, is 0; under iOS's floating bottom system bar, keep content clear with `ui.TabBarInset`.
+`ui.TabShell` keeps an app's top-level sections beside a tab bar, at the bottom or along a side. When every tab is a section with `SystemIcon` or `Icon`, it uses the system's bar on iOS and Android, and draws its own elsewhere. Switching sections keeps each one's state.
 
-Changing `Selected` keeps the old section built and preserves its content, but takes focus off any text field it hides so the software keyboard closes. Showing the section again does not restore focus.
+- `ShellTab.TestID` identifies the tab or action button in the drawn bar (and each item on the system bars), so `app.Press("id:...")` presses the button and `Props.Selected` reports whether it is selected. Use `ShellTab.SectionTestID` to identify the section's container view.
+- Set `ShellTab.OnPress` on an item to put an action button in the bar (such as a centre `+` that opens a sheet): it runs the callback without changing `Selected`, takes the button accessibility role, and supports `Variant: ui.ShellTabAccent` and `Label`/`LabelFunc` for icon-only actions. Because system tab bars only hold selectable tabs, a `TabShell` containing an action item falls back to the drawn bar on iOS and Android too.
 
-Set `ShellTab.TextFunc` for tab titles that follow locale or application state and `TabShell.LabelFunc` for the bar's accessible name. Changing a title preserves the selected section and the existing tab as long as its icon stays the same.
+```go
+ui.TabShell{
+	Tabs: []ui.ShellTab{
+		{Text: "Home", Icon: lucide.House, TestID: "tab-home", Content: home},
+		{Icon: lucide.Plus, Label: "New", Variant: ui.ShellTabAccent, TestID: "tab-new", OnPress: openSheet},
+		{Text: "More", Icon: lucide.Menu, TestID: "tab-more", Content: more},
+	},
+	Selected: selected.Get,
+	OnChange: selected.Set,
+}
+```
 
-`mobile.TabBar` is the system's tab bar on iOS and Android, with `Items`, `Selected`, `OnChange`, and optional `Edge` (`mobile.TabBarBottom`, `mobile.TabBarLeading`, `mobile.TabBarTrailing`, or `mobile.TabBarAutomatic`) / `EdgeFunc`. Each `mobile.TabBarItem` takes a `Title` and a platform icon name in `Icon`; `SVG: lucide.House()` shows wherever `Icon` names no SF Symbol on iOS or drawable on Android, fitted into 24 points and tinted for selection. In TSX, `svg` takes an SVG document and `edge` takes `"bottom"`, `"leading"`, `"trailing"`, or `"automatic"`. Elsewhere `mobile.TabBar` takes no room, so show `ui.Tabs` there.
+`mobile.TabBar` is just the system tab bar on iOS and Android; elsewhere it takes no room. Set `TabBarItem.TestID` to assign an identifier to each native item.
 
-`ui.SidebarShell` keeps what its sidebar, footer, headers, content and right panel hold clear of the left and right safe area itself, their backgrounds running to the window's edges, so `core.EnvSafeArea` on those sides is 0 inside them, and `ui.NavHeader` adds the side safe area to its padding. A `ui.NavPage`'s or a `TabShell` section's content keeps clear of the safe area itself, with `PaddingEnv`, so what should run to the edges, such as a full-bleed image, can.
+See [Navigation](../navigation.md#tabs).
 
-## Accessibility
+## Keyboard
 
-The list reports `RoleTabList`, each tab `RoleTab`, and the selected tab its state. The list is one Tab stop; Left and Up, Right and Down, Home and End move between enabled tabs, and the tab reached reports a press. `Label` names the list.
+The tab list is one Tab stop; the arrow keys move between tabs.
 
-## Platform
-
-iOS and Android show the system's tab bar with their own look and gestures; macOS, Windows, Linux and the web show `ui.Tabs`. The app's content is the same on every target.
-
-## Related
-
-- [Navigation](../navigation.md): pages and tab bars in an app.
-- [Menu](menu.md): commands rather than sections.
-- [Select](select.md): many options in a list.
-- The gallery's Tabs and NavStack pages.
-- [Unstyled components](../authoring/base.md#tabs): `base.Tabs`, for tabs of a look of your own.
+Need your own look? Use [`base.Tabs`](../authoring/base.md#tabs).

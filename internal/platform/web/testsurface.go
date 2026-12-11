@@ -225,7 +225,7 @@ func (t *testSurface) Sync() { t.s.engine.Sync() }
 
 // Animating counts the page's own finite animations too: transitions and a screen sliding in.
 func (t *testSurface) Animating() bool {
-	if t.s.animator.Ending() || len(t.s.transitions) > 0 {
+	if t.s.animator.Ending() || len(t.s.transitions) > 0 || t.s.svgImages.hasPending() {
 		return true
 	}
 	running := js.Global().Get("document").Call("getAnimations")
@@ -247,11 +247,11 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return t.do(map[string]any{"op": "viewport", "width": size.Width, "height": size.Height})
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	if t.test == nil {
 		return errors.New("SetEnvironment is only for tests")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.s.engine.Repin()
 	return nil
 }

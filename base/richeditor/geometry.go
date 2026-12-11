@@ -67,7 +67,8 @@ func (v *rv) CoordsAtPos(pos int) (Rect2, bool) {
 			}
 		}
 	}
-	box, ok := b.ref.TextCaretBox(text, false)
+	upstream := v.lineUpstream && pos == v.s.State().Selection.Head()
+	box, ok := b.ref.TextCaretBox(text, upstream)
 	if !ok {
 		return Rect2{frame.X, frame.Y, 0, frame.Height}, true
 	}
@@ -128,6 +129,168 @@ func (v *rv) PosAtCoords(x, y float64) (int, bool) {
 		return b.pos + 1, true
 	}
 	return b.pos + 1 + b.docOf(t), true
+}
+
+// blockInDirection reports whether frame lies beyond bounds in direction dir,
+// with a small tolerance for zero-gap layouts and subpixel rounding.
+func blockInDirection(frame, bounds Rect2, dir int) bool {
+	const eps = 0.5
+	if dir < 0 {
+		return frame.Y+frame.Height <= bounds.Y+eps && frame.Y < bounds.Y
+	}
+	return frame.Y >= bounds.Y+bounds.Height-eps && frame.Y+frame.Height > bounds.Y+bounds.Height
+}
+
+func isAncestorBlock(anc, b *block) bool {
+	for p := b; p != nil; p = p.parent {
+		if p == anc {
+			return true
+		}
+	}
+	return false
+}
+
+// sameTableColumn reports whether cell b lies beyond a in direction dir within
+// their shared table and shares at least one column with a.
+func (v *rv) sameTableColumn(a, b *block, dir int) bool {
+	ra, rb := a.rect.GetUntracked(), b.rect.GetUntracked()
+	if ra.Right > ra.Left && rb.Right > rb.Left {
+		if ra.Left >= rb.Right || rb.Left >= ra.Right {
+			return false
+		}
+		if dir < 0 {
+			return rb.Bottom <= ra.Top
+		}
+		return rb.Top >= ra.Bottom
+	}
+	ba, okA := v.boxOf(a)
+	bb, okB := v.boxOf(b)
+	if !okA || !okB {
+		return true
+	}
+	const eps = 0.5
+	if min(ba.X+ba.Width, bb.X+bb.Width) <= max(ba.X, bb.X)+eps {
+		return false
+	}
+	if dir < 0 {
+		return bb.Y+bb.Height <= ba.Y+eps
+	}
+	return bb.Y >= ba.Y+ba.Height-eps
+}
+
+// adjacentBlock finds the nearest textblock to current in direction dir.
+// When current is inside a table cell, blocks in the same cell are tried first,
+// and leaving the cell stays within the cell's column(s) of that table.
+func (v *rv) adjacentBlock(current *block, bounds Rect2, x float64, dir int) (*block, Rect2) {
+	var curCell *block
+	if current != nil {
+		curCell = cellOf(current)
+	}
+	edgeOf := func(r Rect2) float64 {
+		if dir > 0 {
+			return r.Y + r.Height
+		}
+		return r.Y
+	}
+	if curCell != nil {
+		edge := edgeOf(bounds)
+		best := math.Inf(1)
+		var target *block
+		var box Rect2
+		for _, b := range v.textblocks {
+			if b == current || cellOf(b) != curCell {
+				continue
+			}
+			frame, found := v.boxOf(b)
+			if !found || !blockInDirection(frame, bounds, dir) {
+				continue
+			}
+			if distance := rectDistance(frame, x, edge); distance < best {
+				best, target, box = distance, b, frame
+			}
+		}
+		if target != nil {
+			return target, box
+		}
+	}
+	exitBounds := bounds
+	if curCell != nil {
+		if cellBox, ok := v.boxOf(curCell); ok {
+			exitBounds = cellBox
+		}
+	}
+	edge := edgeOf(exitBounds)
+	bestCell, bestBlock := math.Inf(1), math.Inf(1)
+	bestInX := false
+	var target *block
+	var box Rect2
+	for _, b := range v.textblocks {
+		if b == current {
+			continue
+		}
+		bCell := cellOf(b)
+		if curCell != nil && bCell == curCell {
+			continue
+		}
+		if curCell != nil && bCell != nil && curCell.parent == bCell.parent && !v.sameTableColumn(curCell, bCell, dir) {
+			continue
+		}
+		frame, found := v.boxOf(b)
+		if !found || !blockInDirection(frame, exitBounds, dir) {
+			continue
+		}
+		blockDist := rectDistance(frame, x, edge)
+		cellDist := blockDist
+		primary := frame
+		if bCell != nil && !isAncestorBlock(bCell, current) {
+			if cellBox, ok := v.boxOf(bCell); ok {
+				cellDist = rectDistance(cellBox, x, edge)
+				primary = cellBox
+			}
+		}
+		inX := x >= primary.X && x < primary.X+primary.Width
+		better := cellDist < bestCell ||
+			(cellDist == bestCell && inX && !bestInX) ||
+			(cellDist == bestCell && inX == bestInX && blockDist < bestBlock)
+		if better {
+			bestCell, bestInX, bestBlock, target, box = cellDist, inX, blockDist, b, frame
+		}
+	}
+	return target, box
+}
+
+// adjacentLine tries the neighboring line in the current textblock before
+// crossing to a block in that direction. A point just outside a block can
+// still be nearer that block than the next one when the editor has a gap.
+func (v *rv) adjacentLine(current *block, caret Rect2, x float64, dir int) (int, bool, bool) {
+	edge := caret.Y
+	if dir > 0 {
+		edge += caret.Height
+	}
+	bounds := caret
+	if current != nil {
+		if frame, ok := v.boxOf(current); ok {
+			bounds = frame
+			y := edge + float64(dir) - frame.Y
+			offset, up, found := current.ref.TextCaretAt(core.Point{X: core.Points(x - frame.X), Y: core.Points(y)})
+			if found {
+				next, found := current.ref.TextCaretBox(offset, up)
+				if found && float64(dir)*(frame.Y+float64(next.Origin.Y)-caret.Y) > 0.5 {
+					return current.pos + 1 + current.docOf(offset), up, true
+				}
+			}
+		}
+	}
+	target, box := v.adjacentBlock(current, bounds, x, dir)
+	if target == nil {
+		return 0, false, false
+	}
+	y := box.Height
+	if dir > 0 {
+		y = 0
+	}
+	offset, upstream, _ := target.ref.TextCaretAt(core.Point{X: core.Points(x - box.X), Y: core.Points(y)})
+	return target.pos + 1 + target.docOf(offset), upstream, true
 }
 
 // leafAt is the atom block at a point.

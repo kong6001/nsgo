@@ -11,12 +11,14 @@ type testNode struct {
 	origin, offset driver.Point
 	hidden         bool
 	transparent    bool
+	modal          bool
 	events         driver.PointerEvents
 	bar            driver.Bounds
 	children       []*testNode
 }
 
 func (v *testNode) PointerVisibility() (bool, bool) { return v.hidden, v.transparent }
+func (v *testNode) PointerModal() bool              { return v.modal }
 
 func (v *testNode) PointerReach(p driver.Point) (driver.Point, bool, bool) {
 	local := driver.Point{X: p.X - v.origin.X, Y: p.Y - v.origin.Y}
@@ -103,5 +105,83 @@ func TestBarAtUsesLocalCoordinatesAndRespectsOcclusion(t *testing.T) {
 	front.events = driver.PointerEventsNone
 	if got, at := BarAt(root, p); got != back || at != local {
 		t.Fatalf("inner scrollbar hit = (%p, %v), want back at %v", got, at, local)
+	}
+}
+
+func TestHitStopsAtModalBoundary(t *testing.T) {
+	behind := &testNode{}
+	popupBtn := &testNode{origin: driver.Point{X: 20, Y: 20}}
+	modal := &testNode{modal: true, children: []*testNode{popupBtn}}
+	root := &testNode{children: []*testNode{behind, modal}}
+
+	// Matching a view inside the modal still succeeds.
+	if got := Hit(root, driver.Point{X: 30, Y: 30}, func(v *testNode) bool { return v == popupBtn || v == behind }); got != popupBtn {
+		t.Fatalf("hit inside modal = %p, want popupBtn %p", got, popupBtn)
+	}
+
+	// Unmatched event over the modal/backdrop must not leak through to views behind it.
+	if got := Hit(root, driver.Point{X: 10, Y: 10}, func(v *testNode) bool { return v == behind }); got != nil {
+		t.Fatalf("unmatched event over modal leaked through to %p, want nil", got)
+	}
+
+	// Hidden modal does not block.
+	modal.hidden = true
+	if got := Hit(root, driver.Point{X: 10, Y: 10}, func(v *testNode) bool { return v == behind }); got != behind {
+		t.Fatalf("hidden modal blocked behind view: got %p, want %p", got, behind)
+	}
+}
+
+func TestScrollsAtFollowsScrollTarget(t *testing.T) {
+	outer := &testNode{}
+	target := &testNode{}
+	inner := &testNode{}
+	overlay := &testNode{children: []*testNode{inner}}
+	root := &testNode{children: []*testNode{outer, overlay}}
+	outer.children = []*testNode{target}
+
+	parents := map[*testNode]*testNode{
+		outer:   root,
+		overlay: root,
+		target:  outer,
+		inner:   overlay,
+	}
+	scrolls := map[*testNode]bool{
+		outer:  true,
+		target: true,
+		inner:  true,
+	}
+	targets := map[*testNode]*testNode{
+		overlay: target,
+	}
+	isScroll := func(v *testNode) bool { return scrolls[v] }
+	getTarget := func(v *testNode) (*testNode, bool) {
+		n, ok := targets[v]
+		return n, ok && n != nil
+	}
+	getParent := func(v *testNode) (*testNode, bool) {
+		p, ok := parents[v]
+		return p, ok && p != nil
+	}
+
+	p := driver.Point{X: 10, Y: 10}
+	// Inner scroll view stays ahead (innermost) of the redirected target and its outer scroll ancestor.
+	got := ScrollsAt(root, p, isScroll, getTarget, getParent, nil)
+	if !slices.Equal(got, []*testNode{outer, target, inner}) {
+		t.Fatalf("ScrollsAt with inner scroll = %v, want [outer target inner]", got)
+	}
+
+	// Over the overlay itself (no inner scroll), scrolls redirect to target and its outer scroll ancestor.
+	overlay.children = nil
+	got = ScrollsAt(root, p, isScroll, getTarget, getParent, nil)
+	if !slices.Equal(got, []*testNode{outer, target}) {
+		t.Fatalf("ScrollsAt over overlay = %v, want [outer target]", got)
+	}
+
+	// Cycle protection: redirecting back to overlay terminates without looping and still walks target's scroll ancestor.
+	targets[target] = overlay
+	scrolls[target] = false
+	got = ScrollsAt(root, p, isScroll, getTarget, getParent, nil)
+	if !slices.Equal(got, []*testNode{outer}) {
+		t.Fatalf("ScrollsAt with cycle = %v, want [outer]", got)
 	}
 }

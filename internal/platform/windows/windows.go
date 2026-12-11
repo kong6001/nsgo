@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -51,11 +50,8 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
-func init() {
-	// The window belongs to the thread that creates it: main's.
-	runtime.LockOSThread()
-	seedTimeZone()
-}
+// init locks no thread: a window belongs to the thread that creates it, main's, so internal/backend and nsgotest lock Go's startup goroutine to it, and a program that links only the headless GPU device (gpu/headless) keeps its main goroutine free.
+func init() { seedTimeZone() }
 
 // Options configure the window.
 type Options struct {
@@ -183,7 +179,9 @@ const (
 	wmFrame               = 0x8000 + 4 // the app waits for a display frame
 	wmSysCommand          = 0x0112
 	scClose               = 0xF060      // SC_CLOSE, in WM_SYSCOMMAND's wParam
+	scRestore             = 0xF120      // SC_RESTORE
 	wmGPU                 = 0x8000 + 10 // off-commit GPUFrame batches are queued
+	wmBareZoomed          = 0x8000 + 11 // the window has begun to maximize
 
 	wsOverlappedWindow = 0x00CF0000
 	wsCaption          = 0x00C00000
@@ -206,7 +204,8 @@ const (
 	vkReturn           = 0x0D
 	vkEscape           = 0x1B
 	vkLeft             = 0x25
-	appCommandBack     = 1 // APPCOMMAND_BROWSER_BACKWARD
+	vkAdd              = 0x6B // keypad plus
+	appCommandBack     = 1    // APPCOMMAND_BROWSER_BACKWARD
 
 	defaultFontName = "Segoe UI"
 )
@@ -337,9 +336,9 @@ type view struct {
 	transition *transition
 	scrolling  *scrollbar.OffsetAnimation
 	// animated are the values bound to the view, Set 0 when none; drawn is
-	// its style with them, as styleOf last made it.
+	// its style with them, allocated lazily when animated.Set != 0.
 	animated driver.AnimatedValues
-	drawn    driver.ViewStyle
+	drawn    *driver.ViewStyle
 	// What a LayoutAnimation animates: the frame drawn, moving to frame,
 	// and the view appearing or going.
 	moving *moving
@@ -415,10 +414,13 @@ type window struct {
 	// axFocusView and axFocusPart hold the canvas node targeted by ItemAccessibilityFocus or UIA SetFocus.
 	axFocusView driver.NodeID
 	axFocusPart int
-	// anchor is the tray icon a panel last showed under, 0 for none, and anchorBounds and placement where core.Window.ShowAt last placed it, placement WindowPlaceDefault for nowhere. noActivate keeps a panel from ever taking the focus.
+	// anchor is the tray icon a panel last showed under, blurTray the one whose click last showed it, 0 for none, and anchorBounds, placement and align where core.Window.ShowAt last placed it, placement WindowPlaceDefault for nowhere. panelFramed keeps an explicit frame set by PanelOptions.Frame or SetWindowFrame(Move: true). noActivate keeps a panel from ever taking the focus.
 	anchor       uint32
+	blurTray     uint32
 	anchorBounds driver.Bounds
 	placement    driver.WindowPlacement
+	panelFramed  bool
+	align        driver.WindowAlign
 	// level is where the window stacks among the others (setLevel). A panel
 	// starts at the floating level, above the ordinary windows, which it keeps
 	// when it shows or fronts; SetWindowLevel(WindowLevelNormal) moves it back
@@ -448,6 +450,7 @@ type window struct {
 	skipSysChar  bool
 	engine       *engine.Engine
 	audio        *windowAudio
+	nowPlaying   *windowNowPlaying
 	batches      queue.Batches
 	// applying is set while batches are applied; resized is the commit
 	// at a size resize stopped waiting for, until it lands.
@@ -467,11 +470,13 @@ type window struct {
 	panelHoverLayout bool // re-pick after a resize layout that missed the frame
 
 	// What other goroutines hand the main thread.
-	mu       sync.Mutex
-	tasks    []func()
-	closed   chan struct{} // closed in wmDestroy so callers waiting on the window stop immediately
-	gpuMu    sync.Mutex
-	gpuQueue []driver.GPUFrame
+	mu         sync.Mutex
+	tasks      []func()
+	closed     chan struct{} // closed in wmDestroy so callers waiting on the window stop immediately
+	gpuMu      sync.Mutex
+	gpuQueue   []driver.GPUFrame
+	gpuSources map[driver.NodeID]*winGPUSourceSlot
+	gpuClosed  bool
 
 	// The main thread's.
 	views    []*view // index is NodeID
@@ -479,13 +484,14 @@ type window struct {
 	root     driver.NodeID
 	// effects are the views with an effect, a transition or a navigation
 	// shader (effect.go).
-	effects       map[*view]bool
-	customCursors *customCursorCache
-	colorPicker   *winColorPicker
-	env           driver.Environment // the last reported
-	envPin        func(driver.Environment) driver.Environment
-	alerts        []driver.AlertConfig
-	alerting      bool
+	effects         map[*view]bool
+	customCursors   *customCursorCache
+	colorPicker     *winColorPicker
+	memPressureStop func()
+	env             driver.Environment // the last reported
+	envPin          func(driver.Environment) driver.Environment
+	alerts          []driver.AlertConfig
+	alerting        bool
 	// alertShown is the alert showing, for a test host to answer; alert
 	// is how it is drawn, and alertRestore the field it took the focus
 	// from (alert.go).
@@ -530,15 +536,14 @@ type window struct {
 	animating        []*view
 	ticking          bool
 	clock            *frameClock // made as it first ticks
-	// frameWanted is set while the app waits for a display frame, by the
-	// engine goroutine; clockOn mirrors ticking for it, as a running clock
-	// serves the frame without a message to the window.
-	frameWanted, clockOn atomic.Bool
-	chrome               chrome
-	webs                 map[*webView]bool
-	cookies              *cookieView            // the hidden web view of the cookie requests, nil for none
-	cacheDir             string                 // where web views keep their profile
-	frames               []func(time.Time) bool // frame clients (onFrame)
+	// The engine goroutine sets frameWanted when the app needs a display
+	// frame. A clock already at fullRate serves it without a window message.
+	frameWanted, fullRate atomic.Bool
+	chrome                chrome
+	webs                  map[*webView]bool
+	cookies               map[string]*cookieView // hidden web views for cookie requests by DataStore name, nil for none
+	cacheDir              string                 // where web views keep their profile
+	frames                []func(time.Time) bool // frame clients (onFrame)
 	// animator runs the animated values on the frame clock, whose times
 	// count from epoch.
 	animator *driver.Animator
@@ -603,6 +608,15 @@ type window struct {
 	barDrag  *barDrag
 	tracking bool
 
+	// overlayPopups are the windows its anchored overlays show in past it,
+	// overlayArea the work area its root view was last given while
+	// overlayAreaSent, and sizeMoving set while the user drags or sizes it
+	// (overlaypopup.go).
+	overlayPopups   []*overlayPopup
+	overlayArea     driver.Bounds
+	overlayAreaSent bool
+	sizeMoving      bool
+
 	// The views under the pointer that follow hovers, and where the
 	// pointer is while it is over the client area.
 	hovered   hover.Tracker
@@ -620,6 +634,7 @@ type window struct {
 	focus, restore, selecting    *textInput
 	reTimers                     map[uintptr]richEditTimerEntry
 	nextReTimer                  uintptr
+	imeState                     imeContextTracker
 	controlFocus, restoreControl *view
 	// textSelection is the selection of an area, and selected the texts
 	// that highlight a part of it (selection.go).
@@ -702,6 +717,11 @@ func Run(app engine.App, opts Options) {
 	refreshTimeZone()
 	if opts.test == nil {
 		opts.LaunchedAtLogin = opts.LaunchedAtLogin || packagedLoginLaunch()
+		if opts.ID != "" && opts.RegisterToast == "" && !opts.UnregisterToast && !isPackagedApp() {
+			if registerAUMID(opts.ID, opts.Title) {
+				toasts.registered = opts.ID
+			}
+		}
 		setProcessAppUserModelID(opts.ID)
 	}
 	// The installer's and uninstaller's runs come first: handed off to a running copy, they would never stamp the shortcut or remove the registration.
@@ -805,7 +825,7 @@ func Run(app engine.App, opts Options) {
 		w.chrome.titleBar, w.chrome.height = opts.TitleBar, opts.TitleBarHeight
 	}
 	hideTitleBar := opts.TitleBar == driver.TitleBarHidden && !opts.Hidden
-	w.env = w.environment()
+	w.env = w.environmentLazy()
 	w.devFrame.start(w)
 	defer w.devFrame.close()
 	w.appearance = opts.Appearance
@@ -817,7 +837,7 @@ func Run(app engine.App, opts Options) {
 		} else {
 			w.backdrop = backdropNone
 		}
-		w.env = w.environment()
+		w.env = w.environmentLazy()
 	}
 	// The engine starts once the window exists, so Mount can post to it.
 	var client rect
@@ -835,7 +855,9 @@ func Run(app engine.App, opts Options) {
 		single.setDelivery(func(args launch) { w.post(func() { w.launched(args) }) })
 	}
 	attachToastActivation(w, w.engine)
-	w.rearmToastRepeats()
+	if fn, ok := winNotifyRearm.Get(); ok {
+		fn(w)
+	}
 	if opts.test != nil {
 		opts.test.ready <- w
 	} else if args.Task != "" {
@@ -863,10 +885,16 @@ func (w *window) serveMessages() {
 	serveLoop(func() bool {
 		r, _, _ := getMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(r) <= 0 {
+			if fn, ok := winNowPlayingClear.Get(); ok {
+				fn(w)
+			}
 			w.closeAudio()
+			w.stopMemoryPressure()
 			unwatchFrontmost()
 			stopWinSparkle()
-			stopToastRepeats()
+			if fn, ok := winNotifyStop.Get(); ok {
+				fn()
+			}
 			if !w.sessionEnding {
 				w.engine.Close()
 				engine.SyncStorage()
@@ -1028,6 +1056,7 @@ func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 		Size:           size,
 		Environment:    w.env,
 		NetworkWatcher: networkWatcher{},
+		EnvProbe:       winEnvProbe{},
 		Appearance:     opts.Appearance,
 		Host:           opts.Host,
 		Tray:           !w.embedded,
@@ -1049,7 +1078,7 @@ func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 		cache = eopts.CacheDir
 	}
 	w.dataDir = eopts.DataDir
-	imageload.UseDiskCache(cache)
+	winCacheDir = cache
 	w.cacheDir = cache
 	if opts.Perf && opts.test == nil || opts.test != nil && opts.test.options.FPS {
 		if opts.Hidden {
@@ -1066,6 +1095,7 @@ func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 	}
 	w.reportFrameWindow()
 	w.watchPower()
+	w.watchMemoryPressure()
 }
 
 // panelExStyle is the extended style a SurfacePanel opens with: it floats
@@ -1168,10 +1198,22 @@ func (w *window) openSurface(cfg driver.SurfaceConfig) {
 	if child.transparent {
 		child.applyBare()
 	}
+	if cfg.Kind == driver.SurfacePanel && cfg.NoAnimation && dwmSetWindowAttribute.Find() == nil {
+		on := int32(1)
+		dwmSetWindowAttribute.Call(hwnd, dwmwaTransitionsForceDisabled, uintptr(unsafe.Pointer(&on)), 4)
+	}
 	if cfg.Kind == driver.SurfaceWindow {
 		child.placeNew(opts.Width, opts.Height, true)
 		if opts.Frame.Move {
 			child.placeAt(opts.Frame)
+		}
+	} else if cfg.Kind == driver.SurfacePanel && opts.Frame.Move && cfg.Dock.Edge == driver.WindowPlaceDefault {
+		if dpi, _, _ := getDpiForWindow.Call(hwnd); dpi != 0 {
+			child.scale = float64(dpi) / 96
+		}
+		child.setWindowFrame(opts.Frame)
+		if dpi, _, _ := getDpiForWindow.Call(hwnd); dpi != 0 {
+			child.scale = float64(dpi) / 96
 		}
 	} else {
 		// At its monitor's scale, as placeNew sizes a window.
@@ -1191,7 +1233,7 @@ func (w *window) openSurface(cfg driver.SurfaceConfig) {
 	child.updateIME()
 	child.configureGestures()
 	child.chrome.titleBar, child.chrome.height = opts.TitleBar, opts.TitleBarHeight
-	child.env = child.environment()
+	child.env = child.environmentLazy()
 	child.appearance = opts.Appearance
 	child.applyCaption()
 	darkMenus(child.appearance)
@@ -1201,7 +1243,7 @@ func (w *window) openSurface(cfg driver.SurfaceConfig) {
 		} else {
 			child.backdrop = backdropNone
 		}
-		child.env = child.environment()
+		child.env = child.environmentLazy()
 	}
 	if w.ownPerf != nil && cfg.Kind == driver.SurfaceWindow {
 		child.showPerf(w.ownPerf)
@@ -1266,7 +1308,7 @@ func NewView(app engine.App, opts Options) (*View, error) {
 	w.observeEmbeddedRoot()
 	w.updateIME()
 	w.configureGestures()
-	w.env = w.environment()
+	w.env = w.environmentLazy()
 	w.appearance = opts.Appearance
 	return &View{w}, nil
 }
@@ -1317,13 +1359,13 @@ func (w *window) chromeItem(it *driver.MountItem) {
 		w.title = it.Value
 		setWindowTextW.Call(w.hwnd, uintptr(unsafe.Pointer(wide(it.Value))))
 	case driver.ItemWindow:
-		if it.Window != nil {
-			w.windowCommand(it.Window)
+		if it.Window() != nil {
+			w.windowCommand(it.Window())
 		}
 	case driver.ItemMenu:
-		w.setMenu(it.Menu)
+		w.setMenu(it.Menu())
 	case driver.ItemDockMenu:
-		w.setDockMenu(it.Menu)
+		w.setDockMenu(it.Menu())
 	case driver.ItemRecentFile:
 		w.recentFile(it.Value, it.On)
 	}
@@ -1352,12 +1394,11 @@ func (w *window) Mount(b *driver.MountBatch) {
 }
 
 // RequestFrame implements engine.Platform: the app waits for the next
-// display frame. Called from the engine goroutine, it posts to the window,
-// whose frame clock runs on the UI thread, only to start the clock: an app
-// asking every frame keeps it running, and its next tick serves the frame.
+// display frame. The engine goroutine only posts to start the clock or
+// bring it back to the compositor's rate.
 func (w *window) RequestFrame() {
 	w.frameWanted.Store(true)
-	if !w.clockOn.Load() {
+	if !w.fullRate.Load() {
 		postMessageW.Call(w.hwnd, wmFrame, 0, 0)
 	}
 }
@@ -1385,6 +1426,8 @@ func (w *window) applyBatches() {
 		}
 		w.reapply = false
 	}
+	// Overlays shown, moved or gone past the window: their popups follow.
+	w.syncPopups()
 	done()
 }
 
@@ -1483,12 +1526,12 @@ func (w *window) apply(b *driver.MountBatch) {
 			continue
 		case driver.ItemAnimation:
 			hoverDirty = true
-			w.applyAnimations(it.Animation)
+			w.applyAnimations(it.Animation())
 			continue
 		case driver.ItemAlert:
 			// Shown from a message of its own: the dialog's message loop
 			// must not run inside this one's batch.
-			w.alerts = append(w.alerts, *it.Alert)
+			w.alerts = append(w.alerts, *it.Alert())
 			postMessageW.Call(w.hwnd, wmAlert, 0, 0)
 			continue
 		case driver.ItemDismissKeyboard:
@@ -1501,14 +1544,14 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.setClipboard(it.Value)
 			continue
 		case driver.ItemSetClipboardItems:
-			items, _ := it.Data.([]driver.ClipboardItem)
+			items, _ := it.Data().([]driver.ClipboardItem)
 			err := w.writeClipboardItems(items)
 			if it.Count != 0 {
 				w.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: err}})
 			}
 			continue
 		case driver.ItemSetClipboardFiles:
-			paths, _ := it.Data.([]string)
+			paths, _ := it.Data().([]string)
 			err := w.writeClipboardItems([]driver.ClipboardItem{clipboardFiles(paths)})
 			if it.Count != 0 {
 				w.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: err}})
@@ -1518,149 +1561,157 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.readClipboard(it)
 			continue
 		case driver.ItemDiskSpace:
-			go w.diskSpace(it.Value, it.Count)
+			if fn, ok := winDiskSpaces.Get(); ok {
+				fn(w, it.Value, it.Count)
+			}
 			continue
 		case driver.ItemSetClipboardImage:
-			if data, ok := it.Data.([]byte); ok {
-				w.setClipboardImage(data)
+			if fn, ok := winClipboardImages.Get(); ok {
+				if data, ok := it.Data().([]byte); ok {
+					fn(w, data)
+				}
 			}
 			continue
 		case driver.ItemOpenURL:
 			w.openURL(it.Value, it.Count)
 			continue
 		case driver.ItemSensor:
-			if it.Sensor.Command == driver.SensorStop {
-				cancelWindowsLocation(w, it.Count, it.Sensor.Generation)
-			} else {
-				w.sensorLocation(it.Count, *it.Sensor)
+			if fn, ok := winSensors.Get(); ok {
+				fn(w, it)
 			}
 			continue
-		case driver.ItemBiometricAvailability:
-			w.biometricAvailability(it.Count)
-			continue
-		case driver.ItemBiometricAuthenticate:
-			w.biometricAuthenticate(it.Count, it.Value)
+		case driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
+			if fn, ok := winBiometrics.Get(); ok {
+				fn(w, it)
+			}
 			continue
 		case driver.ItemAuthSession:
-			w.authSession(it.Count, *it.Auth)
+			if fn, ok := winAuthSessions.Get(); ok {
+				fn(w, it.Count, *it.Auth())
+			}
 			continue
 		case driver.ItemSpeech:
-			w.speech(it.Count, *it.Speech)
+			if fn, ok := winSpeeches.Get(); ok {
+				fn(w, it.Count, *it.Speech())
+			}
 			continue
 		case driver.ItemSpeak:
-			w.speak(it.Count, *it.Speak)
+			if fn, ok := winSpeaks.Get(); ok {
+				fn(w, it.Count, *it.Speak())
+			}
+			continue
+		case driver.ItemNowPlaying:
+			if fn, ok := winNowPlayings.Get(); ok {
+				fn(w, it.Count, it.NowPlaying())
+			}
 			continue
 		case driver.ItemWebCookies:
 			if wh := webViews.Load(); wh != nil {
-				wh.cookies(w, it.Count, *it.Cookies)
+				wh.cookies(w, it.Count, *it.Cookies())
 			}
 			continue
 		case driver.ItemDiscovery:
-			w.handleDiscovery(it)
+			if fn, ok := winDiscoveries.Get(); ok {
+				fn(w, it)
+			}
 			continue
 		case driver.ItemOpenSurface:
-			if it.Surface != nil {
-				w.openSurface(*it.Surface)
+			if it.Surface() != nil {
+				w.openSurface(*it.Surface())
 			}
 			continue
 		case driver.ItemNotificationPermission, driver.ItemShowNotification, driver.ItemCloseNotification, driver.ItemBadge, driver.ItemTaskProgress:
-			w.notify(it)
+			if fn, ok := winNotifications.Get(); ok {
+				fn(w, it)
+			}
 			continue
 		case driver.ItemHotKeys:
-			w.hotKeysApply(it.Keys)
+			w.hotKeysApply(it.Keys())
 			continue
 		case driver.ItemPermission:
-			w.permission(it.Count, *it.Permission)
+			if fn, ok := winPermissions.Get(); ok {
+				fn(w, it.Count, *it.Permission())
+			}
 			continue
 		case driver.ItemKeepAwake:
-			if it.Awake != nil {
-				w.keepAwake(it.Count, *it.Awake)
+			if it.Awake() != nil {
+				if fn, ok := winAwakeKeep.Get(); ok {
+					fn(w, it.Count, *it.Awake())
+				}
 			}
 			continue
 		case driver.ItemReleaseAwake:
-			w.releaseAwake(it.Count)
+			if fn, ok := winAwakeRelease.Get(); ok {
+				fn(w, it.Count)
+			}
 			continue
 		case driver.ItemReleaseOffscreen:
-			if ch := canvases.Load(); ch != nil {
-				ch.releaseOffscreen(w, it.OffscreenID)
+			if fn, ok := winReleaseOffscreens.Get(); ok {
+				fn(w, it.OffscreenID)
 			}
 			continue
 		case driver.ItemCheckForUpdates:
-			if it.UpdatePreference != nil {
-				w.setUpdatePreference(it.UpdatePreference)
+			if it.UpdatePreference() != nil {
+				w.setUpdatePreference(it.UpdatePreference())
 			} else {
 				w.checkForUpdates(it.On, it.Count)
 			}
 			continue
 		case driver.ItemPointerLock:
-			w.setPointerLock(it)
+			if fn, ok := winPointerLocks.Get(); ok {
+				fn(w, it)
+			}
 			continue
-		case driver.ItemPickImages:
-			w.pickImages(*it.Pick, it.Count)
+		case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemPickDirectories,
+			driver.ItemOpenDirectory, driver.ItemPickScreenColor, driver.ItemOpenFile,
+			driver.ItemRevealFile, driver.ItemTrashFile, driver.ItemShare, driver.ItemSaveFile:
+			if fn, ok := winFilePickers.Get(); ok {
+				fn(w, it)
+			}
 			continue
-		case driver.ItemScanCode:
-			w.scanCode(*it.Scan, it.Count)
-			continue
-		case driver.ItemTakePhoto:
-			w.takePhoto(*it.Pick, it.Count)
-			continue
-		case driver.ItemPickFiles:
-			w.pickFiles(*it.Files, it.Count)
-			continue
-		case driver.ItemPickDirectories:
-			w.pickDirectories(*it.Directories, it.Count)
-			continue
-		case driver.ItemOpenDirectory:
-			w.openDirectory(it.Value, it.Count)
+		case driver.ItemScanCode, driver.ItemTakePhoto:
+			if fn, ok := winCameras.Get(); ok {
+				fn(w, it)
+			}
 			continue
 		case driver.ItemReleaseDirectory:
 			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count})
-			continue
-		case driver.ItemPickScreenColor:
-			w.pickScreenColor(it.Count)
-			continue
-		case driver.ItemOpenFile:
-			w.openFile(*it.Open, it.Count)
-			continue
-		case driver.ItemRevealFile:
-			w.revealFile(*it.Open, it.Count)
-			continue
-		case driver.ItemTrashFile:
-			w.trashFile(*it.Open, it.Count)
 			continue
 		case driver.ItemInstallPackage:
 			w.engine.Dispatch(driver.NoPackageInstaller(it.Count))
 			continue
 		case driver.ItemQuickLook:
-			w.quickLook(it.QuickLook)
+			if fn, ok := winQuickLooks.Get(); ok {
+				fn(w, it.QuickLook())
+			}
 			continue
 		case driver.ItemCapture:
-			w.capture(it.ID, it.Count)
+			if fn, ok := winCaptures.Get(); ok {
+				fn(w, it.ID, it.Count)
+			}
 			continue
 		case driver.ItemRenderDrawing:
-			if ch := canvases.Load(); ch != nil {
-				ch.renderDrawing(w, it.Count, it.RenderDrawing)
+			if fn, ok := winRenderDrawings.Get(); ok {
+				fn(w, it.Count, it.RenderDrawing())
 			} else {
 				w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 			}
-			continue
-		case driver.ItemShare:
-			w.share(*it.Share, it.Count)
-			continue
-		case driver.ItemSaveFile:
-			w.saveFile(*it.Save, it.Count)
 			continue
 		case driver.ItemSavePreflightAnswer:
 			w.saves.Answer(*it)
 			continue
 		case driver.ItemPopupMenu:
-			w.popupMenu(it.Menu, it.Point, it.Count)
+			w.popupMenu(it.Menu(), it.Point, it.Count)
 			continue
 		case driver.ItemTray:
-			w.applyTray(*it.Tray)
+			if fn, ok := winTrayApply.Get(); ok {
+				fn(w, *it.Tray())
+			}
 			continue
 		case driver.ItemTrayMenu:
-			w.trayMenu(it.Tray.ID, it.Menu, it.Count)
+			if fn, ok := winTrayMenu.Get(); ok {
+				fn(w, it.Tray().ID, it.Menu(), it.Count)
+			}
 			continue
 		case driver.ItemCursorPoint:
 			p, ok := cursorPoint()
@@ -1669,6 +1720,9 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemIdleTime:
 			d, ok := idleTime()
 			w.engine.Dispatch(driver.Event{Kind: driver.EventIdleTime, Count: it.Count, Duration: d, Finished: ok})
+			continue
+		case driver.ItemWatchPointer:
+			w.setPointerWatch(it.On)
 			continue
 		case driver.ItemLaunchAtLogin, driver.ItemSetLaunchAtLogin:
 			w.launchAtLoginItem(it)
@@ -1714,30 +1768,39 @@ func (w *window) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemImageInfo:
-			w.imageInfo(it)
+			if fn, ok := winImageSizes.Get(); ok {
+				fn(w, it)
+			}
 			continue
 		case driver.ItemKeepImage:
-			imageload.Keep(w, it.Value)
-			if ch := canvases.Load(); ch != nil {
-				ch.keepImage(w, it.Value)
+			if fn, ok := winCanvasKeep.Get(); ok {
+				fn(w, it.Value)
 			}
 			continue
 		case driver.ItemReleaseImage:
-			imageload.Release(w, it.Value)
-			if ch := canvases.Load(); ch != nil {
-				ch.releaseImage(w, it.Value)
+			if fn, ok := winCanvasRelease.Get(); ok {
+				fn(w, it.Value)
 			}
 			continue
 		case driver.ItemAudio:
-			w.audioCommand(it.Count, it.Audio)
+			if fn, ok := winAudios.Get(); ok {
+				fn(w, it.Count, it.Audio())
+			}
 			continue
 		case driver.ItemImageCacheLimit:
-			imageload.SetCacheLimit(it.Bytes)
-			w.setCanvasImageCacheLimit(it.Bytes)
+			if fn, ok := winCanvasLimit.Get(); ok {
+				fn(w, it.Bytes)
+			}
+			continue
+		case driver.ItemTrimMemory:
+			imageload.Trim()
+			if fn, ok := winCanvasTrim.Get(); ok {
+				fn(w)
+			}
 			continue
 		case driver.ItemKeymap:
 			started := it.HeldKeys && !w.heldKeys
-			w.setKeymap(it.Keys, it.HeldKeys, it.HeldMouseButtons)
+			w.setKeymap(it.Keys(), it.HeldKeys, it.HeldMouseButtons)
 			if started {
 				w.updateEnvironment()
 			}
@@ -1884,8 +1947,8 @@ func (w *window) apply(b *driver.MountBatch) {
 				w.accessChanged(v, true)
 			}
 		case driver.ItemInput:
-			if v.field != nil && it.Input != nil {
-				v.field.configure(it.Input)
+			if v.field != nil && it.Input() != nil {
+				v.field.configure(it.Input())
 			}
 		case driver.ItemInputValue:
 			if v.field != nil {
@@ -1909,14 +1972,16 @@ func (w *window) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemScrollConfig:
 			oldCfg := v.scroll
-			old, inset := scrollbar.RestInset(&v.scroll, v.refreshing), scrollbar.RestInset(it.Scroll, v.refreshing)
+			old, inset := scrollbar.RestInset(&v.scroll, v.refreshing), scrollbar.RestInset(it.Scroll(), v.refreshing)
 			to := v.offset
 			if old != inset {
 				to = scrollbar.KeepStart(old, inset, to)
 			}
-			v.scroll = *it.Scroll
+			v.scroll = *it.Scroll()
 			if v.scroll.HideIndicator {
 				v.barAlpha = 0
+				w.redrawView(v)
+			} else if v.scroll.VirtualTotal != oldCfg.VirtualTotal || v.scroll.VirtualOrigin != oldCfg.VirtualOrigin {
 				w.redrawView(v)
 			}
 			w.configureScrollZoom(v, &oldCfg)
@@ -1931,7 +1996,7 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemFocus, driver.ItemBlur:
 			focus = append(focus, focusChange{v, it.Kind == driver.ItemFocus})
 		case driver.ItemImage:
-			if w.setImage(v, it.Image) {
+			if fn, ok := winImages.Get(); ok && fn(w, v, it.Image()) {
 				loads = append(loads, v)
 			}
 		case driver.ItemModal:
@@ -1950,16 +2015,16 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.animator.BindCanvas(v.id, it.Drawing.Slots)
 		case driver.ItemShader:
 			if sh := shaders.Load(); sh != nil {
-				if v.kind == driver.KindShader && it.Shader != nil && it.Shader.Role == driver.ShaderFill {
-					sh.setShader(w, v, it.Shader)
+				if v.kind == driver.KindShader && it.Shader() != nil && it.Shader().Role == driver.ShaderFill {
+					sh.setShader(w, v, it.Shader())
 				} else {
-					sh.setEffect(w, v, it.Shader)
+					sh.setEffect(w, v, it.Shader())
 				}
 			}
 		case driver.ItemGPU:
-			if v.kind == driver.KindGPU && it.GPU != nil {
+			if v.kind == driver.KindGPU && it.GPU() != nil {
 				if g := gpus.Load(); g != nil {
-					g.configure(w, v, *it.GPU)
+					g.configure(w, v, *it.GPU())
 					gpuConfigured = append(gpuConfigured, v)
 				}
 			}
@@ -1972,9 +2037,9 @@ func (w *window) apply(b *driver.MountBatch) {
 				w.redrawAll()
 			}
 		case driver.ItemWeb:
-			if v.kind == driver.KindWeb && it.Web != nil {
+			if v.kind == driver.KindWeb && it.Web() != nil {
 				if wh := webViews.Load(); wh != nil {
-					wh.configure(w, v, it.Web)
+					wh.configure(w, v, it.Web())
 				}
 			}
 		case driver.ItemWebCommand:
@@ -1982,9 +2047,9 @@ func (w *window) apply(b *driver.MountBatch) {
 				wh.command(v, it)
 			}
 		case driver.ItemVideo:
-			if v.kind == driver.KindVideo && it.Video != nil {
+			if v.kind == driver.KindVideo && it.Video() != nil {
 				if vh := videos.Load(); vh != nil {
-					vh.configure(w, v, it.Video)
+					vh.configure(w, v, it.Video())
 				}
 			}
 		case driver.ItemVideoSeek:
@@ -1992,20 +2057,20 @@ func (w *window) apply(b *driver.MountBatch) {
 				vh.seek(v, it.Time)
 			}
 		case driver.ItemNative:
-			if v.kind == driver.KindNative && it.Native != nil {
+			if v.kind == driver.KindNative && it.Native() != nil {
 				if nh := natives.Load(); nh != nil {
-					nh.setNative(w, v, it.Native)
+					nh.setNative(w, v, it.Native())
 				}
 			}
 		case driver.ItemNativeCommand:
 			if nh := natives.Load(); nh != nil {
-				nh.command(v, it.Value, it.Data)
+				nh.command(v, it.Value, it.Data())
 			}
 		case driver.ItemScrollBy:
 			v.applied++
 			w.scrollBy(v, it.Point)
 		case driver.ItemStickyCells:
-			w.setSticky(v, it.Sticky)
+			w.setSticky(v, it.Sticky())
 		case driver.ItemScrollTo:
 			if v.field != nil {
 				v.field.scrollTo(it.Point)
@@ -2019,7 +2084,7 @@ func (w *window) apply(b *driver.MountBatch) {
 				w.scrollTo(v, it.Point)
 			}
 		case driver.ItemZoomTo:
-			w.zoomTo(v, it.Zoom, it.Animated)
+			w.zoomTo(v, it.Zoom(), it.Animated)
 		}
 	}
 	if w.root != b.Root {
@@ -2036,6 +2101,10 @@ func (w *window) apply(b *driver.MountBatch) {
 		if !v.deleted {
 			if to := v.clampOffset(v.offset, v.refreshing); to != v.offset {
 				w.moveOffset(v, to)
+			}
+			// A glide stops or bounces at the content's new edges.
+			if m := v.glide; m != nil {
+				m.Fit(&v.scroll, v.frame.Size, v.size, v.refreshing, time.Now())
 			}
 		}
 	}
@@ -2095,7 +2164,14 @@ func (w *window) presentFirst() {
 	}
 	w.visible = true
 	if w.kind == driver.SurfacePanel {
-		w.placePanel(w.anchor, w.anchorBounds, w.placement)
+		if w.anchor != 0 || w.placement != driver.WindowPlaceDefault {
+			w.panelFramed = false
+			w.placePanel(w.anchor, w.anchorBounds, w.placement, w.align)
+		} else if !w.panelFramed {
+			w.placePanel(w.anchor, w.anchorBounds, w.placement, w.align)
+		} else {
+			w.cancelPanelFrame()
+		}
 		w.orderFront()
 		return
 	}
@@ -2496,9 +2572,11 @@ func (w *window) endPreciseScroll(g *preciseScroll, at driver.Point) {
 // barDrag is the pointer dragging a scroll bar: origin is the scroll
 // view's in the window.
 type barDrag struct {
-	v      *view
-	origin driver.Point
-	drag   scrollbar.Drag
+	v         *view
+	origin    driver.Point
+	drag      scrollbar.Drag
+	virtual   bool
+	virtualAt float64
 }
 
 // bar returns a scroll view's or multiline input's scroll bar.
@@ -2506,8 +2584,12 @@ func (v *view) bar() scrollbar.Bar {
 	if v.kind == driver.KindInput && v.field != nil && v.field.multiline() {
 		return v.field.bar()
 	}
-	return scrollbar.Bar{Horizontal: v.scroll.Horizontal, RTL: v.window != nil && v.window.rtl, Frame: v.frame.Size, Content: v.size, Offset: v.offset,
-		Inset: v.scroll.Behavior.ContentInset}
+	b := scrollbar.Bar{Horizontal: v.scroll.Horizontal, RTL: v.window != nil && v.window.rtl, Frame: v.frame.Size, Content: v.size, Offset: v.offset,
+		Inset: v.scroll.Behavior.ContentInset, VirtualTotal: v.scroll.VirtualTotal, VirtualOrigin: v.scroll.VirtualOrigin}
+	if v.window != nil && v.window.barDrag != nil && v.window.barDrag.v == v && v.window.barDrag.virtual {
+		b.VirtualAt, b.HasVirtualAt = v.window.barDrag.virtualAt, true
+	}
+	return b
 }
 
 // hoverBars shows the bars of the scroll views and multiline inputs under at, the pointer.
@@ -2575,12 +2657,20 @@ func (w *window) pressBar(at driver.Point) bool {
 // dragBar scrolls the dragged bar's view to follow the pointer at at.
 func (w *window) dragBar(at driver.Point) {
 	d := w.barDrag
-	if d.v.deleted {
+	if d == nil || d.v.deleted {
 		w.barDrag = nil
 		return
 	}
 	w.interruptScroll(d.v) // the bar takes over
-	offset := d.drag.Offset(driver.Point{X: at.X - d.origin.X, Y: at.Y - d.origin.Y})
+	local := driver.Point{X: at.X - d.origin.X, Y: at.Y - d.origin.Y}
+	if target, ok := d.drag.VirtualOffset(local); ok {
+		d.virtual, d.virtualAt = true, target
+		w.showBar(d.v)
+		w.redrawView(d.v)
+		w.engine.Dispatch(driver.Event{Kind: driver.EventVirtualScroll, ID: d.v.id, VirtualOffset: target, Count: d.v.applied})
+		return
+	}
+	offset := d.drag.Offset(local)
 	if in := d.v.field; in != nil {
 		in.setScroll(float32(offset.Y), true)
 		return
@@ -2593,10 +2683,26 @@ func barAt(v *view, p driver.Point) (*view, driver.Point) {
 }
 
 // scrollsAt appends the scroll views under p, outermost first; p is in
-// the coordinates of v's parent's content.
+// the coordinates of v's parent's content. A view with ScrollTarget redirects
+// the ancestor walk to its target scroll view, keeping inner scroll views ahead
+// of the redirected target.
 func scrollsAt(v *view, p driver.Point, out []*view) []*view {
-	out, _ = viewsAt(v, p, func(v *view) bool { return v.kind == driver.KindScroll }, out)
-	return out
+	return viewtree.ScrollsAt(v, p,
+		func(n *view) bool { return n.kind == driver.KindScroll },
+		func(n *view) (*view, bool) {
+			tid := n.props.ScrollTarget
+			if tid == 0 {
+				return nil, false
+			}
+			if n.window != nil {
+				t := n.window.view(tid)
+				return t, t != nil
+			}
+			return viewtree.Find(v, func(c *view) bool { return c.id == tid })
+		},
+		func(n *view) (*view, bool) { return n.parent, n.parent != nil },
+		out,
+	)
 }
 
 func viewsAt(v *view, p driver.Point, match func(*view) bool, out []*view) ([]*view, bool) {
@@ -2821,6 +2927,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	}
+	if message == wmSysCommand && wParam&0xfff0 == scRestore {
+		// Double-clicking the title bar, the window menu or a shortcut restores a maximized window.
+		w.restoreZoomed()
+	}
 	if message == wmSysCommand && wParam&0xfff0 == scClose && w.scanner != nil && w.scanner.ownWindow {
 		w.finishScanner(w.scanner, nil, "")
 		return 0
@@ -2846,6 +2956,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	}
 	w.reportModality(message, wParam)
+	w.popupMessage(message)
 	if message == wmMouseActivate && w.kind == driver.SurfacePanel && w.noActivate {
 		return maNoActivate
 	}
@@ -2919,6 +3030,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmPointerCaptureChanged:
 		w.touchFinger(message, wParam, lParam)
 	case wmMouseLeave:
+		if w.overPopup() {
+			// Gone to a popup of its overlays, whose moves are the window's.
+			w.tracking = false
+			return 0
+		}
 		w.testPanelPointerSet = false
 		if !clientCaptionButton(w.chrome.pressed) {
 			w.setHover(0)
@@ -2938,6 +3054,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmApply:
 		w.applyBatches()
 		return 0
+	case wmBareZoomed:
+		if w.zoomed() {
+			w.setBareZoomed(true)
+		}
+		return 0
 	case wmRun:
 		w.runTasks()
 		return 0
@@ -2948,7 +3069,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmFrame:
-		w.startClock()
+		if w.frameWanted.Load() {
+			w.startClock()
+		}
 		return 0
 	case wmGPU:
 		if g := gpus.Load(); g != nil {
@@ -2956,7 +3079,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmAlert:
-		w.showAlert()
+		if fn, ok := winAlerts.Get(); ok {
+			fn(w)
+		}
 		return 0
 	case trayCallbackMessage:
 		w.trayMessage(lParam)
@@ -3000,6 +3125,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			return 1
 		}
 	case wmInputLanguageChange:
+		if in := w.focusedField(); in != nil && in.re != nil {
+			in.re.sendMessage(wmInputLanguageChange, wParam, lParam)
+		}
 		w.updateEnvironment()
 	case wmDisplayChange:
 		resetDisplayModes()
@@ -3037,10 +3165,18 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.post(w.reportFrameWindow)
 		}
 	case wmRawInput:
-		w.rawPointerMotion(lParam)
+		if fn, ok := winPointerMotion.Get(); ok {
+			fn(w, lParam)
+		}
 	case wmActivateApp:
+		if wParam == 0 {
+			// Another app took the foreground: a press beyond the overlays.
+			w.pressBeyond()
+		}
 		if wParam == 0 && lockedPointer.owner != nil {
-			lockedPointer.owner.releasePointer(true)
+			if fn, ok := winPointerRelease.Get(); ok {
+				fn(lockedPointer.owner, true)
+			}
 		}
 		// Sent to each top-level window of the thread: the embedded views
 		// on it follow too.
@@ -3090,7 +3226,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			case w.engine != nil:
 				w.resize(driver.Size{Width: size.X, Height: size.Y})
 			case width > 0 && height > 0:
-				w.env = w.environment()
+				w.env = w.environmentLazy()
 				w.startEngine(w.app, w.opts, driver.Size{Width: size.X, Height: size.Y})
 			}
 		}
@@ -3176,6 +3312,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmEnterSizeMove:
 		w.cancelPanelFrame()
+		// The room past it is told once the drag settles.
+		w.sizeMoving = true
 	case wmMouseMove:
 		if w.chrome.pressed == htMaxButton {
 			w.chrome.pressed = 0
@@ -3219,8 +3357,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.redrawAll()
 			return 0
 		}
-		long := w.pressUp()
-		if !w.panUp(at) && !long {
+		consumed := w.pressUp()
+		if !w.panUp(at) && !consumed {
 			w.press(at)
 		}
 		return 0
@@ -3241,7 +3379,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.textSelection.Dragging = false
 			w.selectionAutoScroll = nil
 		}
-		w.releaseBar()
+		if lParam != hwnd {
+			// SetCapture by the window holding the mouse already, as
+			// pressBar's, reports a change to the window itself.
+			w.releaseBar()
+		}
 		w.captureLost(lParam)
 		w.panLost()
 		if lParam != hwnd {
@@ -3267,11 +3409,6 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmNCHitTest:
 		if !w.embedded {
 			return w.ncHitTest(lParam)
-		}
-	case wmNCPaint:
-		// A restored window's WM_NCPAINT goes to DefWindowProc, which paints the resize border: swallowing it leaves the Mica backdrop there, a blue strip down the right side. A maximized window has no resize border, and DefWindowProc would paint the system caption buttons over a hidden title bar's own.
-		if !w.embedded && w.hidden() && w.zoomed() {
-			return 0
 		}
 	case wmNCUAHDrawCaption, wmNCUAHDrawFrame:
 		// Windows 11 draws the system caption buttons with these, over a hidden title bar's own buttons.
@@ -3310,6 +3447,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.longPressed()
 		case passTimer:
 			w.passUnpainted()
+		case popupTimer:
+			w.passAround()
 		default:
 			w.richEditTimer(wParam)
 		}
@@ -3349,7 +3488,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmSetFocus, wmKillFocus:
 		if message == wmKillFocus {
-			w.releasePointer(true)
+			if fn, ok := winPointerRelease.Get(); ok {
+				fn(w, true)
+			}
 		}
 		w.windowFocus(message == wmSetFocus)
 	case wmSysKeyDown:
@@ -3416,6 +3557,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			return r
 		}
 	case wmDestroy:
+		w.stopPointerWatch()
+		w.closePopups()
 		w.cancelPanelFrame()
 		w.startup.close()
 		w.unobserveEmbeddedRoot()
@@ -3430,22 +3573,46 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				close(w.closed)
 			}
 		}
-		w.closeCustomCursors()
-		w.stopPower()
-		w.releasePointer(false)
-		w.closeAudio()
-		w.freeMenuBitmaps()
-		if ch := canvases.Load(); ch != nil {
-			ch.closeWindow(w)
+		if fn, ok := winCustomCursorClose.Get(); ok {
+			fn(w)
 		}
-		w.removeTrays()
+		w.stopPower()
+		w.stopMemoryPressure()
+		if fn, ok := winPointerRelease.Get(); ok {
+			fn(w, false)
+		}
+		if fn, ok := winNowPlayingClear.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winAudioClose.Get(); ok {
+			fn(w)
+		}
+		w.freeMenuBitmaps()
+		if fn, ok := winCanvasClose.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winTrayRemoveAll.Get(); ok {
+			fn(w)
+		}
 		w.unregisterHotKeys()
-		endWindowGuide(w)
-		endWindowScanner(w)
-		endWindowLocation(w)
-		endWindowBiometrics(w)
-		w.releaseAllAwake()
-		w.loopback.Close()
+		if fn, ok := winPermissionClose.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winCameraClose.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winSensorClose.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winBiometricClose.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winAwakeReleaseAll.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winAuthClose.Get(); ok {
+			fn(w)
+		}
 		// Clients let the window's providers go.
 		if uiaReturnRawElementProvider.Find() == nil {
 			uiaReturnRawElementProvider.Call(hwnd, 0, 0, 0)
@@ -3454,26 +3621,29 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			wh.closeWindow(w)
 		}
 		w.revokeDrop()
-		w.closeShare()
-		w.closeSpeech()
+		if fn, ok := winFilePickerClose.Get(); ok {
+			fn(w)
+		}
+		if fn, ok := winSpeechClose.Get(); ok {
+			fn(w)
+		}
 		if nh := natives.Load(); nh != nil {
 			nh.closeWindow(w)
 		}
 		if g := gpus.Load(); g != nil {
 			g.releaseAll(w)
 		}
-		if w.primary {
-			postQuitMessage.Call(0)
-			return 0
-		}
-		// The host's loop goes on: the view's app ends with its window,
-		// and its timers.
 		w.ticking = false
-		w.clockOn.Store(false)
+		w.fullRate.Store(false)
 		if w.clock != nil {
 			w.clock.close()
 			w.clock = nil
 		}
+		if w.primary {
+			postQuitMessage.Call(0)
+			return 0
+		}
+		// An embedded host's loop goes on, but the view's app ends with its window.
 		if w.engine != nil {
 			w.engine.Close()
 		}

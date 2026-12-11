@@ -69,18 +69,7 @@ func (s *surface) readClipboard(it *driver.MountItem) {
 	case driver.ClipboardReadHasText:
 		ev.Finished = availableType(pb, []string{pasteboardText}) != ""
 	case driver.ClipboardReadImage:
-		if len(fileURLs(pb)) > 0 {
-			break // a file's icon is no image of the user's
-		}
-		if t := availableType(pb, imageTypes); t != "" {
-			data := apple.Bytes(pb.Send(sel("dataForType:"), apple.NSString(t)))
-			// Converting is slow for photos: off the main thread.
-			id := it.Count
-			go func() {
-				ev := driver.Event{Kind: driver.EventClipboard, Count: id}
-				ev.Data = driver.ReadClipboardImage(apple.PNG(data))
-				s.engine.Dispatch(ev)
-			}()
+		if read, ok := clipboardReadImages.Get(); ok && read(s, pb, it.Count) {
 			return
 		}
 	case driver.ClipboardReadHasImage:
@@ -108,7 +97,7 @@ func (s *surface) notify(it *driver.MountItem) {
 			e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Index: p})
 		})
 	case driver.ItemShowNotification:
-		apple.ShowNotification(*it.Notification, func(shown bool) {
+		apple.ShowNotification(*it.Notification(), func(shown bool) {
 			e.Dispatch(driver.Event{Kind: driver.EventNotification, Count: id, Finished: shown})
 		})
 	case driver.ItemCloseNotification:
@@ -120,10 +109,26 @@ func (s *surface) notify(it *driver.MountItem) {
 		}
 		objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication")).Send(sel("dockTile")).Send(sel("setBadgeLabel:"), label)
 	case driver.ItemTaskProgress:
-		setDockProgress(*it.Progress)
-	case driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
-		apple.HandleBiometric(it, s.engine.Dispatch)
+		setDockProgress(*it.Progress())
 	}
+}
+
+func (s *surface) readClipboardImage(pb objc.ID, id uint32) bool {
+	if len(fileURLs(pb)) > 0 {
+		return false // a file's icon is no image of the user's
+	}
+	t := availableType(pb, imageTypes)
+	if t == "" {
+		return false
+	}
+	data := apple.Bytes(pb.Send(sel("dataForType:"), apple.NSString(t)))
+	// Converting is slow for photos: off the main thread.
+	go func() {
+		ev := driver.Event{Kind: driver.EventClipboard, Count: id}
+		ev.Data = driver.ReadClipboardImage(apple.PNG(data))
+		s.engine.Dispatch(ev)
+	}()
+	return true
 }
 
 // authSession carries out an auth session's request: ASWebAuthenticationSession for a callback scheme, else the default browser and a loopback redirect.
@@ -287,6 +292,12 @@ func (s *surface) pickImages(r driver.PickRequest, id uint32) {
 
 // pickFiles shows an open panel for the files r offers and answers with their paths.
 func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
+	if s.test != nil && s.test.options.PickFiles != nil {
+		s.test.options.PickFiles(r, func(files []driver.File) {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
 	panel := objc.ID(apple.Class("NSOpenPanel")).Send(sel("openPanel"))
 	panel.Send(sel("setCanChooseFiles:"), true)
 	panel.Send(sel("setCanChooseDirectories:"), false)
@@ -308,6 +319,12 @@ func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
 
 // pickDirectories shows an open panel for folders and answers with their paths.
 func (s *surface) pickDirectories(r driver.DirectoriesRequest, id uint32) {
+	if s.test != nil && s.test.options.PickDirectories != nil {
+		s.test.options.PickDirectories(r, func(dirs []driver.Directory) {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		})
+		return
+	}
 	panel := objc.ID(apple.Class("NSOpenPanel")).Send(sel("openPanel"))
 	panel.Send(sel("setCanChooseFiles:"), false)
 	panel.Send(sel("setCanChooseDirectories:"), true)
@@ -463,7 +480,13 @@ func (s *surface) applyAppearance() {
 	if a == driver.AppearanceSystem {
 		a = s.host
 	}
-	s.native.Send(sel("setAppearance:"), nsAppearance(a))
+	app := nsAppearance(a)
+	s.native.Send(selSetAppearance, app)
+	for _, p := range overlayPanels {
+		if p.s == s && p.panel != 0 {
+			p.panel.Send(selSetAppearance, app)
+		}
+	}
 }
 
 // nsAppearance is AppKit's appearance of a, nil for the system's.
@@ -510,6 +533,10 @@ func (s *surface) setWindowFrame(f driver.WindowFrame) {
 	}
 	frame.Origin.Y = top - frame.Size.Height
 	if s.kind == driver.SurfacePanel {
+		if f.Move {
+			s.panelFramed = true
+			s.anchor, s.anchorBounds, s.placement, s.align = 0, driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter
+		}
 		s.setPanelFrame(frame, f.Animated, time.Now())
 		return
 	}
@@ -596,6 +623,17 @@ func displaySnapshot(current objc.ID) ([]driver.DisplayInfo, string) {
 		})
 	}
 	return out, currentID
+}
+
+func screenWideColor(screen objc.ID) bool {
+	if screen == 0 {
+		return false
+	}
+	const nsDisplayGamutP3 = 2
+	if objc.Send[bool](screen, sel("respondsToSelector:"), sel("canRepresentDisplayGamut:")) {
+		return objc.Send[bool](screen, sel("canRepresentDisplayGamut:"), int64(nsDisplayGamutP3))
+	}
+	return false
 }
 
 func screenHDR(screen objc.ID) (hdr, supported bool, headroom float32) {

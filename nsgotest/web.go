@@ -18,6 +18,10 @@ type WebConfig struct {
 	Headers map[string]string
 	// Incognito keeps website data in memory for this view.
 	Incognito bool
+	// DataStore names a persistent website data store (WebView.DataStore).
+	DataStore string
+	// Proxy routes the view's network traffic through a proxy server (WebView.Proxy).
+	Proxy core.WebProxy
 	// SchemeHandlers are the app's responders for its URL schemes.
 	SchemeHandlers      map[string]core.WebSchemeHandler
 	NoScroll            bool
@@ -34,6 +38,8 @@ type WebConfig struct {
 	// allowed by a restricted view.
 	Hosts, Schemes string
 	Media          core.WebMedia
+	// Subresources is the view's WebView.Subresources, nil for none.
+	Subresources *core.WebSubresources
 }
 
 func webConfig(c driver.WebConfig) WebConfig {
@@ -45,6 +51,8 @@ func webConfig(c driver.WebConfig) WebConfig {
 		UserAgentSuffix:                 c.UserAgentSuffix,
 		Headers:                         maps.Clone(c.Headers),
 		Incognito:                       c.Incognito,
+		DataStore:                       c.DataStore,
+		Proxy:                           c.Proxy.Clone(),
 		SchemeHandlers:                  maps.Clone(c.SchemeHandlers),
 		NoScroll:                        c.NoScroll,
 		NoJavaScript:                    c.NoJavaScript,
@@ -57,6 +65,7 @@ func webConfig(c driver.WebConfig) WebConfig {
 		Hosts:                           c.Hosts,
 		Schemes:                         c.Schemes,
 		Media:                           c.Media,
+		Subresources:                    c.Subresources,
 	}
 }
 

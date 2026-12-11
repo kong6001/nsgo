@@ -474,7 +474,7 @@ func (t *testSurface) pressDevice(w objc.ID, at driver.Point, hold time.Duration
 				}
 				node.isNSGoView = true
 				node.pressable = v.pressable()
-				node.hasActivate = v.props.HasAction(driver.ActionActivate) && v.events.Has(driver.EventAccessibilityAction)
+				node.hasActivate = v.viewProps().HasAction(driver.ActionActivate) && v.events.Has(driver.EventAccessibilityAction)
 				node.hasPressDownUp = v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPressUp) || v.events.Has(driver.EventLongPress)
 				local, _ := t.viewPointAndPage(w, v, at)
 				node.hasLinkAtPoint = v.indexAt(local) >= 0
@@ -548,7 +548,8 @@ func (t *testSurface) pressDevice(w objc.ID, at driver.Point, hold time.Duration
 			count := t.clicks.Press(at, v, time.Now(), 500*time.Millisecond)
 			v.pressing.Store(true)
 			v.longFired.Store(false)
-			v.pressAt = driver.Event{
+			v.pressMoved.Store(false)
+			v.pressAt = &driver.Event{
 				Point:     driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
 				Page:      driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
 				Modifiers: mods,
@@ -571,11 +572,12 @@ func (t *testSurface) pressDevice(w objc.ID, at driver.Point, hold time.Duration
 			if pressedView != nil && int(pressedView.id) < len(t.s.views) && t.s.views[pressedView.id] == pressedView {
 				pressed := pressedView.pressing.Swap(false)
 				pressedView.pressed(driver.EventPressUp)
-				if pressed && !pressedView.longFired.Load() {
-					e := pressedView.pressAt
+				if pressed && !pressedView.longFired.Load() && pressedView.pressAt != nil {
+					e := *pressedView.pressAt
 					e.Kind = driver.EventPress
 					pressedView.report(e)
 				}
+				pressedView.pressAt = nil
 			}
 		})
 	}
@@ -783,16 +785,17 @@ func (t *testSurface) dragDevice(w objc.ID, path []driver.Point) error {
 			if panView != nil && int(panView.id) < len(t.s.views) && t.s.views[panView.id] == panView {
 				d := driver.Point{X: curSurface.X - startSurface.X, Y: curSurface.Y - startSurface.Y}
 				if !panning {
-					switch panView.props.PanActivation.Decide(d) {
+					switch panView.viewProps().PanActivation.Decide(d) {
 					case 1:
 						panning = true
 						local, page := t.viewPointAndPage(w, panView, pt)
 						panView.report(driver.Event{
-							Kind:         driver.EventPan,
-							Phase:        driver.GestureBegan,
-							Point:        d,
-							Position:     driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
-							PagePosition: driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
+							Kind:           driver.EventPan,
+							Phase:          driver.GestureBegan,
+							Point:          d,
+							Position:       driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
+							PagePosition:   driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
+							ScreenPosition: pt,
 						})
 					case -1:
 						panView = nil
@@ -805,12 +808,13 @@ func (t *testSurface) dragDevice(w objc.ID, path []driver.Point) error {
 					}
 					local, page := t.viewPointAndPage(w, panView, pt)
 					panView.report(driver.Event{
-						Kind:         driver.EventPan,
-						Phase:        driver.GestureChanged,
-						Point:        d,
-						Position:     driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
-						PagePosition: driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
-						Velocity:     vel,
+						Kind:           driver.EventPan,
+						Phase:          driver.GestureChanged,
+						Point:          d,
+						Position:       driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
+						PagePosition:   driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
+						ScreenPosition: pt,
+						Velocity:       vel,
 					})
 				}
 			}
@@ -830,11 +834,12 @@ func (t *testSurface) dragDevice(w objc.ID, path []driver.Point) error {
 			d := driver.Point{X: curSurface.X - startSurface.X, Y: curSurface.Y - startSurface.Y}
 			local, page := t.viewPointAndPage(w, panView, last)
 			panView.report(driver.Event{
-				Kind:         driver.EventPan,
-				Phase:        driver.GestureEnded,
-				Point:        d,
-				Position:     driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
-				PagePosition: driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
+				Kind:           driver.EventPan,
+				Phase:          driver.GestureEnded,
+				Point:          d,
+				Position:       driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
+				PagePosition:   driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
+				ScreenPosition: last,
 			})
 		}
 	})
@@ -1045,6 +1050,7 @@ func (t *testSurface) Commit(text string) error {
 var usages = map[string]uint32{
 	"enter": 0x28, "return": 0x28, "escape": 0x29, "backspace": 0x2a, "tab": 0x2b, "space": 0x2c,
 	"right": 0x4f, "left": 0x50, "down": 0x51, "up": 0x52, "delete": 0x4c,
+	"+":     0x57, // keypad plus
 	"shift": 0xe1, "ctrl": 0xe0, "control": 0xe0, "alt": 0xe2, "option": 0xe2, "mod": 0xe3, "cmd": 0xe3, "command": 0xe3, "meta": 0xe3,
 }
 
@@ -1164,9 +1170,9 @@ func (t *testSurface) Key(key string) error {
 			return nil
 		}
 	}
-	parts := strings.Split(name, "+")
+	modifiers, name := driver.SplitKeyStroke(name)
 	var codes []uint32
-	for _, p := range parts {
+	for _, p := range append(modifiers, name) {
 		u, ok := keyUsage(p)
 		if !ok {
 			return fmt.Errorf("unknown key %q in %q", p, key)
@@ -1285,6 +1291,13 @@ func (t *testSurface) keyDevice(w objc.ID, key string) error {
 				consumed = true
 			}
 		}
+		if !consumed && t.s.editing() {
+			if f := t.focusedEditor(w); f != 0 {
+				if in := inputOf(f); in != nil && in.dispatchTextCommand(parsed, 0, flags, false) {
+					consumed = true
+				}
+			}
+		}
 		if !consumed {
 			consumed = t.s.activateKey(parsed, mods)
 		}
@@ -1312,8 +1325,8 @@ func (t *testSurface) KeyUp(key string) error { return t.holdKey(key, false) }
 
 // holdKey sends one key of a hardware keyboard, not a chord, going down or coming up.
 func (t *testSurface) holdKey(key string, isDown bool) error {
-	name := strings.ToLower(key)
-	if strings.Contains(name, "+") {
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
+	if len(modifiers) != 0 {
 		return fmt.Errorf("%q is a chord: a key goes down or comes up alone", key)
 	}
 	w, err := t.window()
@@ -1632,11 +1645,11 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return nil
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	if t.test == nil {
 		return errors.New("a running app follows the system's settings")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.s.engine.Repin()
 	return nil
 }

@@ -2,6 +2,7 @@ package windows
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -107,5 +108,79 @@ func TestWebKeyEventsForNamedKeys(t *testing.T) {
 	}
 	if got := webKeyEventsForInput(driver.WebInput{Kind: driver.WebInputText, Text: ""}); len(got) != 0 {
 		t.Fatalf("empty text produced %+v", got)
+	}
+}
+
+func TestWebMouseEventsForInput(t *testing.T) {
+	double := webMouseEventsForInput(driver.WebInput{Kind: driver.WebInputClick, Point: driver.Point{X: 3, Y: 4}, Button: driver.MouseButtonRight, Clicks: 2, Modifiers: driver.Modifiers{Alt: true, Platform: true}})
+	want := []webCDPMouseEvent{
+		{Type: "mousePressed", X: 3, Y: 4, Modifiers: webCDPAlt | webCDPMeta, Button: "right", Buttons: 2, ClickCount: 1},
+		{Type: "mouseReleased", X: 3, Y: 4, Modifiers: webCDPAlt | webCDPMeta, Button: "right", ClickCount: 1},
+		{Type: "mousePressed", X: 3, Y: 4, Modifiers: webCDPAlt | webCDPMeta, Button: "right", Buttons: 2, ClickCount: 2},
+		{Type: "mouseReleased", X: 3, Y: 4, Modifiers: webCDPAlt | webCDPMeta, Button: "right", ClickCount: 2},
+	}
+	if len(double) != len(want) {
+		t.Fatalf("double click = %+v", double)
+	}
+	for i := range want {
+		if double[i] != want[i] {
+			t.Errorf("double click event %d = %+v, want %+v", i, double[i], want[i])
+		}
+	}
+	for _, tc := range []struct {
+		in   driver.WebInput
+		want webCDPMouseEvent
+	}{
+		{driver.WebInput{Kind: driver.WebInputMove, Point: driver.Point{X: 1, Y: 2}}, webCDPMouseEvent{Type: "mouseMoved", X: 1, Y: 2, Button: "none"}},
+		{driver.WebInput{Kind: driver.WebInputMove, Button: driver.MouseButtonLeft}, webCDPMouseEvent{Type: "mouseMoved", Button: "left", Buttons: 1}},
+		{driver.WebInput{Kind: driver.WebInputDown, Button: driver.MouseButtonMiddle}, webCDPMouseEvent{Type: "mousePressed", Button: "middle", Buttons: 4, ClickCount: 1}},
+		{driver.WebInput{Kind: driver.WebInputUp}, webCDPMouseEvent{Type: "mouseReleased", Button: "left", ClickCount: 1}},
+		{driver.WebInput{Kind: driver.WebInputWheel, Point: driver.Point{X: 5, Y: 6}, Delta: driver.Point{X: -10, Y: 120}, Modifiers: driver.Modifiers{Shift: true}}, webCDPMouseEvent{Type: "mouseWheel", X: 5, Y: 6, Modifiers: webCDPShift, DeltaX: -10, DeltaY: 120}},
+	} {
+		got := webMouseEventsForInput(tc.in)
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%+v = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestWebKeyEventsWithModifiers(t *testing.T) {
+	events := webKeyEventsForInput(driver.WebInput{Kind: driver.WebInputKey, Key: "a", Modifiers: driver.Modifiers{Control: true}})
+	if len(events) != 2 || events[0].Type != "rawKeyDown" || events[0].Text != "" || events[0].Modifiers != webCDPControl || events[0].Code != "KeyA" {
+		t.Errorf("Control+a = %+v", events)
+	}
+	events = webKeyEventsForInput(driver.WebInput{Kind: driver.WebInputKey, Key: "a", Modifiers: driver.Modifiers{Shift: true}})
+	if len(events) != 2 || events[0].Type != "keyDown" || events[0].Key != "A" || events[0].Text != "A" || events[0].Modifiers != webCDPShift {
+		t.Errorf("Shift+a = %+v", events)
+	}
+	events = webKeyEventsForInput(driver.WebInput{Kind: driver.WebInputKey, Key: "Tab", Modifiers: driver.Modifiers{Shift: true}})
+	if len(events) != 2 || events[0].Key != "Tab" || events[0].Modifiers != webCDPShift {
+		t.Errorf("Shift+Tab = %+v", events)
+	}
+}
+
+func TestWebNativeMouseEvents(t *testing.T) {
+	up := int32(-120)
+	if _, ok := webNativeMouseEvents(driver.WebInput{Kind: driver.WebInputClick, Modifiers: driver.Modifiers{Alt: true}}); ok {
+		t.Error("Alt went to SendMouseInput, which cannot carry it")
+	}
+	for _, tc := range []struct {
+		in   driver.WebInput
+		want []webNativeMouse
+	}{
+		{driver.WebInput{Kind: driver.WebInputClick}, []webNativeMouse{{mouseMove, 0, 0}, {mouseLeftDown, 0x1, 0}, {mouseLeftUp, 0, 0}}},
+		{driver.WebInput{Kind: driver.WebInputClick, Clicks: 2, Modifiers: driver.Modifiers{Shift: true}}, []webNativeMouse{{mouseMove, 0x4, 0}, {mouseLeftDown, 0x5, 0}, {mouseLeftUp, 0x4, 0}, {mouseLeftDoubleClick, 0x5, 0}, {mouseLeftUp, 0x4, 0}}},
+		{driver.WebInput{Kind: driver.WebInputClick, Button: driver.MouseButtonRight, Modifiers: driver.Modifiers{Control: true}}, []webNativeMouse{{mouseMove, 0x8, 0}, {mouseRightDown, 0xa, 0}, {mouseRightUp, 0x8, 0}}},
+		{driver.WebInput{Kind: driver.WebInputDown, Button: driver.MouseButtonMiddle}, []webNativeMouse{{mouseMove, 0, 0}, {mouseMiddleDown, 0x10, 0}}},
+		{driver.WebInput{Kind: driver.WebInputMove, Button: driver.MouseButtonLeft}, []webNativeMouse{{mouseMove, 0x1, 0}}},
+		{driver.WebInput{Kind: driver.WebInputMove}, []webNativeMouse{{mouseMove, 0, 0}}},
+		{driver.WebInput{Kind: driver.WebInputUp}, []webNativeMouse{{mouseMove, 0x1, 0}, {mouseLeftUp, 0, 0}}},
+		{driver.WebInput{Kind: driver.WebInputUp, Button: driver.MouseButtonRight}, []webNativeMouse{{mouseMove, 0x2, 0}, {mouseRightUp, 0, 0}}},
+		{driver.WebInput{Kind: driver.WebInputWheel, Delta: driver.Point{X: 50, Y: 100}}, []webNativeMouse{{mouseMove, 0, 0}, {mouseWheel, 0, uintptr(uint32(up))}, {mouseHorizontalWheel, 0, 60}}},
+	} {
+		got, ok := webNativeMouseEvents(tc.in)
+		if !ok || !slices.Equal(got, tc.want) {
+			t.Errorf("%+v = %+v, want %+v", tc.in, got, tc.want)
+		}
 	}
 }

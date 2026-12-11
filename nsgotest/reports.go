@@ -3,6 +3,7 @@ package nsgotest
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,6 +54,23 @@ func (a *App) AccessibilityAction(selector, name string) {
 	}
 }
 
+// SelectionAction performs the custom selection menu action named name on the
+// selectable view selector matches, as choosing it from the native selection menu would.
+func (a *App) SelectionAction(selector, name string) {
+	a.t.Helper()
+	v := a.Find(selector)
+	if !v.Props.SelectionArea {
+		a.t.Fatalf("nsgotest: %q is not a selectable view", selector)
+	}
+	if a.selectedArea != v.ID || a.selectedText == "" {
+		a.t.Fatalf("nsgotest: %q has no active text selection", selector)
+	}
+	if !v.Props.HasSelectionAction(name) {
+		a.t.Fatalf("nsgotest: %q offers no selection action %q", selector, name)
+	}
+	a.dispatch(driver.Event{Kind: driver.EventSelectionAction, ID: v.ID, Text: name})
+}
+
 // Report sends ev as the platform reports it and settles: an event the
 // steps here do not make. Platforms report most kinds only to views whose
 // Events ask for them, which the test checks.
@@ -77,8 +95,14 @@ func (a *App) Pan(selector string, translations ...driver.Point) {
 		return
 	}
 	v := a.gestureView(selector, driver.EventPan)
+	at, page := v.center()
 	a.gesture(v, driver.EventPan, len(translations), func(ev *driver.Event, i int) {
-		ev.Point = translations[i]
+		t := translations[i]
+		p := driver.Point{X: page.X + t.X, Y: page.Y + t.Y}
+		ev.Point = t
+		ev.Position = driver.Point{X: at.X + t.X, Y: at.Y + t.Y}
+		ev.PagePosition = p
+		ev.ScreenPosition = a.screenPoint(p)
 	})
 }
 
@@ -221,7 +245,7 @@ func (a *App) ChooseMenu(path ...string) {
 					a.t.Skipf("nsgotest: chooseMenu(%q): the item has a role and no OnSelect, which a target cannot choose yet: it runs headless only", path)
 				}
 				a.step("chooseMenu(%q)", path)
-				a.target.menu(func(s testhost.Surface) error { return s.ChooseMenu(found.ID) })
+				a.target.menu(a.target.surface, func(s testhost.Surface) error { return s.ChooseMenu(found.ID) })
 				a.done()
 				return
 			}
@@ -255,7 +279,7 @@ func (a *App) ChooseDockMenu(path ...string) {
 			}
 			if a.target != nil {
 				a.step("chooseDockMenu(%q)", path)
-				a.target.menu(func(s testhost.Surface) error { return s.ChooseDockMenu(found.ID) })
+				a.target.menu(a.target.surface, func(s testhost.Surface) error { return s.ChooseDockMenu(found.ID) })
 				a.done()
 				return
 			}
@@ -266,7 +290,72 @@ func (a *App) ChooseDockMenu(path ...string) {
 	}
 }
 
-// ClickTray reports a primary or secondary click on a tray icon. selector is index:N in the order icons were opened, or title:Title for a tray's title. Headless clicks have no icon bounds unless bounds supplies one rectangle. The click's menu, when any, can be chosen with ChoosePopup.
+// Tray records a live tray icon's state as the app last mounted it.
+type Tray struct {
+	// ID identifies the tray icon, matching SurfaceConfig.Tray and WindowRequest.Anchor.
+	ID uint32
+	// Title is text beside the icon on macOS; Tooltip shows on hover.
+	Title, Tooltip string
+	// Icon is a copy of the icon PNG bytes last mounted, or nil when none was set.
+	Icon     []byte
+	Template bool
+	// HasView reports whether the tray icon was opened with TrayOptions.View.
+	HasView bool
+	// Visible reports whether the tray icon is currently visible.
+	Visible bool
+	// Surface is the tray icon's open view surface when HasView is true, nil otherwise.
+	Surface *Surface
+}
+
+// Trays returns the live tray icons in the order they were opened. Removed icons are omitted.
+func (a *App) Trays() []Tray {
+	a.t.Helper()
+	a.Settle()
+	var out []Tray
+	for _, id := range a.trayOrder {
+		rec, exists := a.trays[id]
+		if !exists || rec.removed {
+			continue
+		}
+		out = append(out, a.traySnapshot(rec))
+	}
+	return out
+}
+
+// Tray returns the live tray icon selector names, index:N in the order live icons were opened or title:Title for a tray's title, and fails the test unless exactly one matches.
+func (a *App) Tray(selector string) Tray {
+	a.t.Helper()
+	a.Settle()
+	return a.traySnapshot(a.trays[a.trayID(selector)])
+}
+
+func (a *App) traySnapshot(rec trayRecord) Tray {
+	var surface *Surface
+	if rec.view != 0 {
+		if s := a.surfaceModels[rec.view]; s != nil && !s.closed {
+			surface = s
+		}
+	}
+	return Tray{
+		ID:       rec.id,
+		Title:    rec.title,
+		Tooltip:  rec.tooltip,
+		Icon:     slices.Clone(rec.icon),
+		Template: rec.template,
+		HasView:  rec.view != 0,
+		Visible:  rec.visible,
+		Surface:  surface,
+	}
+}
+
+func (a *App) setTrayVisibleRecord(id uint32, visible bool) {
+	if rec, exists := a.trays[id]; exists && !rec.removed {
+		rec.visible = visible
+		a.trays[id] = rec
+	}
+}
+
+// ClickTray reports a primary or secondary click on a tray icon, headless and on macOS, Windows and Linux targets. selector is index:N in the order icons were opened, or title:Title for a tray's title. Headless clicks have no icon bounds unless bounds supplies one rectangle; desktop targets invoke the native tray action and report the platform's icon bounds when available. The click's menu, when any, can be chosen with ChoosePopup.
 func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core.Bounds) {
 	a.t.Helper()
 	if len(bounds) > 1 {
@@ -276,8 +365,22 @@ func (a *App) ClickTray(selector string, button core.MouseButton, bounds ...core
 		a.t.Fatalf("nsgotest: ClickTray button must be left or right")
 	}
 	if a.target != nil {
-		a.t.Skip("nsgotest: ClickTray runs headless only until a tray test-host surface is available")
+		a.Settle()
+		a.step("clickTray(%s, %s)", selector, button)
+		s, ok := a.target.traySurface()
+		if !ok {
+			a.t.Skip("nsgotest: ClickTray runs headless and on desktop targets")
+		}
+		id := a.trayID(selector)
+		if err := s.ClickTray(id, button); errors.Is(err, testhost.ErrNoTray) {
+			a.t.Skipf("nsgotest: %s: %v", a.stepName, err)
+		} else {
+			a.target.check(err)
+		}
+		a.done()
+		return
 	}
+	a.Settle()
 	id := a.trayID(selector)
 	var data any
 	if len(bounds) == 1 {
@@ -296,7 +399,10 @@ func (a *App) SetTrayVisible(selector string, visible bool) {
 	if a.target != nil {
 		a.t.Skip("nsgotest: SetTrayVisible runs headless only until a tray test-host surface is available")
 	}
-	a.dispatch(driver.Event{Kind: driver.EventTrayVisible, Count: a.trayID(selector), Finished: visible})
+	a.Settle()
+	id := a.trayID(selector)
+	a.setTrayVisibleRecord(id, visible)
+	a.dispatch(driver.Event{Kind: driver.EventTrayVisible, Count: id, Finished: visible})
 }
 
 // trayID finds the open tray icon selector names, index:N in the order icons were opened or title:Title, and fails the test unless exactly one matches.
@@ -351,6 +457,43 @@ func (a *App) ClickTrayIndex(index int, button core.MouseButton, bounds ...core.
 // ClickTrayTitle clicks the live tray icon with title.
 func (a *App) ClickTrayTitle(title string, button core.MouseButton, bounds ...core.Bounds) {
 	a.ClickTray("title:"+title, button, bounds...)
+}
+
+// HotKey presses the registered global shortcut key (desktop.RegisterHotKey), in core.Scope.OnKey's form such as "mod+shift+6", running its callback and settling the app. It fails the test if no live registration matches key, or if the registration is taken or unsupported. It runs headless only.
+func (a *App) HotKey(key string) {
+	a.t.Helper()
+	if a.owner != nil {
+		a = a.owner
+	}
+	if a.target != nil {
+		a.t.Skip("nsgotest: HotKey runs headless only")
+	}
+	a.step("hotKey(%s)", key)
+	a.Settle()
+	rec, ok := a.lookupHotKey(key)
+	if !ok {
+		a.t.Fatalf("nsgotest: %s: no live global shortcut is registered for %q", a.stepName, key)
+	}
+	if rec.state != core.HotKeyRegistered {
+		a.t.Fatalf("nsgotest: %s: global shortcut %q is %s, not registered", a.stepName, key, rec.state)
+	}
+	a.dispatchOn(a.appTree, driver.Event{Kind: driver.EventHotKey, Count: rec.id})
+	a.done()
+}
+
+func (a *App) lookupHotKey(key string) (hotKeyRecord, bool) {
+	k := driver.NormalizeKey(key)
+	if rec, ok := a.hotKeys[k]; ok {
+		return rec, true
+	}
+	for _, alt := range a.keyNames(k) {
+		if alt != k {
+			if rec, ok := a.hotKeys[alt]; ok {
+				return rec, true
+			}
+		}
+	}
+	return hotKeyRecord{}, false
 }
 
 // OpenLinks asks the app to open links, as the system does with a link of one of its URL schemes (url_schemes), or one a second launch on Windows and Linux names. The first registered desktop.OnOpenLinks or mobile.OnOpenLinks handler takes any waiting links. Runs headless and on iOS and Android targets.
@@ -410,7 +553,7 @@ func (a *App) ChoosePopup(path ...string) {
 		if i == len(path)-1 {
 			if a.target != nil {
 				a.step("choosePopup(%q)", path)
-				a.target.menu(func(s testhost.Surface) error { return s.ChoosePopup(found.ID) })
+				a.target.menu(a.target.popupSurface(), func(s testhost.Surface) error { return s.ChoosePopup(found.ID) })
 				a.clearPopupMenu()
 				a.done()
 				return
@@ -431,7 +574,7 @@ func (a *App) ClosePopup() {
 	a.t.Helper()
 	if a.target != nil {
 		a.step("closePopup()")
-		a.target.menu(func(s testhost.Surface) error { return s.ChoosePopup(0) })
+		a.target.menu(a.target.popupSurface(), func(s testhost.Surface) error { return s.ChoosePopup(0) })
 		a.clearPopupMenu()
 		a.done()
 		return
@@ -556,6 +699,198 @@ func (a *App) SwipeClose(selector string) {
 	m.modalDismissed = true
 	a.dispatch(driver.Event{Kind: driver.EventRequestClose, ID: m.ID, Text: "swipe", Finished: true})
 	a.dispatch(driver.Event{Kind: driver.EventModalDismissed, ID: m.ID})
+}
+
+// SwipeAction swipes the swipe-actions row selector matches (or is inside) to
+// reveal the action named action (matching its Name or Label) and presses it.
+// If the action is already revealed it presses it directly.
+func (a *App) SwipeAction(selector, action string) {
+	a.t.Helper()
+	a.done()
+	a.step("swipeAction(%s, %q)", selector, action)
+	m := a.Find(selector)
+
+	var row *View
+	var wantLabel string
+	for p := m; p != nil; p = p.Parent {
+		if lbl, ok := matchAccessibilityAction(p.Props.ActionList(), action); ok {
+			if findPanTarget(p) != nil {
+				row, wantLabel = p, lbl
+				break
+			}
+		}
+		if findSwipeButton(p, action, action, false) != nil && findPanTarget(p) != nil {
+			row, wantLabel = p, action
+			break
+		}
+	}
+	if row == nil {
+		a.t.Fatalf("nsgotest: %q offers no swipe action %q", selector, action)
+	}
+	if wantLabel == "" {
+		wantLabel = action
+	}
+
+	pressButton := func(btn *View) {
+		a.t.Helper()
+		_, page := btn.center()
+		if a.target != nil {
+			page = a.target.reveal(btn)
+		}
+		a.pressAt(btn, page, 0, driver.Modifiers{})
+		a.done()
+	}
+
+	if btn := findSwipeButton(row, action, wantLabel, true); btn != nil {
+		pressButton(btn)
+		return
+	}
+
+	pan := findPanTarget(row)
+	if pan == nil {
+		a.t.Fatalf("nsgotest: %q has no swipe pan target", selector)
+	}
+
+	// Pick swipe direction from the hidden button's edge inside row: a button
+	// at the physical left edge is revealed by swiping right (+1), and one at
+	// the physical right edge by swiping left (-1).
+	dirs := []int{-1, 1}
+	var trayW driver.Points
+	if hidden := findSwipeButton(row, action, wantLabel, false); hidden != nil {
+		tray := directChildOf(row, hidden)
+		if tray != nil {
+			trayW = tray.Frame.Size.Width
+			rw := row.Frame.Size.Width
+			if rw > 0 {
+				atLeft := tray.Frame.Origin.X <= 1 && tray.Frame.Origin.X+trayW < rw-1
+				atRight := tray.Frame.Origin.X > 1 && tray.Frame.Origin.X+trayW >= rw-1
+				if atLeft {
+					dirs = []int{1, -1}
+				} else if atRight {
+					dirs = []int{-1, 1}
+				}
+			}
+		}
+	}
+
+	rowID, panID := row.ID, pan.ID
+	for i, dir := range dirs {
+		curPan := a.views[panID]
+		curRow := a.views[rowID]
+		if curPan == nil || curRow == nil {
+			break
+		}
+		if a.target != nil {
+			a.target.reveal(curPan)
+			if p := a.views[panID]; p != nil {
+				curPan = p
+			}
+			if r := a.views[rowID]; r != nil {
+				curRow = r
+			}
+		}
+		rw := curRow.Frame.Size.Width
+		dist := driver.Points(120)
+		if rw > 0 {
+			dist = min(max(trayW, rw*0.42), rw*0.50)
+			if dist < 36 {
+				dist = min(driver.Points(36), rw*0.50)
+			}
+		}
+		if i > 0 {
+			// Reversing after an opposite swipe: travel further to cross closed.
+			dist = min(dist+max(trayW, rw*0.25), rw*0.75)
+		}
+		local := driver.Point{X: curPan.Frame.Size.Width * 0.75, Y: curPan.Frame.Size.Height / 2}
+		if dir > 0 {
+			local.X = curPan.Frame.Size.Width * 0.25
+		}
+		start := curPan.pagePoint(local)
+		a.drag(curPan, start, []driver.Point{{X: driver.Points(dir) * dist, Y: 0}})
+
+		if curRow = a.views[rowID]; curRow != nil {
+			if btn := findSwipeButton(curRow, action, wantLabel, true); btn != nil {
+				pressButton(btn)
+				return
+			}
+		}
+	}
+	a.t.Fatalf("nsgotest: swipe action %q on %q did not reveal a pressable button\n%s", action, selector, a.Dump())
+}
+
+func matchAccessibilityAction(actions []core.AccessibilityAction, want string) (string, bool) {
+	for _, act := range actions {
+		if act.Name == want {
+			return cmp.Or(act.Label, act.Name), true
+		}
+	}
+	for _, act := range actions {
+		if act.Label == want {
+			return act.Label, true
+		}
+	}
+	return "", false
+}
+
+func findPanTarget(root *View) *View {
+	var found *View
+	var walk func(*View)
+	walk = func(v *View) {
+		if found != nil || v == nil {
+			return
+		}
+		for _, c := range v.Children {
+			if c.Events.Has(driver.EventPan) {
+				found = c
+				return
+			}
+			walk(c)
+		}
+	}
+	walk(root)
+	if found != nil {
+		return found
+	}
+	if root.Events.Has(driver.EventPan) {
+		return root
+	}
+	return nil
+}
+
+func directChildOf(ancestor, desc *View) *View {
+	for p := desc; p != nil; p = p.Parent {
+		if p.Parent == ancestor {
+			return p
+		}
+	}
+	return nil
+}
+
+func findSwipeButton(root *View, wantName, wantLabel string, requireRevealed bool) *View {
+	var found *View
+	var walk func(v *View, blocked bool)
+	walk = func(v *View, blocked bool) {
+		if found != nil || v == nil {
+			return
+		}
+		if v != root {
+			if v.Props.ElementsHidden || v.Props.PointerEvents == driver.PointerEventsNone || v.Props.Disabled {
+				blocked = true
+			}
+			if v.Props.Role == driver.RoleButton && v.Events.Has(driver.EventPress) {
+				matched := v.Props.TestID == wantName || v.Props.Label == wantLabel || v.Props.Label == wantName
+				if matched && (!requireRevealed || !blocked) {
+					found = v
+					return
+				}
+			}
+		}
+		for _, c := range v.Children {
+			walk(c, blocked)
+		}
+	}
+	walk(root, false)
+	return found
 }
 
 // PresentModal reports that the platform presents the modal around what

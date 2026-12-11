@@ -38,6 +38,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,9 +50,11 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
+	_ "github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/devtools"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/testhost"
+	"github.com/nsgo-dev/nsgo/miniprogram"
 )
 
 // Option configures Start.
@@ -100,7 +103,7 @@ func UserDirs(dirs map[core.StandardDir]string) Option {
 // UpdaterState supplies the updater snapshot before the first render.
 func UpdaterState(state core.UpdaterState) Option { return func(a *App) { a.updater = state } }
 
-// Environment starts the app in env from its first frame. Under `nsgo test -target` it pins appearance, reduced motion, increased contrast, camera, code scanner, camera preview and timed haptic support, thermal state, low-power mode, battery, the login launch reason and frontmost app and its availability, even to zero values. It also pins locale, text size, device name and model, vertical bar edge, network, displays (with DisplayID) and cameras when set. Other fields, such as the OS, idiom, safe area and header heights, stay the platform's.
+// Environment starts the app in env from its first frame. Under `nsgo test -target` it pins appearance, reduced motion, increased contrast, captions, mono audio, differentiate without color, dim flashing lights, switch control, camera, code scanner, camera preview, timed haptic and hardware keyboard support, thermal state, low-power mode, battery, the login launch reason and frontmost app and its availability, even to zero values. It also pins locale, text size, device name and model, vertical bar edge, network, displays (with DisplayID) and cameras when set. Other fields, such as the OS, idiom, safe area and header heights, stay the platform's.
 func Environment(env driver.Environment) Option {
 	env.AudioPlaybackControls = env.Audio
 	return func(a *App) { a.env, a.envGiven = &env, true }
@@ -119,6 +122,12 @@ func Idiom(idiom driver.Idiom) Option {
 // VerticalBarEdge sets the system's preferred vertical bar edge (core.Env.VerticalBarEdge), taking precedence over Environment in either order. On a target it pins only that edge; VerticalBarUnspecified keeps the platform's edge.
 func VerticalBarEdge(edge driver.VerticalBarEdge) Option {
 	return func(a *App) { a.verticalBarEdge = &edge }
+}
+
+// InterfaceOrientation sets the surface's interface orientation (core.Env.InterfaceOrientation), taking precedence over Environment in either order. On a target it pins only that orientation; 0 keeps the platform's orientation.
+func InterfaceOrientation(orientation core.Orientation) Option {
+	o := driver.SingleOrientation(orientation)
+	return func(a *App) { a.interfaceOrientation = &o }
 }
 
 // HotKeyTaken has the headless platform answer the global shortcuts of keys, in core.Scope.OnKey's form, as desktop.HotKeyTaken, so a test runs an app's path for a combination another app holds; other keys register.
@@ -176,9 +185,23 @@ func NoCaretMoves() Option {
 	return func(a *App) { a.noCaretMoves = true }
 }
 
+// Trace writes each batch the app commits to w under the step that made it, as nsgo test -trace prints them: its items, the commit's time and what it followed from, the lines that wrote signals and the computations that ran, which the process records, as DevTools do, until the test ends.
+func Trace(w io.Writer) Option {
+	return func(a *App) { a.trace = w }
+}
+
 // ManualFrames keeps steps and waits from taking display frames so a test can inspect animations and style transitions as it advances the clock.
 func ManualFrames() Option {
 	return func(a *App) { a.manualFrames = true }
+}
+
+// DisplayRate sets the refresh rate in Hz of the display the headless
+// runner simulates: Advance, gestures and animations step by one frame
+// of that rate instead of the default 60 Hz. hz must be a positive finite
+// rate. Under `nsgo test -target` it skips, as a platform drives its own
+// display frames.
+func DisplayRate(hz float64) Option {
+	return func(a *App) { a.displayRate, a.displayRateSet = hz, true }
 }
 
 // Measure runs the app as it runs for its users, for a measurement on a target: on the system's clock, so Advance waits as long as it moves, with its own commits unchecked, whose check otherwise lays every node out again, and with steps that wait only for what animates to rest, not for the app to stop committing. Headless, it does nothing.
@@ -305,6 +328,8 @@ type App struct {
 	widgets    *widgetServices
 	// gameServices is this app's isolated in-memory fake for package gameservices.
 	gameServices *fakeGameServices
+	// attest is this app's isolated in-memory fake for package attest.
+	attest *fakeAttest
 	// The app publishes through its first surface, even when steps act on a window.
 	nowPlaying    *driver.NowPlayingUpdate
 	mediaTree     *core.Tree
@@ -319,10 +344,12 @@ type App struct {
 	// UpdateChecks are the checks for a newer version the app asked the
 	// platform's updater for (updater.Check), oldest first, true for one
 	// in the background. Update answers each with what the updater found;
-	// with none the app is the newest.
-	updater      core.UpdaterState
-	UpdateChecks []bool
-	Update       func(background bool) core.UpdateCheck
+	// with none the app is the newest. UpdateRequests are the same checks'
+	// release channel and rollout ID, which Background repeats.
+	updater        core.UpdaterState
+	UpdateChecks   []bool
+	UpdateRequests []core.UpdateRequest
+	Update         func(background bool) core.UpdateCheck
 	// Picks are the photo picks the app asked for, oldest first. PickImages answers each with the files the user picks; with none the user cancels. It answers headless and under `nsgo test -target` macos, windows and linux, in place of the system's picker; on the other targets the system's picker shows and PickImages is not asked.
 	Picks      []ImagePick
 	PickImages func(r ImagePick) []core.PickedFile
@@ -337,12 +364,17 @@ type App struct {
 	PickScreenColor func() (driver.Color, bool)
 	// FilePicks are the file picks the app asked for, oldest first.
 	// PickFiles answers each with the files the user picks; with none
-	// the user cancels.
+	// the user cancels. It answers headless and under `nsgo test -target`
+	// macos, windows and linux, in place of the system's picker; on the
+	// other targets the system's picker shows and PickFiles is not asked.
 	FilePicks []FilePick
 	PickFiles func(r FilePick) []core.File
 	// DirectoryPicks are the folder picks the app asked for, oldest
 	// first. PickDirectories answers each with the folders the user
-	// picks; with none the user cancels.
+	// picks; with none the user cancels. It answers headless and under
+	// `nsgo test -target` macos, windows and linux, in place of the
+	// system's picker; on the other targets the system's picker shows and
+	// PickDirectories is not asked.
 	DirectoryPicks  []DirectoryPick
 	PickDirectories func(r DirectoryPick) []core.Directory
 	// PersistedDirectories holds persisted folders keyed by Directory.Token.
@@ -369,6 +401,11 @@ type App struct {
 	// answers whether the manager accepted each request; nil accepts all.
 	RevealedFiles []string
 	RevealFile    func(path string) bool
+	// RecentFiles are the paths desktop.AddRecentFile recorded, oldest first,
+	// absolute as the platform receives them; desktop.ClearRecentFiles empties
+	// it and increments RecentFilesCleared.
+	RecentFiles        []string
+	RecentFilesCleared int
 	// TrashedFiles records paths moved to the system trash. TrashFile returns the path in the trash, or "" as Linux does, and an error, which may be core.ErrNoTrash; nil trashes each with no path.
 	TrashedFiles []string
 	TrashFile    func(path string) (string, error)
@@ -377,6 +414,10 @@ type App struct {
 	SetWebCookies func(cookies []core.WebCookie) error
 	// WebsiteDataClears counts the app's core.Scope.ClearWebsiteData, each of which empties WebCookies.
 	WebsiteDataClears int
+	// WebDataStores holds the cookies of each named persistent data store (core.Scope.SetWebCookiesIn, core.Scope.WebCookies with DataStore, ClearWebsiteDataIn and DeleteWebsiteDataStore).
+	WebDataStores map[string][]core.WebCookie
+	// DeletedWebDataStores records each named store deleted by core.Scope.DeleteWebsiteDataStore.
+	DeletedWebDataStores []string
 	// Shares are the shares the app asked for, oldest first; each sheet
 	// shows.
 	Shares []Share
@@ -384,6 +425,8 @@ type App struct {
 	// or an error. target is the captured *View, or nil for the whole surface.
 	// When nil, headless capture answers core.CodeUnavailable.
 	CaptureSurface func(target *View) ([]byte, error)
+	// SnapshotWeb answers headless core.Ref.Snapshot requests of the web view target with PNG bytes or an error. When nil, headless snapshots answer core.CodeUnavailable.
+	SnapshotWeb func(target *View, opts core.WebSnapshot) ([]byte, error)
 	// LookUps are the dictionary panels the app showed (desktop.LookUp), oldest first, where the environment sets CanLookUp.
 	LookUps []LookUp
 	// ReviewRequests counts the in-app store rating prompts the app asked for (core.Scope.RequestReview), where the environment sets CanRequestReview.
@@ -415,6 +458,9 @@ type App struct {
 	// MiniProgramSignIns records requests; MiniProgramSignIn supplies a code or error. Without it the platform answers unavailable.
 	MiniProgramSignIns []core.MiniProgramSignInOptions
 	MiniProgramSignIn  func(core.MiniProgramSignInOptions) (core.MiniProgramCredential, error)
+	// MiniProgramPayments records miniprogram.RequestPayment requests, oldest first, where the environment includes core.MiniProgramPayment; MiniProgramPayment answers each request with nil or an error (such as miniprogram.ErrCancelled, *miniprogram.HostError or miniprogram.ErrUnsupported). Without it the platform answers unavailable.
+	MiniProgramPayments []miniprogram.Payment
+	MiniProgramPayment  func(miniprogram.Payment) error
 	// AppleSignIns are the Sign in with Apple requests the app made where the environment says SignInWithApple, oldest first, their nonces hashed as the system receives them. AppleSignIn answers each with the credential the user signs in with, or an error, core.AppleSignInCancelled for a user who closes the sheet; without it the user cancels. AppleCredentialStates is what the platform answers a credential's state with, by user ID, AppleCredentialNotFound for one it does not hold.
 	AppleSignIns          []AppleSignInRequest
 	AppleSignIn           func(r AppleSignInRequest) (core.AppleCredential, error)
@@ -432,6 +478,9 @@ type App struct {
 	RefundError              error
 	// transactions numbers the transactions the model's store makes.
 	transactions int
+	// AgeRangeRequests records the age-gate slices passed to core.RequestAgeRange where the environment says AgeRange, oldest first. AgeRangeAnswer answers each request; without it an empty AgeRange (AgeUnknown) is returned.
+	AgeRangeRequests [][]int
+	AgeRangeAnswer   func(gates []int) (core.AgeRange, error)
 	// Permissions is each permission's status as the platform answers it, PermissionNotAsked for one it does not hold; a request while not asked makes it PermissionAnswers' for it, the user granting it when that has none. Start makes both maps. Under `nsgo test -target` the platform answers a permission's requests, asking the user where it does, unless the test answers it: once PermissionAnswers has an answer for it, NotificationAnswer one for notifications, or GrantPermission turned it on, the model answers its requests as headless, from the next step or settle on, and the platform never sees them. PermissionSettings are the permissions whose settings the app opened, oldest first, and Guide the permission a guide shows, "" for none: GrantPermission and CloseGuide end it.
 	Permissions        map[core.Permission]core.PermissionStatus
 	PermissionAnswers  map[core.Permission]core.PermissionStatus
@@ -457,10 +506,12 @@ type App struct {
 	AudioDurations map[string]time.Duration
 	// AudioOutputLatency is the test output's latency, zero when unknown.
 	AudioOutputLatency time.Duration
-	RefusePlayback     bool
-	Sounds             []*Sound
-	audioPlaybacks     []*AudioPlayback
-	Players            []*AudioPlayer
+	// AudioMono records whether audio.SetMonoOutput is currently enabled.
+	AudioMono      bool
+	RefusePlayback bool
+	Sounds         []*Sound
+	audioPlaybacks []*AudioPlayback
+	Players        []*AudioPlayer
 	// OnAlert answers each alert the app shows with the index of the
 	// button the user presses, or -1 to dismiss it, once the step that
 	// showed it ends. Without it Alerts lists them and Answer answers
@@ -530,6 +581,7 @@ type App struct {
 	main          *core.Tree
 	surfaces      map[uint32]bool
 	clear         map[uint32]bool
+	panels        map[uint32]*panelModel
 	// own are the changes SetWindowEnvironment made to one window's environment, by surface, which surfaceEnv applies over the app's until SetEnvironment sets every window's again.
 	own   map[uint32][]func(*driver.Environment)
 	root  *core.Scope
@@ -547,7 +599,7 @@ type App struct {
 	// responseTree is the surface whose batch is being applied, which the platform's answers to what it asked go back to; guideAnswer answers the permission guide shown, to the surface that asked for it (answerer).
 	responseTree *core.Tree
 	guideAnswer  func(driver.Event)
-	// granted are the permissions GrantPermission turned on, which on a target the test answers from then on (target.syncAnswers); notificationPress is how PressNotification reaches the app there, set once the test showed a notification in the platform's place.
+	// granted are the permissions GrantPermission turned on, which on a target the test answers from then on (target.syncAnswers); notificationPress is how PressNotification and ChooseNotificationAction reach the app there, set once the test showed a notification in the platform's place.
 	granted           map[core.Permission]bool
 	notificationPress func(driver.Event)
 	// menus are the application menus the surfaces set, by tree, nil under a target; menuBar is the surface that sent one last, menuTree the one Menu came from, dockTree the one that set DockMenu and popupTree the one that shows PopupMenu, where choosing their items goes.
@@ -571,8 +623,9 @@ type App struct {
 	// one asked the platform for.
 	LayoutAnimation *driver.LayoutAnimation
 
-	mu    sync.Mutex
-	posts []queuedPost
+	mu         sync.Mutex
+	posts      []queuedPost
+	tracePosts atomic.Bool
 	// frameWanted is set while the graph waits for a display frame.
 	frameWanted bool
 
@@ -591,8 +644,10 @@ type App struct {
 	env      *driver.Environment
 	// idiom is the Idiom option's, which a headless start applies over env.
 	idiom *driver.Idiom
-	// verticalBarEdge is the VerticalBarEdge option's, applied over env.
+	// verticalBarEdge overrides env's edge at startup and on a running target.
 	verticalBarEdge *driver.VerticalBarEdge
+	// interfaceOrientation overrides env's interface orientation at startup and on a running target.
+	interfaceOrientation *driver.Orientation
 	// locale is the Locale option's, applied over env.
 	locale *string
 	// envGiven is set by the Environment option: env is then the test's whole, and a headless start keeps the defaults only of an env the other options made.
@@ -612,6 +667,8 @@ type App struct {
 	mouseClicks map[driver.MouseButton]mouseClickState
 	// gamepads is the per-app synthetic gamepad source for headless tests (gamepad.go).
 	gamepads *fakeGamepads
+	// screenCapture is the per-app fake screen capture backend for headless tests (screencapture.go).
+	screenCapture *fakeScreenCapture
 
 	// blocked is set while the touch responder keeps native drags from
 	// starting (ItemBlockNative).
@@ -632,6 +689,10 @@ type App struct {
 	target *target
 	// manualFrames keeps steps from waiting for animations.
 	manualFrames bool
+	// displayRate and displayRateSet hold DisplayRate's configuration; displayFrame is the resolved frame interval (0 means driver.FrameInterval).
+	displayRate    float64
+	displayRateSet bool
+	displayFrame   time.Duration
 	// measure runs a target's app as its users do (Measure).
 	measure bool
 	// host is the embedding host's channel, nil without one.
@@ -646,9 +707,13 @@ type App struct {
 	noCaretMoves bool
 	// hotKeyStates are the headless platform's configured registration answers.
 	hotKeyStates map[string]core.HotKeyState
+	// hotKeys are the live global shortcuts from the latest ItemHotKeys, keyed by normalized key.
+	hotKeys map[string]hotKeyRecord
 	// lastInput is when the user last made an input, which SetIdleTime sets; idleTimeSet says it did.
 	lastInput   time.Time
 	idleTimeSet bool
+	// watchingPointer is whether the app currently has ItemWatchPointer active.
+	watchingPointer bool
 	// textEngine measures text; core.ApproxTextEngine when nil.
 	textEngine driver.TextEngine
 	// lastPress and lastPressAt are the view pressed last and when;
@@ -666,10 +731,20 @@ type App struct {
 	presenting map[driver.NodeID]*modalWait
 }
 
+type hotKeyRecord struct {
+	id    uint32
+	state core.HotKeyState
+}
+
 type trayRecord struct {
-	id      uint32
-	title   string
-	removed bool
+	id       uint32
+	title    string
+	tooltip  string
+	icon     []byte
+	template bool
+	view     uint32
+	visible  bool
+	removed  bool
 }
 
 type modalWait struct {
@@ -707,12 +782,21 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		KeptImages:        map[string]int{},
 		diskSpace:         driver.DiskSpaceResult{Err: core.ErrDiskSpaceUnavailable},
 		gameServices:      newFakeGameServices(),
+		screenCapture:     newFakeScreenCapture(t),
+		attest:            newFakeAttest(),
 	}
 	for _, o := range opts {
 		o(a)
 	}
 	if a.Clock == nil {
 		t.Fatalf("nsgotest: the Clock option needs a clock, not nil")
+	}
+	if a.displayRateSet {
+		interval, ok := displayFrameInterval(a.displayRate)
+		if !ok {
+			t.Fatalf("nsgotest: DisplayRate needs a positive finite rate in Hz, not %v", a.displayRate)
+		}
+		a.displayFrame = interval
 	}
 	if a.wallTime != nil {
 		a.Clock.SetWallTime(*a.wallTime)
@@ -723,15 +807,21 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	if a.widgets != nil {
 		a.widgets.connect(a)
 	}
-	if os.Getenv("NSGO_TEST_TRACE") != "" {
+	if a.trace != nil && !driver.TraceCauses {
+		// Sites name the computations each step's commit ran, while the test runs.
+		driver.TraceCauses, devtools.Enabled = true, true
+		t.Cleanup(func() { driver.TraceCauses, devtools.Enabled = false, false })
+	} else if os.Getenv("NSGO_TEST_TRACE") != "" {
 		a.trace = os.Stdout
-		// Sites name the computations each step's commit ran.
 		driver.TraceCauses, devtools.Enabled = true, true
 	}
 	a.stepName = "start"
 	if onTarget() {
 		if a.manualFrames {
 			t.Skip("nsgotest: ManualFrames steps the clock, which runs headless only")
+		}
+		if a.displayRateSet {
+			t.Skip("nsgotest: DisplayRate simulates a display refresh rate, which runs headless only")
 		}
 		a.startTarget(view, fn)
 		return a
@@ -750,6 +840,14 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 			env = *a.env
 		}
 		env.VerticalBarEdge = *a.verticalBarEdge
+		a.env = &env
+	}
+	if a.interfaceOrientation != nil {
+		env := driver.Environment{}
+		if a.env != nil {
+			env = *a.env
+		}
+		env.InterfaceOrientation = *a.interfaceOrientation
 		a.env = &env
 	}
 	if a.locale != nil {
@@ -797,11 +895,19 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	}
 	// A library may run headless inside a browser, whose runtime has no filesystem. Its app directories are empty, as on the web backend.
 	var data, cache, logs string
-	userDirs := a.userDirs
+	var userDirFn func(core.StandardDir) string
 	if runtime.GOOS != "js" {
 		dir := t.TempDir()
-		if !a.userDirsPinned {
-			userDirs = testhost.MakeUserDirs(filepath.Join(dir, "user"))
+		if a.userDirsPinned {
+			pinned := a.userDirs
+			userDirFn = func(d core.StandardDir) string { return pinned[d] }
+		} else {
+			var userOnce sync.Once
+			var userDirs map[core.StandardDir]string
+			userDirFn = func(d core.StandardDir) string {
+				userOnce.Do(func() { userDirs = testhost.MakeUserDirs(filepath.Join(dir, "user")) })
+				return userDirs[d]
+			}
 		}
 		data, cache, logs = filepath.Join(dir, "data"), filepath.Join(dir, "cache"), filepath.Join(dir, "logs")
 		for _, path := range []string{data, cache, logs} {
@@ -809,6 +915,9 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 				t.Fatalf("nsgotest: cannot create app directory: %v", err)
 			}
 		}
+	} else {
+		pinned := a.userDirs
+		userDirFn = func(d core.StandardDir) string { return pinned[d] }
 	}
 	a.root = core.NewRoot(core.RootOptions{
 		// Tests check that each commit sends all that changed; a running app the automation follows lays each commit out once, as its users' does.
@@ -831,10 +940,11 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		Storage:   a.store,
 		ReadAsset: assetReader(),
 		DataDir:   data, CacheDir: cache, LogsDir: logs,
-		UserDir:      func(d core.StandardDir) string { return userDirs[d] },
+		UserDir:      userDirFn,
 		Secrets:      a.Secrets,
 		Cloud:        a.cloud,
 		GameServices: a.gameServices,
+		Attest:       a.attest,
 		Updater:      a.updater,
 		Host:         a.host,
 		HotKeys:      true,
@@ -842,17 +952,22 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	})
 	a.gamepads = newFakeGamepads()
 	unbindGamepads := driver.BindGamepadSource(a.root, a.gamepads)
+	unbindScreenCapture := driver.BindScreenCapture(a.root, a.screenCapture.host())
+	unbindMiniProgramPayment := driver.BindMiniProgramPayment(a.root, a.requestMiniProgramPayment)
 	t.Cleanup(func() {
 		// Keys KeyDown and buttons MouseDown still hold go with the app; on a target they come up through the platform (target.releaseHeld).
 		a.held = nil
 		a.heldButtons = nil
 		a.root.Dispose()
+		a.releaseSurfaceDrawings()
 		unbindGamepads()
+		unbindScreenCapture()
+		unbindMiniProgramPayment()
 	})
 	a.seed()
 	a.start = a.Clock.Now()
 	a.anim = driver.NewAnimator(func(ev driver.Event) {
-		a.postTest(func() { a.tree.Dispatch(ev) })
+		a.PostTest(func() { a.tree.Dispatch(ev) })
 	})
 	var engine driver.TextEngine = core.ApproxTextEngine{}
 	if a.textEngine != nil {
@@ -928,7 +1043,11 @@ func (a *App) Settle() {
 	}
 	var sites map[uintptr]int
 	var busiest uintptr
-	for range settlePassLimit {
+	defer a.tracePosts.Store(false)
+	for pass := range settlePassLimit {
+		if pass == 16 {
+			a.tracePosts.Store(true)
+		}
 		a.mu.Lock()
 		posts := a.posts
 		a.posts = nil
@@ -956,6 +1075,7 @@ func (a *App) Settle() {
 			a.traceBatch(b, time.Since(began))
 			a.responseTree = t
 			a.setTransparent(t, b)
+			a.placePanel(t, b)
 			if s := a.surfaceModels[t.ID()]; s != nil {
 				s.updateTitle(b)
 			}
@@ -1058,17 +1178,17 @@ type queuedPost struct {
 }
 
 // postFromCaller records where Scope.Post, App.Post or Surface.Post was called
-// without collecting stacks in the runtime or resolving source locations on every post.
+// once Settle nears its pass limit, avoiding stack unwinding on every post.
 func (a *App) postFromCaller(fn func()) {
 	var pc [1]uintptr
-	if a.target == nil {
+	if a.target == nil && a.tracePosts.Load() {
 		runtime.Callers(3, pc[:]) // skip Callers, postFromCaller and the public Post wrapper
 	}
 	a.enqueuePost(queuedPost{run: fn, pc: pc[0]})
 }
 
-// postTest queues fn to run on the test goroutine as the next step or wait settles, also on a target.
-func (a *App) postTest(fn func()) {
+// PostTest runs fn on the test goroutine as the next step or wait settles, on a target too, where Post runs on the engine's: for work that belongs to the test rather than the app, such as the VM a test runner calls a script in. It is safe to call from any goroutine, and fn may post more, which the same step settles.
+func (a *App) PostTest(fn func()) {
 	a.enqueuePost(queuedPost{run: fn})
 }
 
@@ -1134,9 +1254,46 @@ const alertAnswers = 100
 func (a *App) takeFrames() {
 	a.t.Helper()
 	a.Settle()
+	frame := a.frameInterval()
 	limit := a.Clock.Now().Add(settleLimit)
 	for !a.manualFrames && a.surfaceWork() && a.Clock.Now().Before(limit) {
-		a.Clock.Advance(driver.FrameInterval)
+		if !a.wantsFrame() && !a.hasPendingPosts() && !a.surfaceHasTreeWork() {
+			if !a.surfaceHasEndingAnimOrMotion() {
+				// Only PendingTransitionEnds waits on a clock timer: jump directly to the next due timer (or limit).
+				now := a.Clock.Now()
+				target := limit
+				if next, ok := a.Clock.NextDue(); ok && next.Before(target) {
+					target = next
+				}
+				step := max(target.Sub(now), frame)
+				a.Clock.Advance(step)
+				a.runFrame()
+				a.Settle()
+				continue
+			}
+			// Step closed-form animations and motions frame-by-frame without running empty Settle/Commit passes until a timer, post or animation end occurs.
+			nextTimer, hasTimer := a.Clock.NextDue()
+			stepped := false
+			for a.surfaceWork() && a.Clock.Now().Before(limit) {
+				nextNow := a.Clock.Now().Add(frame)
+				if hasTimer && !nextNow.Before(nextTimer) {
+					break
+				}
+				a.Clock.Advance(frame)
+				a.stepAllAnim()
+				stepped = true
+				if a.hasPendingPosts() || a.wantsFrame() {
+					break
+				}
+			}
+			if stepped {
+				a.syncAllAnim()
+				a.runFrame()
+				a.Settle()
+				continue
+			}
+		}
+		a.Clock.Advance(frame)
 		a.runFrame()
 		a.Settle()
 	}
@@ -1181,10 +1338,52 @@ func (a *App) wantsFrame() bool {
 	return a.frameWanted
 }
 
+func displayFrameInterval(hz float64) (time.Duration, bool) {
+	if math.IsNaN(hz) || math.IsInf(hz, 0) || hz <= 0 {
+		return 0, false
+	}
+	if hz == 60 {
+		return driver.FrameInterval, true
+	}
+	ns := float64(time.Second) / hz
+	if ns < 1 || ns >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	d := time.Duration(math.Ceil(ns))
+	if d <= 0 {
+		return 0, false
+	}
+	return d, true
+}
+
+// frameInterval is one simulated display frame: 60 Hz (driver.FrameInterval) by default, or DisplayRate's interval when set.
+func (a *App) frameInterval() time.Duration {
+	if a.owner != nil {
+		return a.owner.frameInterval()
+	}
+	if a.displayFrame > 0 {
+		return a.displayFrame
+	}
+	return driver.FrameInterval
+}
+
+// PreferredFrameRate returns the frame rate range the app last requested for
+// this surface (core.Scope.SetPreferredFrameRate), or the zero range when none
+// was requested.
+func (a *App) PreferredFrameRate() core.FrameRateRange {
+	if a.target != nil {
+		return a.target.preferredFrameRate()
+	}
+	if a.tree == nil {
+		return core.FrameRateRange{}
+	}
+	return a.tree.PreferredFrameRate()
+}
+
 // Advance moves the clock by d, runs the timers and display frames that
-// come due and settles. A frame runs every FrameInterval while the app
-// waits for one, as a display's frames do. Measuring on a target, it
-// waits d.
+// come due and settles. A frame runs each display frame (60 Hz by default,
+// or DisplayRate's rate) while the app waits for one, as a display's frames
+// do. Measuring on a target, it waits d.
 func (a *App) Advance(d time.Duration) {
 	a.t.Helper()
 	if a.target != nil {
@@ -1202,14 +1401,186 @@ func (a *App) elapse(d time.Duration) {
 		a.owner.elapse(d)
 		return
 	}
+	frame := a.frameInterval()
+	settled := false
 	for d > 0 {
-		step := min(d, driver.FrameInterval)
+		if settled && d > frame && !a.wantsFrame() && !a.hasPendingPosts() && !a.hasPlayingAudio() && !a.surfaceHasTreeWork() {
+			now := a.Clock.Now()
+			until := now.Add(d)
+			hasEvent := false
+			if next, ok := a.Clock.NextDue(); ok && !next.After(until) {
+				until = next
+				hasEvent = true
+			}
+			if nd, ok := a.nextNotificationDelta(); ok {
+				if nt := now.Add(nd); !nt.After(until) {
+					until = nt
+					hasEvent = true
+				}
+			}
+			span := until.Sub(now)
+			if !a.surfaceHasAnyAnimOrMotion() {
+				if !hasEvent {
+					a.Clock.Advance(d)
+					d = 0
+					break
+				}
+				// Jump whole frames strictly before the next scheduled timer/notification so the event still runs on the exact same frame tick.
+				if span > frame {
+					skip := (span / frame) * frame
+					if skip == span {
+						skip -= frame
+					}
+					if skip > 0 {
+						a.Clock.Advance(skip)
+						d -= skip
+						continue
+					}
+				}
+			} else if span > frame {
+				// Step animations frame-by-frame without running empty Settle/Commit passes until an event or animation end occurs.
+				stepped := false
+				for d > 0 {
+					step := min(d, frame)
+					if hasEvent && !a.Clock.Now().Add(step).Before(until) {
+						break
+					}
+					a.Clock.Advance(step)
+					d -= step
+					a.stepAllAnim()
+					stepped = true
+					if a.hasPendingPosts() || a.wantsFrame() {
+						break
+					}
+				}
+				if stepped {
+					a.syncAllAnim()
+					a.runFrame()
+					a.Settle()
+					continue
+				}
+			}
+		}
+		step := min(d, frame)
 		a.Clock.Advance(step)
 		a.playAudio(step)
 		a.showDueNotifications()
 		d -= step
 		a.runFrame()
 		a.Settle()
+		settled = true
+	}
+}
+
+func (a *App) hasPendingPosts() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.posts) > 0
+}
+
+func (a *App) hasPlayingAudio() bool {
+	if len(a.audioPlaybacks) > 0 {
+		return true
+	}
+	for _, p := range a.Players {
+		if p.Playing {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) nextNotificationDelta() (time.Duration, bool) {
+	if len(a.PendingNotifications) == 0 {
+		return 0, false
+	}
+	now := a.Clock.WallTime()
+	var earliest time.Duration
+	for i, n := range a.PendingNotifications {
+		delta := max(n.At.Sub(now), 0)
+		if i == 0 || delta < earliest {
+			earliest = delta
+		}
+	}
+	return earliest, true
+}
+
+func (a *App) surfaceHasTreeWork() bool {
+	check := func(m *App) bool {
+		return m.tree.Pacing() || len(m.presenting) > 0
+	}
+	if check(a) {
+		return true
+	}
+	for _, s := range a.surfaceModels {
+		if s.model != a && check(s.model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) surfaceHasEndingAnimOrMotion() bool {
+	check := func(m *App) bool {
+		if m.anim.Ending() {
+			return true
+		}
+		for _, v := range m.views {
+			if v.motion != nil {
+				return true
+			}
+		}
+		return false
+	}
+	if check(a) {
+		return true
+	}
+	for _, s := range a.surfaceModels {
+		if s.model != a && check(s.model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) surfaceHasAnyAnimOrMotion() bool {
+	check := func(m *App) bool {
+		if m.anim.Running() {
+			return true
+		}
+		for _, v := range m.views {
+			if v.motion != nil {
+				return true
+			}
+		}
+		return false
+	}
+	if check(a) {
+		return true
+	}
+	for _, s := range a.surfaceModels {
+		if s.model != a && check(s.model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) stepAllAnim() {
+	a.stepAnim()
+	for _, s := range a.surfaceModels {
+		if s.model != a {
+			s.model.stepAnim()
+		}
+	}
+}
+
+func (a *App) syncAllAnim() {
+	a.syncAnim()
+	for _, s := range a.surfaceModels {
+		if s.model != a {
+			s.model.syncAnim()
+		}
 	}
 }
 
@@ -1304,7 +1675,7 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 		case a.target != nil:
 			a.target.takeFrames()
 		case !clockApp.manualFrames:
-			clockApp.elapse(driver.FrameInterval)
+			clockApp.elapse(clockApp.frameInterval())
 		default:
 			a.Settle()
 		}
@@ -1312,16 +1683,124 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 	return true
 }
 
-// surfaceEnv is the app's environment env as the platform reports it to surface: a window or a panel that is transparent reports it, as on a compositing desktop, and a window SetWindowEnvironment changed reports its own state. A native window handle is each window's own, so the app's is not every window's: one only SetWindowEnvironment gives.
+// surfaceEnv is the app's environment env as the platform reports it to surface: a window or a panel that is transparent reports it, as on a compositing desktop, and a window SetWindowEnvironment changed reports its own state. A native window handle and portal parent are each window's own, so the app's is not every window's: one only SetWindowEnvironment gives.
 func (a *App) surfaceEnv(surface *core.Tree, env driver.Environment) driver.Environment {
 	env.ClipboardItems = true
 	env.ClipboardFiles = true
 	env.WindowTransparent = a.clear[surface.ID()]
 	env.NativeWindow = driver.NativeHandle{}
+	env.PortalParent = ""
+	if p := a.panels[surface.ID()]; p != nil && p.hasFrame {
+		env.WindowFrame = p.frame
+	}
 	for _, change := range a.own[surface.ID()] {
 		change(&env)
 	}
 	return env
+}
+
+// panelModel tracks a panel's headless placement state so ShowAt, MoveTo and
+// FitContent report its placed WindowFrame in tests, matching desktop backends.
+type panelModel struct {
+	size         driver.Size
+	visible      bool
+	anchorBounds driver.Bounds
+	placement    driver.WindowPlacement
+	align        driver.WindowAlign
+	frame        driver.WindowFrame
+	hasFrame     bool
+}
+
+func (a *App) placePanel(t *core.Tree, b *driver.MountBatch) {
+	if a.appTree == nil || t == a.appTree {
+		return
+	}
+	p := a.panels[t.ID()]
+	if p == nil {
+		return
+	}
+	changed := false
+	place := func() {
+		area := driver.Bounds{Size: a.size}
+		if a.env != nil && len(a.env.Displays) > 0 {
+			center := driver.Point{
+				X: p.anchorBounds.Origin.X + p.anchorBounds.Size.Width/2,
+				Y: p.anchorBounds.Origin.Y + p.anchorBounds.Size.Height/2,
+			}
+			chosen := a.env.Displays[0]
+			for _, d := range a.env.Displays {
+				if d.Frame.Contains(center) {
+					chosen = d
+					break
+				}
+			}
+			switch {
+			case chosen.VisibleFrame.Size.Width > 0 && chosen.VisibleFrame.Size.Height > 0:
+				area = chosen.VisibleFrame
+			case chosen.Frame.Size.Width > 0 && chosen.Frame.Size.Height > 0:
+				area = chosen.Frame
+			}
+		}
+		origin, _ := driver.PlaceWindow(p.anchorBounds, p.size, area, p.placement, p.align)
+		next := driver.WindowFrame{X: origin.X, Y: origin.Y, Move: true, Width: p.size.Width, Height: p.size.Height}
+		if !p.hasFrame || p.frame != next {
+			p.frame = next
+			p.hasFrame = true
+			changed = true
+		}
+	}
+	for _, it := range b.Items {
+		if it.Kind != driver.ItemWindow {
+			continue
+		}
+		c := it.Window()
+		switch c.Action {
+		case driver.WindowShow:
+			p.visible = true
+			if c.Placement != driver.WindowPlaceDefault {
+				p.anchorBounds, p.placement, p.align = c.AnchorBounds, c.Placement, c.Align
+				place()
+			} else if c.Anchor != 0 {
+				p.anchorBounds, p.placement, p.align = driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter
+			}
+		case driver.WindowOrderFront:
+			p.visible = true
+			if p.placement != driver.WindowPlaceDefault {
+				place()
+			}
+		case driver.WindowHide:
+			p.visible = false
+		case driver.WindowSetAnchor:
+			p.anchorBounds, p.placement, p.align = c.AnchorBounds, c.Placement, c.Align
+			if p.visible && p.placement != driver.WindowPlaceDefault {
+				place()
+			}
+		case driver.WindowFitSize:
+			p.size = driver.Size{Width: c.Frame.Width, Height: c.Frame.Height}
+			if p.visible && p.placement != driver.WindowPlaceDefault {
+				place()
+			} else if p.hasFrame {
+				next := p.frame
+				next.Width, next.Height = p.size.Width, p.size.Height
+				if next != p.frame {
+					p.frame = next
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return
+	}
+	var base driver.Environment
+	if a.env != nil {
+		base = *a.env
+	}
+	env := a.surfaceEnv(t, base)
+	t.SetEnvironment(env)
+	if s := a.surfaceModels[t.ID()]; s != nil && s.model != a {
+		s.model.env = &env
+	}
 }
 
 // setTransparent records the transparency a window's batch b asks for (WindowSetTransparent) and reports it in the window's environment, as a compositing desktop does.
@@ -1334,13 +1813,13 @@ func (a *App) setTransparent(t *core.Tree, b *driver.MountBatch) {
 		return
 	}
 	for _, it := range b.Items {
-		if it.Kind != driver.ItemWindow || it.Window.Action != driver.WindowSetTransparent || a.clear[t.ID()] == it.Window.On {
+		if it.Kind != driver.ItemWindow || it.Window().Action != driver.WindowSetTransparent || a.clear[t.ID()] == it.Window().On {
 			continue
 		}
 		if a.clear == nil {
 			a.clear = map[uint32]bool{}
 		}
-		a.clear[t.ID()] = it.Window.On
+		a.clear[t.ID()] = it.Window().On
 		if a.env != nil && a.surfaces[t.ID()] {
 			t.SetEnvironment(a.surfaceEnv(t, *a.env))
 		}
@@ -1352,7 +1831,8 @@ func (a *App) SetEnvironment(env driver.Environment) {
 	a.t.Helper()
 	a.env = &env
 	if a.target != nil {
-		a.target.setEnvironment(env)
+		a.verticalBarEdge, a.locale = nil, nil
+		a.target.setEnvironment()
 		return
 	}
 	env.AudioPlaybackControls = env.Audio
@@ -1365,6 +1845,7 @@ func (a *App) SetEnvironment(env driver.Environment) {
 		// Every window shares the app's environment, and those it opens later start from it. The app's own surface is in no window here, as where a platform hides it, so it has no native handle.
 		a.own = nil
 		env.NativeWindow = driver.NativeHandle{}
+		env.PortalParent = ""
 		a.appTree.SetEnvironment(env)
 		for _, surface := range a.appTree.Surfaces() {
 			if !surface.Closed() {
@@ -1384,9 +1865,14 @@ func (a *App) SetEnvironment(env driver.Environment) {
 	a.Settle()
 }
 
-// SetVerticalBarEdge updates only the system's preferred vertical bar edge on the current environment and settles.
+// SetVerticalBarEdge updates only the system's preferred vertical bar edge on the current environment and settles. On a target, VerticalBarUnspecified restores the platform's edge.
 func (a *App) SetVerticalBarEdge(edge driver.VerticalBarEdge) {
 	a.t.Helper()
+	if a.target != nil {
+		a.verticalBarEdge = &edge
+		a.target.setEnvironment()
+		return
+	}
 	var env driver.Environment
 	if a.env != nil {
 		env = *a.env
@@ -1404,6 +1890,34 @@ func (a *App) VerticalBarEdge() driver.VerticalBarEdge {
 		return a.env.VerticalBarEdge
 	}
 	return driver.VerticalBarUnspecified
+}
+
+// SetInterfaceOrientation updates only the surface's interface orientation on the current environment and settles. On a target, 0 restores the platform's orientation.
+func (a *App) SetInterfaceOrientation(orientation core.Orientation) {
+	a.t.Helper()
+	o := driver.SingleOrientation(orientation)
+	if a.target != nil {
+		a.interfaceOrientation = &o
+		a.target.setEnvironment()
+		return
+	}
+	var env driver.Environment
+	if a.env != nil {
+		env = *a.env
+	}
+	env.InterfaceOrientation = o
+	a.SetEnvironment(env)
+}
+
+// InterfaceOrientation returns the surface's interface orientation reported to the app's environment.
+func (a *App) InterfaceOrientation() core.Orientation {
+	if a.root != nil {
+		return a.root.Env().InterfaceOrientation()
+	}
+	if a.env != nil {
+		return driver.SingleOrientation(a.env.InterfaceOrientation)
+	}
+	return 0
 }
 
 // SetWindowEnvironment reports one window's environment changed by change, as a platform reports a window minimized, zoomed, full screen or out of sight while the app's other windows stay as they are, and settles: the window the app opened titled title, or the main window for "". The app's own surface, whose Lifecycle is every window's together, and the other windows keep the app's environment. Changes add up until SetEnvironment sets every window's again; each is applied again whenever the window's environment is reported, so change should only set fields of env. It needs a desktop environment, where the app opens windows, and runs headless only.
@@ -1589,19 +2103,28 @@ func (a *App) Span(selector string) driver.TextSpan {
 // checkForUpdates records a check for a newer version and answers it as
 // Update says.
 func (a *App) checkForUpdates(it *driver.MountItem) {
-	if p := it.UpdatePreference; p != nil {
+	if p := it.UpdatePreference(); p != nil {
 		if p.AutomaticChecks != nil {
 			a.updater.AutomaticChecks = *p.AutomaticChecks
 		}
 		if p.AutomaticDownloads != nil {
 			a.updater.AutomaticDownloads = *p.AutomaticDownloads
 		}
+		if p.Channel != nil {
+			a.updater.Channel = *p.Channel
+		}
 		state := driver.UpdaterState{Managed: driver.UpdateManaged(a.updater.Managed), Store: a.updater.Store, NativePreferences: a.updater.NativePreferences,
-			AutomaticChecks: a.updater.AutomaticChecks, AutomaticDownloads: a.updater.AutomaticDownloads, Available: a.updater.Available, Notes: a.updater.Notes, LastCheck: a.updater.LastCheck}
+			AutomaticChecks: a.updater.AutomaticChecks, AutomaticDownloads: a.updater.AutomaticDownloads, Channel: a.updater.Channel,
+			Available: a.updater.Available, Notes: a.updater.Notes, LastCheck: a.updater.LastCheck, CheckInterval: a.updater.CheckInterval}
 		a.post(driver.Event{Kind: driver.EventUpdate, Data: &state})
 		return
 	}
 	a.UpdateChecks = append(a.UpdateChecks, it.On)
+	r := core.UpdateRequest{Background: it.On}
+	if it.Update() != nil {
+		r.Channel, r.RolloutID = it.Update().Channel, it.Update().RolloutID
+	}
+	a.UpdateRequests = append(a.UpdateRequests, r)
 	var c core.UpdateCheck
 	if a.Update != nil {
 		c = a.Update(it.On)

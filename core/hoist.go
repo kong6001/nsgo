@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/internal/devtools"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
@@ -44,6 +45,9 @@ type hoistNode struct {
 	tabAfter NodeID
 	// held is the height a HoldToRoom overlay is held to, 0 for none.
 	held Points
+	// beyond is set while an overlay shows past the window
+	// (ViewProps.BeyondWindow).
+	beyond *beyondState
 }
 
 // overlayAnchorSample holds the native animated translations sampled for an
@@ -73,7 +77,7 @@ func (t *Tree) hold(n *node, height Points, space Size) {
 	}
 	n.hoist.held = height
 	n.lstyle = nil
-	n.lstate.Invalidate()
+	n.invalidateLayout()
 	t.layoutRoot(n, space, false)
 }
 
@@ -322,7 +326,44 @@ func addHosted(host, n *node) {
 // topmost reports whether h is a Topmost overlay's.
 func (h *hoistNode) topmost() bool { return h.overlay != nil && h.overlay.Topmost }
 
+type overlayHooks struct {
+	placeOverlay           func(*Tree, *node, *node, Size)
+	placeTabStops          func(*Tree, *node)
+	followAnchoredOverlays func(*Tree)
+	pressOutside           func(*Tree, *node, Point)
+}
+
+type modalHooks struct {
+	modalArea       func(*Tree, *node, Edges, OS) modalPlace
+	awaitDismissal  func(*Tree, NodeID, *node)
+	finishDismissal func(*Tree, NodeID)
+	modalEvent      func(*Tree, *node, driver.Event)
+}
+
+func (t *Tree) ensureOverlayHooks() {
+	if t.overlayOps == nil {
+		t.overlayOps = &overlayHooks{
+			placeOverlay:           (*Tree).placeOverlay,
+			placeTabStops:          (*Tree).placeTabStops,
+			followAnchoredOverlays: (*Tree).followAnchoredOverlays,
+			pressOutside:           (*Tree).pressOutside,
+		}
+	}
+}
+
+func (t *Tree) ensureModalHooks() {
+	if t.modalOps == nil {
+		t.modalOps = &modalHooks{
+			modalArea:       (*Tree).modalArea,
+			awaitDismissal:  (*Tree).awaitDismissal,
+			finishDismissal: (*Tree).finishDismissal,
+			modalEvent:      (*Tree).modalEvent,
+		}
+	}
+}
+
 func (t *Tree) mountOverlay(cx *Scope, parent *node, o Overlay) {
+	t.ensureOverlayHooks()
 	n := t.newNode(driver.KindView, parent, cx)
 	spec := overlaySpec(o)
 	h := &hoistNode{overlay: &spec}
@@ -373,6 +414,7 @@ func (t *Tree) mountOverlay(cx *Scope, parent *node, o Overlay) {
 }
 
 func (t *Tree) mountModal(cx *Scope, parent *node, m Modal) {
+	t.ensureModalHooks()
 	// The platform presents it over the window, which no frame clips.
 	if !t.confinedMay(cx.current(), refusedPresent, askedToPresent) {
 		return
@@ -417,8 +459,10 @@ func (t *Tree) mountModal(cx *Scope, parent *node, m Modal) {
 		for _, c := range m.Children {
 			t.mount(inner, n, c)
 		}
-		if h := t.highlights; h != nil && h.mountSheet != nil && (m.Presentation == ModalPageSheet || m.Presentation == ModalFormSheet) {
-			h.mountSheet(inner, n)
+		if devtools.Available {
+			if h := t.highlights; h != nil && h.mountSheet != nil && (m.Presentation == ModalPageSheet || m.Presentation == ModalFormSheet) {
+				h.mountSheet(inner, n)
+			}
 		}
 	})
 }
@@ -436,19 +480,19 @@ func (t *Tree) placeHoisted(host *node) {
 			var top Points
 			if r := n.hoist.reported.GetUntracked(); r != nil {
 				size = r.size
-			} else {
-				top = t.modalArea(n, env.safe.GetUntracked(), env.os.GetUntracked()).top
+			} else if t.modalOps != nil {
+				top = t.modalOps.modalArea(t, n, env.safe.GetUntracked(), env.os.GetUntracked()).top
 				size.Height = max(size.Height-top, 0)
 			}
 			t.layoutRoot(n, size, true)
 			t.setFrame(n, Bounds{Origin: Point{Y: top}, Size: size})
 		} else if n.hoist.fixed {
 			t.layoutRoot(n, size, false)
-			l := &n.lstate.Rounded
+			l := n.roundedLayout()
 			box := Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
 			t.setFrame(n, Bounds{Origin: t.onPixel(insetOrigin(n.style, box, size, n.rtl)), Size: box})
-		} else {
-			t.placeOverlay(n, host, size)
+		} else if t.overlayOps != nil {
+			t.overlayOps.placeOverlay(t, n, host, size)
 		}
 		// Its native view is its host's child, so a hidden shadow ancestor
 		// hides it only through the core; so does a sheet swiped away.
@@ -458,6 +502,9 @@ func (t *Tree) placeHoisted(host *node) {
 				t.keysChanged = true
 			}
 			t.mark(n)
+			if !hidden && !n.created {
+				t.reorder(host)
+			}
 		}
 		if n.hidden {
 			t.setFrame(n, Bounds{})
@@ -573,15 +620,6 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 	}
 	s := n.style
 	w, h := hostSize.Width, hostSize.Height
-	t.layoutRoot(n, hostSize, false)
-	l := &n.lstate.Rounded
-	size := Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
-	if held := n.hoist.held; held > 0 && size.Height >= held {
-		// Held to its last room: its side is picked at its natural size.
-		t.hold(n, 0, hostSize)
-		size = Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
-	}
-	var origin Point
 	anchor, ok := t.anchorRect(n, o.AnchorContent, host)
 	if !ok && n.hoist.anchorBounds != nil {
 		anchor, ok = *n.hoist.anchorBounds, true
@@ -591,6 +629,21 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 			anchor.Origin.Y -= hb.Origin.Y
 		}
 	}
+	// Shown past the window: laid out in the room the platform gives.
+	beyond := t.beyondWindow(n, host)
+	space := hostSize
+	if beyond != nil && ok {
+		space = beyondSpace(n, beyond, anchor)
+	}
+	t.layoutRoot(n, space, false)
+	l := n.roundedLayout()
+	size := Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
+	if held := n.hoist.held; held > 0 && size.Height >= held {
+		// Held to its last room: its side is picked at its natural size.
+		t.hold(n, 0, space)
+		size = Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
+	}
+	var origin Point
 	if !ok && o.Anchor != nil {
 		// Its anchor went: it stays where it was, and says so.
 		pos := n.hoist.placed
@@ -606,7 +659,8 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 	}
 	if !ok {
 		// Without an anchor, an overlay is placed as an absolute child of
-		// its host.
+		// its host, in the window.
+		t.setBeyond(n, false, Bounds{}, Bounds{}, 0)
 		origin = insetOrigin(s, size, hostSize, n.rtl)
 		if o.Centered {
 			// Centered along each axis its insets leave open.
@@ -635,6 +689,10 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 			Size: Size{Width: max(w-safe.Horizontal()-2*o.Margin, 0),
 				Height: max(h-safe.Vertical()-2*o.Margin, 0)},
 		}
+		if beyond != nil {
+			// The platform's area leaves its system's bars out already.
+			area = beyondArea(beyond, o.Margin)
+		}
 		rtl := t.root.Env().rtl.GetUntracked()
 		var side Placement
 		want := o.Placement
@@ -642,6 +700,19 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 			want = PlaceBottom
 		}
 		var room Size
+		// placeIn places n at size on side, where the platform put it
+		// when it places n itself, with the room it had there.
+		placeIn := func(size Size, side Placement) (Point, Placement, Size) {
+			origin, side, room := place(anchor, size, area, side, o.Align, o.Offset, o.AlignOffset, rtl)
+			if beyond != nil && beyond.byPlatform {
+				room = beyondSpace(n, beyond, anchor)
+				room = Size{Width: max(room.Width-2*o.Margin, 0), Height: max(room.Height-2*o.Margin, 0)}
+				sent := platformAnchor(anchor, origin, size, side)
+				origin, side = placedBy(n, anchor, size, origin, side)
+				t.setBeyond(n, true, anchor, sent, side)
+			}
+			return origin, side, room
+		}
 		if at, ok := t.covering(n, size); ok {
 			// Its start on the anchor's, the view's middle on the anchor's,
 			// inside the area as far as it fits.
@@ -650,19 +721,32 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 				Y: keep(anchor.Origin.Y+(anchor.Size.Height-at.Size.Height)/2-at.Origin.Y, area.Origin.Y,
 					area.Origin.Y+area.Size.Height, size.Height)}
 			side, room = want, area.Size
+			if beyond != nil && beyond.byPlatform {
+				// Over its anchor: the platform puts it below its own top.
+				top := Bounds{Origin: origin, Size: Size{Width: size.Width}}
+				origin, side = placedBy(n, anchor, size, origin, PlaceBottom)
+				room = beyondSpace(n, beyond, anchor)
+				t.setBeyond(n, true, anchor, top, PlaceBottom)
+			}
 		} else {
-			origin, side, room = place(anchor, size, area, want, o.Align, o.Offset, o.AlignOffset, rtl)
+			origin, side, room = placeIn(size, want)
 			if o.HoldToRoom {
 				var held Points
 				if size.Height > room.Height {
 					held = room.Height
 				}
 				if held != n.hoist.held {
-					t.hold(n, held, hostSize)
+					t.hold(n, held, space)
 					size = Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
-					origin, side, room = place(anchor, size, area, side, o.Align, o.Offset, o.AlignOffset, rtl)
+					origin, side, room = placeIn(size, side)
 				}
 			}
+		}
+		switch {
+		case beyond == nil:
+			t.setBeyond(n, false, Bounds{}, Bounds{}, 0)
+		case !beyond.byPlatform:
+			t.setBeyond(n, true, anchor, Bounds{}, 0)
 		}
 		origin = t.onPixel(origin)
 		pos := OverlayPosition{Placement: side, Bounds: Bounds{Origin: origin, Size: size}, Available: room,
@@ -778,7 +862,7 @@ func (t *Tree) syncPosition(n *node) {
 		ex := n.ownExtra()
 		ex.hoist, ex.fill = nil, nil
 		n.isRoot, n.lstyle = false, nil
-		n.lstate.Invalidate()
+		n.invalidateLayout()
 		t.childrenChanged(n.parent)
 	}
 }
@@ -1103,8 +1187,10 @@ func (t *Tree) back() {
 		return
 	}
 	if host.kind == driver.KindModal {
-		if stack := t.innerStack(host); stack != nil && t.pop(stack) {
-			return
+		if t.nav != nil {
+			if stack := t.nav.innerStack(t, host); stack != nil && t.pop(stack) {
+				return
+			}
 		}
 		if f := host.hoist.modal.OnRequestClose; f != nil {
 			t.within(host.owner, func() { f("cancel") })
@@ -1129,8 +1215,10 @@ func (t *Tree) back() {
 			return
 		}
 	}
-	if stack := t.innerStack(host); stack != nil && t.pop(stack) {
-		return
+	if t.nav != nil {
+		if stack := t.nav.innerStack(t, host); stack != nil && t.pop(stack) {
+			return
+		}
 	}
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBackUnhandled})
 	t.changed = true
@@ -1161,7 +1249,10 @@ func (t *Tree) backPreview() (moving, uncovered, scrim driver.NodeID) {
 			}
 		}
 	}
-	stack := t.innerStack(host)
+	var stack *node
+	if t.nav != nil {
+		stack = t.nav.innerStack(t, host)
+	}
 	if stack == nil {
 		return 0, 0, 0
 	}

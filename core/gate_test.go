@@ -22,6 +22,7 @@ var gated = map[string]service{
 	"CloseNotification":             serviceNotifications,
 	"CloseNotifications":            serviceNotifications,
 	"SetBadge":                      serviceNotifications,
+	"OnNotificationAction":          serviceNotifications,
 	"OnNotificationPress":           serviceNotifications,
 	"BiometricAvailability":         serviceBiometrics,
 	"AuthenticateBiometric":         serviceBiometrics,
@@ -86,6 +87,13 @@ var gated = map[string]service{
 	"AudioOutputLatency":            serviceAudio,
 	"NewAudioPlayer":                serviceAudio,
 	"NewAudioOutput":                serviceAudio,
+	"OnAudioInterruption":           serviceAudio,
+	"OnAudioRouteChange":            serviceAudio,
+	"OtherAudioPlaying":             serviceAudio,
+	"OnOtherAudioChange":            serviceAudio,
+	"AudioAllowed":                  serviceAudio,
+	"OnAudioAllowed":                serviceAudio,
+	"SetAudioMonoOutput":            serviceAudio,
 	"AuthSession":                   serviceAuthSession,
 	"Locate":                        serviceLocation,
 	"WatchLocation":                 serviceLocation,
@@ -97,13 +105,18 @@ var gated = map[string]service{
 	"RequestPreciseLocation":        serviceLocation,
 	"WatchBackgroundMotion":         serviceBackgroundMotion,
 	"SetWebCookies":                 serviceWebCookies,
+	"SetWebCookiesIn":               serviceWebCookies,
 	"WebCookies":                    serviceWebCookies,
 	"ClearWebsiteData":              serviceWebCookies,
+	"ClearWebsiteDataIn":            serviceWebCookies,
+	"DeleteWebsiteDataStore":        serviceWebCookies,
 	"FrontmostApp":                  serviceFrontmostApp,
 	"CanReadFrontmostApp":           serviceFrontmostApp,
 	"IdleTime":                      serviceIdleTime,
 	"CanReadIdleTime":               serviceIdleTime,
 	"CursorPoint":                   serviceCursorPoint,
+	"WatchPointer":                  serviceWatchPointer,
+	"CanWatchPointer":               serviceWatchPointer,
 }
 
 // exempt are the exported Scope methods that do not ask gate, by why.
@@ -112,18 +125,18 @@ var exempt = map[string][]string{
 	"app-wide downloads are held to unrestricted owners":                                               {"Download", "OnDownloadUpdate"},
 	"the graph, its scopes and what they read": {"Child", "Dispose", "Spare", "Abort", "Disposed", "HasTree", "Cleanup", "Context", "Post", "AfterFunc",
 		"ObserveWork", "BeginWork", "Untrack", "PauseTracking", "Batch", "Effect", "RenderEffect", "Run", "Env", "Theme", "Dark", "Palette", "Now", "ResolveImage",
-		"WallTime", "KeyLabel", "Present", "OnExit", "CurrentWindow", "MainWindow", "Quitting", "Hiding", "LaunchAtLogin", "OnNetworkChange", "OnBatteryChange"},
+		"WallTime", "KeyLabel", "Present", "OnExit", "CurrentWindow", "MainWindow", "Quitting", "Hiding", "LaunchAtLogin", "OnNetworkChange", "OnBatteryChange", "OnMemoryPressure"},
 	"Access itself, Confine, and what ProvideHost, ProvideStorage and ProvideSecrets scope to the owner": {"ProvideAccess", "CheckAccess",
 		"ProvideHost", "HasHost", "HostParams", "OnHostEvent", "ProvideStorage", "Storage", "ProvideSecrets", "Confine"},
 	"the view the code shows and the user's input to it, which no capability holds": {"StartAnimation", "AnimateLayout",
-		"MeasureText", "NewOffscreenImage", "SetPreferredFrameRate", "RequestAnimationFrame", "RunFrame", "RunFrameAt", "Animate", "Tween", "PlayHaptic", "PlayHapticPattern", "DeferSystemGestures", "OnKey", "OnKeyWith", "OnKeySequence", "OnKeySequenceWith", "OnBackPress", "OnBackPressWith",
+		"MeasureText", "WordRange", "NextWord", "NewOffscreenImage", "SetPreferredFrameRate", "RequestAnimationFrame", "RunFrame", "RunFrameAt", "Animate", "Tween", "PlayHaptic", "PlayHapticPattern", "DeferSystemGestures", "OnKey", "OnKeyWith", "OnKeySequence", "OnKeySequenceWith", "OnBackPress", "OnBackPressWith",
 		"SetTitle", "DismissKeyboard", "Announce", "SetScrollbars", "WatchScroll", "PopupMenu", "ShowAlert", "RegisterFont",
 		"SetTheme", "SetSubtreeAppearance", "SetAppearance", "SetLocale", "SelectInputSource", "RestoreInputSource",
 		"ServeScheme", "ServeSchemeRequest", "SetImageCacheLimit"},
 	"the app's windows, menus, lifecycle and hand-offs to the system, which no capability holds": {"AppURL", "SetAppURL", "OnAppURLChange", "SetTitleBar",
-		"MinimizeWindow", "ToggleMaximize", "SetMaximized", "ToggleFullScreen", "SetFullScreen", "CloseWindow", "SetWindowFrame", "SetWindowLevel",
+		"MinimizeWindow", "ToggleMaximize", "SetMaximized", "ToggleFullScreen", "SetFullScreen", "OnFullScreenError", "CloseWindow", "SetWindowFrame", "SetWindowLevel",
 		"SetWindowWorkspaces", "SetWindowConstraints", "OrderFront", "SetMenuBar", "SetWindowControls", "SetWindowMaterial", "SetWindowTransparent",
-		"SetWindowShadow", "SetSkipTaskbar", "SetWindowExcludedFromCapture", "RequestOrientation",
+		"SetWindowShadow", "SetSkipTaskbar", "SetWindowExcludedFromCapture", "RequestOrientation", "OnOrientationError",
 		"SetApplicationMenu", "ExitApp", "RequestQuit", "RequestRestart", "OnQuitRequest", "OnQuit", "Quit", "Restart",
 		"SetShutdownMode", "SetMainWindow", "SetMainWindowFrame", "OnReopen", "NewTray", "RegisterHotKey", "SetDockVisible",
 		"SetLaunchAtLogin", "OnOpenFiles", "OnOpenLinks", "OnShared", "CheckForUpdates", "UpdateActive", "InstallPackage", "CanInstallPackages",
@@ -186,13 +199,14 @@ func TestGateRules(t *testing.T) {
 		t.Fatal("no service constants found")
 	}
 	for name, kind := range consts {
-		if services[kind].permission == "" {
+		rule, _ := serviceRuleOf(kind)
+		if rule.permission == "" {
 			t.Errorf("%s has no rule in services", name)
 		}
 	}
-	// docs/architecture/tsx.md: the clipboard, the picker and speech are checked in the runtime's modules only.
+	// The clipboard, the picker and speech are checked in a runtime's modules only, as nsgo-tsx's are.
 	for _, kind := range []service{serviceClipboard, servicePicker, serviceSpeech} {
-		if !services[kind].runtimeOnly {
+		if rule, _ := serviceRuleOf(kind); !rule.runtimeOnly {
 			t.Errorf("service %q is checked in core", kind)
 		}
 	}

@@ -52,14 +52,21 @@ func parsePatch(text string) ([]filePatch, error) {
 	}
 	strip := func(p string) string {
 		p = strings.TrimSpace(p)
+		if strings.HasPrefix(p, `"`) {
+			if unquoted, rest, ok := cutGitQuoted(p); ok && (rest == "" || strings.HasPrefix(rest, "\t")) {
+				return stripGitPath(unquoted)
+			}
+		}
 		if i := strings.IndexByte(p, '\t'); i >= 0 {
 			p = p[:i]
 		}
-		if p == "/dev/null" {
-			return ""
-		}
-		if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
-			return p[2:]
+		return stripGitPath(p)
+	}
+	unquote := func(p string) string {
+		if strings.HasPrefix(p, `"`) {
+			if unquoted, rest, ok := cutGitQuoted(p); ok && rest == "" {
+				return unquoted
+			}
 		}
 		return p
 	}
@@ -96,9 +103,8 @@ func parsePatch(text string) ([]filePatch, error) {
 			}
 		case strings.HasPrefix(line, "diff --git "):
 			newFile()
-			parts := strings.Fields(line)
-			if len(parts) >= 4 {
-				f.oldPath, f.path = strip(parts[2]), strip(parts[3])
+			if old, path, ok := splitGitHeader(strings.TrimPrefix(line, "diff --git ")); ok {
+				f.oldPath, f.path = stripGitPath(old), stripGitPath(path)
 			}
 		case strings.HasPrefix(line, "--- "):
 			if f == nil || len(f.hunks) > 0 {
@@ -123,13 +129,13 @@ func parsePatch(text string) ([]filePatch, error) {
 		case f != nil && strings.HasPrefix(line, "deleted file mode"):
 			f.status = FileDeleted
 		case f != nil && strings.HasPrefix(line, "rename from "):
-			f.status, f.oldPath = FileRenamed, line[len("rename from "):]
+			f.status, f.oldPath = FileRenamed, unquote(line[len("rename from "):])
 		case f != nil && strings.HasPrefix(line, "rename to "):
-			f.path = line[len("rename to "):]
+			f.path = unquote(line[len("rename to "):])
 		case f != nil && strings.HasPrefix(line, "copy from "):
-			f.status, f.oldPath = FileCopied, line[len("copy from "):]
+			f.status, f.oldPath = FileCopied, unquote(line[len("copy from "):])
 		case f != nil && strings.HasPrefix(line, "copy to "):
-			f.path = line[len("copy to "):]
+			f.path = unquote(line[len("copy to "):])
 		case f != nil && (strings.HasPrefix(line, "Binary files") || strings.HasPrefix(line, "GIT binary patch")):
 			f.binary = true
 		case strings.HasPrefix(line, "@@ "):
@@ -171,6 +177,113 @@ func parsePatch(text string) ([]filePatch, error) {
 	return files, nil
 }
 
+// stripGitPath is strip for a path of a diff --git header, which has no
+// timestamp and may hold a tab.
+func stripGitPath(p string) string {
+	if p == "/dev/null" {
+		return ""
+	}
+	if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
+		return p[2:]
+	}
+	return p
+}
+
+// splitGitHeader splits a diff --git header into its old and new paths: a
+// path git wrote C-quoted is unquoted, else the old path runs to the " b/"
+// before the new one.
+func splitGitHeader(rest string) (old, path string, ok bool) {
+	if strings.HasPrefix(rest, `"`) {
+		if old, rest, ok = cutGitQuoted(rest); !ok {
+			return "", "", false
+		}
+		if rest, ok = strings.CutPrefix(rest, " "); !ok {
+			return "", "", false
+		}
+		if strings.HasPrefix(rest, `"`) {
+			path, rest, ok = cutGitQuoted(rest)
+			return old, path, ok && rest == ""
+		}
+		return old, rest, rest != ""
+	}
+	if i := strings.Index(rest, ` "`); i >= 0 {
+		if path, tail, ok := cutGitQuoted(rest[i+1:]); ok && tail == "" {
+			return rest[:i], path, true
+		}
+	}
+	if len(rest)%2 == 1 {
+		mid := len(rest) / 2
+		if rest[mid] == ' ' && strings.HasPrefix(rest, "a/") && strings.HasPrefix(rest[mid+1:], "b/") && rest[2:mid] == rest[mid+3:] {
+			return rest[:mid], rest[mid+1:], true
+		}
+	}
+	if i := strings.Index(rest, " b/"); i >= 0 {
+		return rest[:i], rest[i+1:], true
+	}
+	if old, path, ok = strings.Cut(rest, " "); ok && old != "" && path != "" {
+		return old, path, true
+	}
+	return "", "", false
+}
+
+// cutGitQuoted reads one C-quoted path from s, the escapes git writes for
+// a path's bytes, and returns what follows its closing quote.
+func cutGitQuoted(s string) (value, rest string, ok bool) {
+	if !strings.HasPrefix(s, `"`) {
+		return "", "", false
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); {
+		c := s[i]
+		switch {
+		case c == '"':
+			return b.String(), s[i+1:], true
+		case c != '\\':
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		i++
+		if i == len(s) {
+			return "", "", false
+		}
+		switch e := s[i]; e {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\', '"':
+			b.WriteByte(e)
+		default:
+			if e < '0' || e > '7' {
+				b.WriteByte('\\')
+				b.WriteByte(e)
+				i++
+				continue
+			}
+			v := 0
+			for n := 0; n < 3 && i < len(s) && s[i] >= '0' && s[i] <= '7'; n++ {
+				v = v*8 + int(s[i]-'0')
+				i++
+			}
+			b.WriteByte(byte(v))
+			continue
+		}
+		i++
+	}
+	return "", "", false
+}
+
 // hunkRange reads "-start,count" or "+start".
 func hunkRange(s string, sign byte) (int, int, error) {
 	if s == "" || s[0] != sign {
@@ -209,8 +322,8 @@ func (f filePatch) texts() (old, new string, oldNums, newNums []int) {
 				newNums = append(newNums, ni)
 				ni++
 			default:
-				o.WriteString(text + "\n")
-				n.WriteString(text + "\n")
+				o.WriteString(text + eol(last && h.noEOL[0]))
+				n.WriteString(text + eol(last && h.noEOL[1]))
 				oldNums, newNums = append(oldNums, oi), append(newNums, ni)
 				oi, ni = oi+1, ni+1
 			}

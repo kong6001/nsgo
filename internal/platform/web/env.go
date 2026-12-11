@@ -34,6 +34,8 @@ type watch struct {
 	batteryCharge bool
 	batteryKnown  bool
 	batteryClosed bool
+	// hardwareKeyboard records that a non-virtual keydown has been seen.
+	hardwareKeyboard bool
 }
 
 // rtlLanguages are the languages written right to left.
@@ -107,9 +109,15 @@ func (s *surface) watchChanges() {
 		return nil
 	}))
 	s.doc.Call("addEventListener", "visibilitychange", displayChanged)
-	if screen := g.Get("screen"); screen.Truthy() && screen.Get("addEventListener").Type() == js.TypeFunction {
-		screen.Call("addEventListener", "change", displayChanged)
+	if screen := g.Get("screen"); screen.Truthy() {
+		if screen.Get("addEventListener").Type() == js.TypeFunction {
+			screen.Call("addEventListener", "change", displayChanged)
+		}
+		if orientation := screen.Get("orientation"); orientation.Truthy() && eventTarget(orientation) {
+			orientation.Call("addEventListener", "change", w.changed)
+		}
 	}
+	g.Call("addEventListener", "orientationchange", w.changed)
 	s.measureDisplayRate()
 	s.watchBattery()
 	g.Call("addEventListener", "pageshow", w.changed)
@@ -198,34 +206,54 @@ func (s *surface) updateEnv() {
 		s.measureDisplayRate()
 	}
 	if env := s.environment(); !env.Equal(s.env) {
-		if env.Lifecycle == driver.LifecycleBackground || !env.HapticPatterns {
-			s.stopHapticPattern()
-		}
-		repaint := env.PixelRatio != s.env.PixelRatio
-		darkChanged := env.Dark != s.env.Dark
-		s.env = env
+		s.applyEnvChange(env)
 		s.engine.SetEnvironment(env)
-		for _, v := range s.views {
-			if repaint && v != nil && v.kind == driver.KindCanvas {
-				if ch := canvases.Load(); ch != nil {
-					ch.paint(s, v)
-				}
-			}
-			if repaint && v != nil && v.gl != nil {
-				if sh := shaders.Load(); sh != nil {
-					sh.shadeLater(s, v)
-				}
-			}
-			if repaint && v != nil && v.gpu != nil {
-				if g := gpus.Load(); g != nil {
-					g.resize(s, v)
-				}
+	}
+}
+
+func (s *surface) applyEnvChange(env driver.Environment) {
+	if env.Lifecycle == driver.LifecycleBackground || !env.HapticPatterns {
+		s.stopHapticPattern()
+	}
+	repaint := env.PixelRatio != s.env.PixelRatio
+	darkChanged := env.Dark != s.env.Dark
+	s.env = env
+	for _, v := range s.views {
+		if repaint && v != nil && v.kind == driver.KindCanvas {
+			if ch := canvases.Load(); ch != nil {
+				ch.paint(s, v)
 			}
 		}
-		if repaint || darkChanged {
-			s.refreshGlassAppearance()
+		if repaint && v != nil && v.gl != nil {
+			if sh := shaders.Load(); sh != nil {
+				sh.shadeLater(s, v)
+			}
+		}
+		if repaint && v != nil && v.gpu != nil {
+			if g := gpus.Load(); g != nil {
+				g.resize(s, v)
+			}
 		}
 	}
+	if repaint || darkChanged {
+		s.refreshGlassAppearance()
+	}
+}
+
+// webInterfaceOrientation reads screen.orientation.type where the browser exposes it.
+func webInterfaceOrientation(screen js.Value) driver.Orientation {
+	if !screen.Truthy() {
+		return 0
+	}
+	orientation := screen.Get("orientation")
+	if !orientation.Truthy() {
+		return 0
+	}
+	typ := orientation.Get("type")
+	if typ.Type() != js.TypeString {
+		return 0
+	}
+	return parseScreenOrientation(typ.String())
 }
 
 // motionReduced is the app's reduced motion: the page's, or what a test pins over it.
@@ -344,19 +372,24 @@ func (s *surface) environment() driver.Environment {
 		}
 		return driver.Points(f)
 	}
+	nav := g.Get("navigator")
 	env := driver.Environment{
-		KeyCodeNames: s.keyCodeNames,
-		ScreenColor:  js.Global().Get("EyeDropper").Truthy(),
-		Speech:       speechAvailable(),
-		Speak:        speakAvailable(),
-		Gamepads:     g.Get("navigator").Get("getGamepads").Type() == js.TypeFunction,
-		Audio:        webAudioAvailable(),
+		HardwareConcurrency: webHardwareConcurrency(nav),
+		DeviceMemoryGB:      webDeviceMemoryGB(nav),
+		KeyCodeNames:        s.keyCodeNames,
+		ScreenColor:         js.Global().Get("EyeDropper").Truthy(),
+		Speech:              speechAvailable(),
+		Speak:               speakAvailable(),
+		Gamepads:            nav.Get("getGamepads").Type() == js.TypeFunction,
+		Audio:               webAudioAvailable(),
 		// AudioBufferSourceNode.start(when) schedules on the output context's clock.
 		AudioSchedule:         webAudioAvailable(),
 		CanLockPointer:        webCanLockPointer(s.doc),
 		CanRenderDrawings:     true,
+		WideColor:             webWideColor(g, s.doc),
 		AudioPlaybackControls: webAudioAvailable(),
-		HapticPatterns:        hapticPatternsAvailable(g.Get("navigator")),
+		AudioRequiresGesture:  webAudioAvailable() && !s.audioGesture,
+		HapticPatterns:        hapticPatternsAvailable(nav),
 		GPU:                   webGPUAvailable(),
 		// Scheduled notifications are kept in memory while the page runs where Notification is available.
 		ScheduledNotifications: g.Get("Notification").Truthy(),
@@ -367,19 +400,22 @@ func (s *surface) environment() driver.Environment {
 			Top: length("paddingTop"), Right: length("paddingRight"),
 			Bottom: length("paddingBottom"), Left: length("paddingLeft"),
 		},
-		Dark:             w.dark.Get("matches").Bool(),
-		ReduceMotion:     w.reduce.Get("matches").Bool(),
-		IncreaseContrast: w.contrast.Get("matches").Bool(),
-		FontScale:        float32(length("width") / 16),
-		PixelRatio:       float32(g.Get("devicePixelRatio").Float()),
-		OS:               driver.OSWeb,
-		CanSetPageHead:   s.whole,
-		HasWebView:       true,
-		CustomCursor:     true,
-		AppleKeyboard:    apple,
-		Idiom:            driver.IdiomPhone,
-		FullScreen:       s.browserFullscreen(),
-		Battery:          webBattery(w.batteryLevel, w.batteryCharge, w.batteryKnown),
+		Dark:                 w.dark.Get("matches").Bool(),
+		ReduceMotion:         w.reduce.Get("matches").Bool(),
+		IncreaseContrast:     w.contrast.Get("matches").Bool(),
+		FontScale:            float32(length("width") / 16),
+		PixelRatio:           float32(g.Get("devicePixelRatio").Float()),
+		OS:                   driver.OSWeb,
+		CanSetPageHead:       s.whole,
+		HasWebView:           true,
+		CustomCursor:         true,
+		AppleKeyboard:        apple,
+		HardwareKeyboard:     webHardwareKeyboard(navigatorKeyboardAvailable(g), w.hardwareKeyboard),
+		Idiom:                driver.IdiomPhone,
+		InterfaceOrientation: webInterfaceOrientation(g.Get("screen")),
+		FullScreen:           s.browserFullscreen(),
+		CanFullScreen:        s.browserCanFullscreen(),
+		Battery:              webBattery(w.batteryLevel, w.batteryCharge, w.batteryKnown),
 	}
 	if s.whole {
 		env.OpenedURL = g.Get("location").Get("href").String()
@@ -424,16 +460,61 @@ func (s *surface) environment() driver.Environment {
 	return env
 }
 
+// webHardwareConcurrency reads navigator.hardwareConcurrency, returning 0 when absent or invalid.
+func webHardwareConcurrency(nav js.Value) int {
+	if !nav.Truthy() {
+		return 0
+	}
+	v := nav.Get("hardwareConcurrency")
+	if v.Type() != js.TypeNumber {
+		return 0
+	}
+	f := v.Float()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0
+	}
+	return int(f)
+}
+
+// webDeviceMemoryGB reads navigator.deviceMemory in gigabytes, returning 0 when absent or invalid.
+func webDeviceMemoryGB(nav js.Value) float32 {
+	if !nav.Truthy() {
+		return 0
+	}
+	v := nav.Get("deviceMemory")
+	if v.Type() != js.TypeNumber {
+		return 0
+	}
+	f := v.Float()
+	if math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+		return 0
+	}
+	return float32(f)
+}
+
+// navigatorKeyboardAvailable reports whether the browser exposes the Keyboard
+// API (navigator.keyboard with getLayoutMap).
+func navigatorKeyboardAvailable(g js.Value) bool {
+	nav := g.Get("navigator")
+	if !nav.Truthy() {
+		return false
+	}
+	kb := nav.Get("keyboard")
+	return kb.Truthy() && kb.Get("getLayoutMap").Type() == js.TypeFunction
+}
+
 // simulate has env report os (Options.OS) as the platform it runs on, its idiom a phone for iOS and Android and a desktop otherwise. The web, or none, leaves env the browser's.
 func simulate(env *driver.Environment, os driver.OS) {
 	if os == "" || os == driver.OSWeb {
 		return
 	}
 	env.OS, env.Simulated, env.Idiom, env.Pointer = os, true, driver.IdiomDesktop, driver.PointerFine
+	env.HardwareKeyboard = true
 	if os == driver.OSIOS || os == driver.OSAndroid {
 		env.Idiom = driver.IdiomPhone
 		env.Pointer = driver.PointerCoarse
 		env.CustomCursor = false
+		env.HardwareKeyboard = false
 	}
 }
 
@@ -466,4 +547,30 @@ func (s *surface) localeSettings(locale string) driver.LocaleSettings {
 	}
 	s.watch.settingsFor, s.watch.settings = locale, out
 	return out
+}
+
+// webWideColor reports whether the browser reports a P3 display gamut and its
+// 2D canvas accepts a display-p3 rendering context.
+func webWideColor(g, doc js.Value) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	mm := g.Get("matchMedia")
+	if mm.Type() != js.TypeFunction || !mm.Invoke("(color-gamut: p3)").Get("matches").Bool() {
+		return false
+	}
+	if !doc.Truthy() {
+		return false
+	}
+	probe := doc.Call("createElement", "canvas")
+	probe.Set("width", 1)
+	probe.Set("height", 1)
+	ctx := probe.Call("getContext", "2d", map[string]any{"colorSpace": "display-p3"})
+	if !ctx.Truthy() || ctx.Get("getContextAttributes").Type() != js.TypeFunction {
+		return false
+	}
+	attrs := ctx.Call("getContextAttributes")
+	return attrs.Truthy() && attrs.Get("colorSpace").String() == "display-p3"
 }

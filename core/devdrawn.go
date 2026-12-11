@@ -121,7 +121,7 @@ func (t *Tree) ensureDevDrawn() *devDrawn {
 			style:  *n.sent.viewStyle,
 			styled: true,
 		}
-		if n.sent.viewStyle.Animation.Keyframes != 0 {
+		if n.sent.viewStyle.Animation.Active() {
 			v.keyframeStart = now
 		}
 		d.views[n.id] = v
@@ -164,7 +164,7 @@ func (t *Tree) isDevNode(id NodeID) bool {
 }
 
 func keyframeMovesBounds(k driver.Keyframes) bool {
-	return k == driver.KeyframesSpin || k == driver.KeyframesPing || k == driver.KeyframesBounce
+	return k.MovesBounds()
 }
 
 func geomStyleChanged(a, b driver.ViewStyle) bool {
@@ -237,7 +237,7 @@ func (t *Tree) syncDevDrawn(now time.Time) {
 			v := d.view(it.ID)
 			old := v.shownLaid()
 			v.laid = it.Frame
-			tr := it.Transition
+			tr := it.Transition()
 			if la != nil && la.Update != nil && !d.batchCreated[it.ID] && v.kind != driver.KindModal {
 				tr = la.Update
 			}
@@ -277,7 +277,7 @@ func (t *Tree) syncDevDrawn(now time.Time) {
 			s := *it.ViewStyle
 			from := v.baseStyle()
 			styled := v.styled || !d.batchCreated[it.ID]
-			if s.Animation != v.style.Animation || !styled {
+			if !s.Animation.Equal(v.style.Animation) || !styled {
 				v.keyframeStart = now
 				if keyframeMovesBounds(s.Animation.Keyframes) && !reduce && !t.isDevNode(it.ID) {
 					moved = true
@@ -315,12 +315,12 @@ func (t *Tree) syncDevDrawn(now time.Time) {
 
 		case driver.ItemAnimation:
 			beforeGen := d.anim.Generation()
-			d.anim.Apply(it.Animation)
+			d.anim.Apply(it.Animation())
 			if d.anim.Running() {
 				// Anchor newly started runs at now so later steps measure exact elapsed time.
 				d.anim.Step(d.elapsed(now))
 			}
-			if hasGeomAnimOp(it.Animation) || (d.anim.Generation() != beforeGen && d.animAffectsBounds(t)) {
+			if hasGeomAnimOp(it.Animation()) || (d.anim.Generation() != beforeGen && d.animAffectsBounds(t)) {
 				moved = true
 			}
 
@@ -650,7 +650,7 @@ func (t *Tree) drawnSelfMatrix(n *node, size Size) driver.Matrix3D {
 	m := vs.Matrix(size)
 	if d := t.devDrawn; d != nil {
 		if v := d.views[n.id]; v != nil {
-			if !t.root.Env().reduce.GetUntracked() && v.style.Animation.Keyframes != 0 {
+			if !t.root.Env().reduce.GetUntracked() && v.style.Animation.Active() {
 				if k, running := v.style.Animation.At(d.now.Sub(v.keyframeStart)); running {
 					m = k.Matrix(size).Mul(m)
 				}

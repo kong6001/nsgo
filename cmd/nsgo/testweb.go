@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/nsgo-dev/nsgo/internal/keystroke"
 )
 
 // webTestPage runs the test binary in the page: its arguments and
@@ -41,12 +43,29 @@ go.argv = ["test"].concat(JSON.parse(query.get("args") || "[]"));
 go.env = JSON.parse(query.get("env") || "{}");
 go.env.NSGO_BASE = new URL(".", document.baseURI).href;
 go.exit = (code) => nsgoTest(JSON.stringify({ op: "exit", code }));
-WebAssembly.instantiateStreaming(fetch("app.wasm"), go.importObject)
+const mark = (name) => {
+  const entry = performance.mark?.(name);
+  return entry && typeof entry.startTime === "number" ? entry.startTime : performance.now();
+};
+const timings = { fetchStart: mark("nsgo:wasm-fetch-start"), responseEnd: 0, compileEnd: 0, mainStart: 0 };
+fetch("app.wasm")
+  .then((response) => {
+    const body = response.body.pipeThrough(new TransformStream({
+      flush() { timings.responseEnd = mark("nsgo:wasm-response-end"); },
+    }));
+    return WebAssembly.instantiateStreaming(
+      new Response(body, { headers: { "Content-Type": "application/wasm" } }), go.importObject,
+    );
+  })
   .then((r) => {
+    if (!timings.responseEnd) timings.responseEnd = mark("nsgo:wasm-response-end");
+    timings.compileEnd = mark("nsgo:wasm-compile-end");
+    timings.mainStart = mark("nsgo:main-start");
     globalThis.__nsgoWasm = {
       module: r.module,
       exec: new URL("wasm_exec.js", document.baseURI).href,
       worker: new URL("nsgo-worker.js", document.baseURI).href,
+      timings,
       ...wasmHelpers,
     };
     go.env.NSGO_WASM = "__nsgoWasm";
@@ -60,7 +79,7 @@ WebAssembly.instantiateStreaming(fetch("app.wasm"), go.importObject)
 
 // webTestRunner serves the test build on this machine and runs each test
 // in a page of a headless browser, in a browser context of its own.
-func webTestRunner(ctx context.Context, p *project, dir string, opts testOptions) (targetRunner, error) {
+func webTestRunner(ctx context.Context, p *project, dir string) (targetRunner, error) {
 	if err := buildWeb(ctx, p, dir, true); err != nil {
 		return targetRunner{}, err
 	}
@@ -713,9 +732,8 @@ func heldCode(k cdpKey) string {
 
 // parseWebKey returns the key key ("Enter", "mod+a") names, its name without modifiers and the modifiers bitmask of its chord.
 func parseWebKey(key string) (k cdpKey, name string, mods int, err error) {
-	parts := strings.Split(strings.ToLower(key), "+")
-	name = parts[len(parts)-1]
-	for _, m := range parts[:len(parts)-1] {
+	modifiers, name := keystroke.Split(strings.ToLower(key))
+	for _, m := range modifiers {
 		switch m {
 		case "mod":
 			if runtime.GOOS == "darwin" {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -259,6 +260,9 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if err := addIOSStoreKit(ctx, p, sys, app, simulator); err != nil {
 		return "", err
 	}
+	if err := addIOSAgeRange(ctx, p, sys, app, simulator); err != nil {
+		return "", err
+	}
 	if widgets {
 		if err := addIOSWidgets(ctx, p, app, simulator); err != nil {
 			return "", err
@@ -266,6 +270,9 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	}
 	if sys == iOS {
 		if err := addIOSShare(ctx, p, app, env, simulator); err != nil {
+			return "", err
+		}
+		if err := addIOSKeyboard(ctx, p, app, env, simulator); err != nil {
 			return "", err
 		}
 	}
@@ -300,7 +307,13 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 // It has no team prefix, as the simulator needs none, so that items stay
 // readable whichever team, if any, builds the app.
 func (p *project) simulatedEntitlements() map[string]any {
-	return map[string]any{"application-identifier": p.ID}
+	ents := map[string]any{"application-identifier": p.ID}
+	if len(p.Apple.KeychainAccessGroups) > 0 {
+		if groups := p.simulatorKeychainAccessGroups(p.ID); len(groups) > 0 {
+			ents[keychainAccessGroupsEntitlement] = groups
+		}
+	}
+	return ents
 }
 
 // appleLinkFlags is the -extldflags of an Apple app's executable with
@@ -483,9 +496,14 @@ func configureAppleDeviceDev(p *project, sys *appleOS, opts devOptions) error {
 	if opts.server == nil {
 		return nil
 	}
-	// The device reaches the dev server over the LAN.
+	// The device reaches the dev server over the LAN, and dev.env's addresses on this machine at the same address.
 	if lan := opts.server.lanURLs(); len(lan) > 0 {
 		p.devURL, p.devToken = lan[0], opts.server.token
+		host := ""
+		if u, err := neturl.Parse(lan[0]); err == nil {
+			host = u.Hostname()
+		}
+		p.devEnv = devEnvQuery(opts.server.appEnvironment(), host)
 		return nil
 	}
 	if opts.automation {
@@ -619,10 +637,15 @@ func writeIOSSigningProject(p *project, sys *appleOS, app, work, team string) (s
 	}
 	if p.clipParent == "" {
 		if ents := p.xcodeEntitlements(len(extensions) > 0, data["Clip"] != ""); len(ents) > 0 {
-			if err := os.WriteFile(filepath.Join(work, "App.entitlements"), encodePlist(ents), 0o644); err != nil {
-				return "", err
+			if sys != iOS {
+				delete(ents, declaredAgeRangeEntitlement)
 			}
-			data["Entitlements"] = "App.entitlements"
+			if len(ents) > 0 {
+				if err := os.WriteFile(filepath.Join(work, "App.entitlements"), encodePlist(ents), 0o644); err != nil {
+					return "", err
+				}
+				data["Entitlements"] = "App.entitlements"
+			}
 		}
 	}
 	if data["Clip"] != "" {
@@ -637,12 +660,14 @@ func writeIOSSigningProject(p *project, sys *appleOS, app, work, team string) (s
 		}
 	}
 	for _, extension := range extensions {
-		// Each extension signs as a target of its own, and shares the app group with the app.
+		// Each extension signs as a target of its own, shares the app group with the app, and claims its explicit keychain access groups.
 		info, err := os.ReadFile(filepath.Join(app, "PlugIns", extension.Name+".appex", "Info.plist"))
 		if err != nil {
 			return "", err
 		}
-		for name, content := range map[string][]byte{extension.Name + "-Info.plist": info, extension.Name + ".entitlements": encodePlist(p.groupEntitlements())} {
+		extEnts := p.groupEntitlements()
+		extEnts[keychainAccessGroupsEntitlement] = p.xcodeKeychainAccessGroups(extension.ID)
+		for name, content := range map[string][]byte{extension.Name + "-Info.plist": info, extension.Name + ".entitlements": encodePlist(extEnts)} {
 			if err := os.WriteFile(filepath.Join(work, name), content, 0o644); err != nil {
 				return "", err
 			}
@@ -696,17 +721,25 @@ func iosProjectData(p *project, sys *appleOS, team string) map[string]any {
 	return data
 }
 
-// xcodeEntitlements are the claims Xcode's automatic signing registers: widget or App Clip groups, clip association, Associated Domains, Sign in with Apple and iCloud when cloud/icloud asks for it.
+// xcodeEntitlements are the claims Xcode's automatic signing registers: explicit keychain access groups matching store builds, widget or App Clip groups, clip association, Associated Domains, Sign in with Apple and iCloud when cloud/icloud asks for it.
 func (p *project) xcodeEntitlements(widgets, clip bool) map[string]any {
-	ents := map[string]any{}
+	ents := map[string]any{
+		keychainAccessGroupsEntitlement: p.xcodeKeychainAccessGroups(p.ID),
+	}
 	if widgets || clip && p.clipStorageGroup() != "" {
-		ents = p.groupEntitlements()
+		maps.Copy(ents, p.groupEntitlements())
 	}
 	if domains := p.appLinkDomains(); len(domains) > 0 {
 		ents[associatedDomainsEntitlement] = domains
 	}
 	if p.Apple.SignInWithApple {
 		ents[signInWithAppleEntitlement] = signInWithApple()
+	}
+	if p.IOS.DeclaredAgeRange {
+		ents[declaredAgeRangeEntitlement] = true
+	}
+	if p.Apple.AppAttest != "" && !clip {
+		ents[appAttestEntitlement] = p.Apple.AppAttest
 	}
 	if clip {
 		ents["com.apple.developer.associated-appclip-app-identifiers"] = []any{"$(AppIdentifierPrefix)" + p.AppClip.ID}
@@ -970,6 +1003,10 @@ func pickIOSDevice(sys *appleOS, devices []iosDevice, wanted string) (iosDevice,
 
 // withDeveloperMode rejects a device that cannot run development builds.
 func withDeveloperMode(d iosDevice) (iosDevice, error) {
+	// devicectl reports Developer Mode only for a connected device, so a paired one that has dropped off says nothing about it.
+	if !d.DeveloperMode && !d.Connected {
+		return iosDevice{}, fmt.Errorf("%s is paired but not connected: unlock it and connect it by cable or to this Mac's network", d.Name)
+	}
 	if !d.DeveloperMode {
 		return iosDevice{}, fmt.Errorf("developer mode is off on %s: turn it on in Settings > Privacy & Security > Developer Mode", d.Name)
 	}

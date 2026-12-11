@@ -15,6 +15,92 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 )
 
+// AppKit uses the window's active appearance for both its chrome and its
+// Liquid Glass. Query that state directly without taking the user's focus.
+func TestLiquidGlassNativeInactiveAppearance(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		glassClass := apple.Class("NSGlassEffectView")
+		if glassClass == 0 {
+			t.Skip("NSGlassEffectView requires macOS 26 or later")
+		}
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+
+		host := objc.ID(apple.Class("NSWindow")).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 200, 120), uint(styleTitled|styleClosable), uint(2), false)
+		host.Send(sel("setReleasedWhenClosed:"), false)
+		defer host.Send(selRelease)
+		defer host.Send(sel("close"))
+		active := sel("_hasActiveAppearance")
+		for _, selector := range []objc.SEL{active, sel("_setForceMainAppearance:")} {
+			if !objc.Send[bool](host, sel("respondsToSelector:"), selector) {
+				t.Skip("AppKit does not expose the active appearance selectors")
+			}
+		}
+		hostWasActive := objc.Send[bool](host, active)
+		glass := func(*core.Scope) core.Node {
+			return core.View{Style: core.Style{Width: core.Pt(80), Height: core.Pt(48), GlassEffect: core.GlassRegular}}
+		}
+		hasGlass := func(s *surface) bool {
+			for _, v := range s.views {
+				if v != nil && v.backdrop != 0 && objc.Send[bool](v.backdrop, sel("isKindOfClass:"), glassClass) {
+					return true
+				}
+			}
+			return false
+		}
+		embedded := NewView(glass, Options{})
+		defer embedded.Close()
+		host.Send(sel("setContentView:"), objc.ID(embedded.Handle()))
+
+		const mainTitle, optedOutTitle, defaultTitle = "Glass main", "Glass opt-out", "Glass default"
+		previousOwn, previousDir, previousID, previousCache := own, macDownloadDir, macDownloadID, macCacheDir
+		owner := startOwn(core.AppRoot(func(cx *core.Scope) {
+			cx.SetMainView(glass)
+			cx.OpenWindow(core.WindowOptions{Title: optedOutTitle, Hidden: true, NativeInactiveAppearance: true}, glass)
+			cx.OpenWindow(core.WindowOptions{Title: defaultTitle, Hidden: true}, glass)
+		}), Options{Title: mainTitle, Width: 200, Height: 120, Hidden: true, NativeInactiveAppearance: true})
+		defer func() {
+			for s := range surfaces {
+				if s.windowOwner == owner {
+					s.destroy()
+				}
+			}
+			owner.destroy()
+			own, macDownloadDir, macDownloadID, macCacheDir = previousOwn, previousDir, previousID, previousCache
+		}()
+
+		windows := make(map[string]objc.ID, 3)
+		if !panelTestPump(func() bool {
+			for s := range surfaces {
+				if s.windowOwner == owner && s.window != 0 && hasGlass(s) {
+					windows[apple.GoString(s.window.Send(sel("title")))] = s.window
+				}
+			}
+			return len(windows) == 3 && hasGlass(embedded.s)
+		}, 3*time.Second) {
+			t.Fatalf("Liquid Glass did not mount in all four windows (app windows: %v, embedded: %v)", windows, hasGlass(embedded.s))
+		}
+		check := func(w objc.ID, label string, wantActive bool) {
+			t.Helper()
+			if w == 0 || w.Send(sel("standardWindowButton:"), uint(0)) == 0 {
+				t.Fatalf("%s is missing its native close button", label)
+			}
+			if objc.Send[bool](w, sel("isKeyWindow")) || objc.Send[bool](w, sel("isMainWindow")) {
+				t.Fatalf("%s took focus", label)
+			}
+			if got := objc.Send[bool](w, active); got != wantActive {
+				t.Errorf("%s active appearance = %t, want %t", label, got, wantActive)
+			}
+		}
+		check(windows[mainTitle], mainTitle, false)
+		check(windows[optedOutTitle], optedOutTitle, false)
+		check(windows[defaultTitle], defaultTitle, true)
+		check(host, "embedded host", hostWasActive)
+	})
+}
+
 func TestMaterialCode(t *testing.T) {
 	cases := map[driver.WindowMaterial]int{
 		driver.WindowMaterialWindow:       12,
@@ -55,7 +141,7 @@ func TestViewsClipAsTheirStyleSays(t *testing.T) {
 	if clipsBounds(plain, 1) {
 		t.Fatal("a view whose style does not clip clips")
 	}
-	plain.style.Clip = true
+	plain.style = &driver.ViewStyle{Clip: true}
 	if !clipsBounds(plain, 1) {
 		t.Fatal("a view whose style clips does not")
 	}
@@ -128,7 +214,7 @@ func aBareBackdropBlurFollowsItsRadius(t *testing.T) {
 	apply := func(blur float32, m driver.BackdropMaterial) {
 		vs := driver.ViewStyle{Background: driver.RGBA(0, 0.4), CornerRadius: 12, Material: m,
 			Effects: &driver.Effects{BackdropFilters: []driver.Filter{{Kind: driver.FilterBlur, Amount: blur}}}}
-		v.style = vs
+		v.style = &vs
 		v.setBackdrop(&vs)
 		v.styleLayer(&vs, 0)
 	}
@@ -226,7 +312,7 @@ func backdropColorFiltersChangeWhatIsBehind(t *testing.T) {
 	// shown applies filters and returns the colors composited behind the plain left half and the filtered right half, ok false when WindowServer gives no picture of the window.
 	shown := func(m driver.BackdropMaterial, filters ...driver.Filter) (left, right color.RGBA, ok bool) {
 		vs := driver.ViewStyle{Opacity: 1, Material: m, Effects: &driver.Effects{BackdropFilters: filters}}
-		v.style = vs
+		v.style = &vs
 		v.setBackdrop(&vs)
 		v.styleLayer(&vs, 0)
 		for range 20 {
@@ -304,7 +390,7 @@ func materialsBlendBehindATransparentPanel(t *testing.T) {
 	apply := func(radius driver.Points) {
 		vs := driver.ViewStyle{Opacity: 1, CornerRadius: radius, Material: driver.BackdropThin,
 			Effects: &driver.Effects{BackdropFilters: []driver.Filter{{Kind: driver.FilterBlur, Amount: 20}}}}
-		v.style = vs
+		v.style = &vs
 		v.setBackdrop(&vs)
 		v.styleLayer(&vs, 0)
 	}
@@ -348,7 +434,7 @@ func materialsBlendBehindATransparentPanel(t *testing.T) {
 		t.Errorf("a 200x40 pill of radius 999 has a mask %v points wide, want 41", maskSide())
 	}
 	native.Send(selSetFrame, apple.Rect(20, 20, 200, 24))
-	v.fitBackdrop(&v.style)
+	v.fitBackdrop(v.viewStyle())
 	if maskSide() != 25 {
 		t.Errorf("a pill shrunk to 24 points high keeps a mask %v points wide, want 25", maskSide())
 	}
@@ -453,7 +539,7 @@ func interactiveLiquidGlassRoutesPresses(t *testing.T) {
 	}
 	findView := func(id string) *view {
 		for _, v := range ev.s.views {
-			if v != nil && v.props.TestID == id {
+			if v != nil && v.viewProps().TestID == id {
 				return v
 			}
 		}
@@ -590,4 +676,116 @@ func interactiveLiquidGlassRoutesPresses(t *testing.T) {
 	if got := hitAt(70, 100); got != glassView.native {
 		t.Fatalf("hitTest after removing glass = %v, want glassView.native %v", got, glassView.native)
 	}
+}
+
+// TestInteractiveGlassAnswersChildPresses has a press a pressable child takes land inside the interactive glass of a parent that clips its children, where AppKit's glass sees it, while the child keeps the press and its place; the children stay beside the glass of a parent that does not clip them, which the glass would, and leave the glass with its interactivity or the parent's clip.
+func TestInteractiveGlassAnswersChildPresses(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		glass := objc.ID(apple.Class("NSGlassEffectView"))
+		if glass == 0 || !objc.Send[bool](glass, sel("instancesRespondToSelector:"), selSetEffectIsInteractive) {
+			t.Skip("Liquid Glass answers presses from macOS 27")
+		}
+		s := &surface{}
+		makeView := func(parent *view, f driver.Bounds) *view {
+			n := objc.ID(classView).Send(selNew)
+			n.Send(selSetWantsLayer, true)
+			v := &view{native: n, content: n, surface: s, kind: driver.KindView, up: parent, frame: f, framed: true,
+				style: &driver.ViewStyle{Opacity: 1}}
+			views[n] = v
+			n.Send(selSetFrame, apple.Rect(float64(f.Origin.X), float64(f.Origin.Y), float64(f.Size.Width), float64(f.Size.Height)))
+			if parent != nil {
+				parent.childHost().Send(selAddSubview, n)
+			}
+			t.Cleanup(func() { onMain(func() { delete(views, n); n.Send(selRelease) }) })
+			return v
+		}
+		root := makeView(nil, driver.Bounds{Size: driver.Size{Width: 400, Height: 400}})
+		button := makeView(root, driver.Bounds{Origin: driver.Point{X: 100, Y: 100}, Size: driver.Size{Width: 200, Height: 60}})
+		child := makeView(button, driver.Bounds{Origin: driver.Point{X: 150, Y: 10}, Size: driver.Size{Width: 40, Height: 40}})
+		button.events = driver.EventMask(1) << driver.EventPress
+		child.events = driver.EventMask(1) << driver.EventPress
+		onButton, onChild := apple.CGPoint{X: 130, Y: 130}, apple.CGPoint{X: 270, Y: 130}
+		hit := func(p apple.CGPoint) objc.ID { return root.native.Send(sel("hitTest:"), p) }
+		interactive := func() bool { return objc.Send[bool](button.backdrop, sel("effectIsInteractive")) }
+		inGlass := func(n objc.ID) bool {
+			return n != 0 && objc.Send[bool](n, sel("isDescendantOf:"), button.backdrop.Send(sel("contentView")))
+		}
+		childFrame := func() apple.CGRect {
+			bounds := objc.Send[apple.CGRect](child.native, selBounds)
+			return objc.Send[apple.CGRect](child.native, sel("convertRect:toView:"), bounds, root.native)
+		}
+		before := childFrame()
+
+		vs := driver.ViewStyle{Opacity: 1, Glass: driver.GlassRegular, CornerRadius: 30}
+		button.setBackdrop(&vs)
+		if interactive() || hit(onButton) != button.native || inGlass(hit(onChild)) {
+			t.Fatalf("glass not asked to answer presses does, or holds its view's children: interactive %v, hit %v, want the view %v", interactive(), hit(onButton), button.native)
+		}
+
+		vs.GlassInteractive = true
+		button.setBackdrop(&vs)
+		if !interactive() || hit(onChild) != child.native || inGlass(child.native) {
+			t.Fatal("interactive glass of a view that does not clip takes its children, which it would cut off where they reach outside it")
+		}
+
+		vs.Clip = true
+		button.setBackdrop(&vs)
+		root.native.Send(sel("layoutSubtreeIfNeeded"))
+		if !interactive() {
+			t.Fatal("the glass does not answer presses")
+		}
+		if got := hit(onButton); got != button.glassContent {
+			t.Fatalf("the view's press goes to %v, want its glass's content view %v", got, button.glassContent)
+		}
+		if got := hit(onChild); got != child.native {
+			t.Fatalf("a child's press goes to %v, want the child %v", got, child.native)
+		}
+		if !inGlass(hit(onChild)) {
+			t.Fatal("the glass cannot answer the child's press: the hit is outside its content view")
+		}
+		if got := childFrame(); got != before {
+			t.Fatalf("interactive glass moved its child: got %+v, want %+v", got, before)
+		}
+		late := makeView(button, driver.Bounds{Origin: driver.Point{X: 100, Y: 10}, Size: driver.Size{Width: 40, Height: 40}})
+		late.events = driver.EventMask(1) << driver.EventPress
+		if got := hit(apple.CGPoint{X: 220, Y: 130}); got != late.native || !inGlass(got) {
+			t.Fatalf("a child added to interactive glass takes its press at %v, want %v inside the glass", got, late.native)
+		}
+
+		vs.Clip = false
+		button.setBackdrop(&vs)
+		if !interactive() || inGlass(child.native) || inGlass(late.native) || hit(onChild) != child.native {
+			t.Fatal("interactive glass goes on holding the children of a view that no longer clips them")
+		}
+		if got := childFrame(); got != before {
+			t.Fatalf("the child left the glass somewhere else: got %+v, want %+v", got, before)
+		}
+		vs.Clip = true
+		button.setBackdrop(&vs)
+		if !inGlass(child.native) {
+			t.Fatal("interactive glass does not take back the children of a view that clips them again")
+		}
+
+		vs.GlassInteractive = false
+		button.setBackdrop(&vs)
+		if interactive() || hit(onButton) != button.native || hit(onChild) != child.native || inGlass(child.native) {
+			t.Fatal("glass told to stay still goes on answering presses, taking its view's, or holding its children")
+		}
+		if got := childFrame(); got != before {
+			t.Fatalf("the child left the glass somewhere else: got %+v, want %+v", got, before)
+		}
+		vs.GlassInteractive = true
+		button.setBackdrop(&vs)
+		button.setBackdrop(&driver.ViewStyle{Opacity: 1})
+		if got := hit(onButton); got != button.native {
+			t.Fatalf("with its glass gone the view's press goes to %v, want the view %v", got, button.native)
+		}
+		if got := hit(onChild); got != child.native {
+			t.Fatalf("with its glass gone the child's press goes to %v, want the child %v", got, child.native)
+		}
+		if objc.Send[objc.ID](child.native, selSuperview) != button.native {
+			t.Fatal("the child went with the glass")
+		}
+	})
 }

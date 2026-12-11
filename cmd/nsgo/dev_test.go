@@ -70,61 +70,6 @@ func TestDevServerKeepsBindAddressWhenPortIsTaken(t *testing.T) {
 	}
 }
 
-func TestDevEmbeddedChanges(t *testing.T) {
-	for _, tc := range []struct {
-		name, main string
-		bundled    bool
-	}{
-		{"Go", `package main
-import "embed"
-//go:embed assets/*
-var src embed.FS
-func main() {}
-`, false},
-		{"TSX", `package main
-import (
-	"embed"
-	"github.com/nsgo-dev/nsgo/tsx/compiler"
-)
-//go:embed assets/*
-var src embed.FS
-var _ = compiler.App(src, "assets/App.tsx")
-func main() {}
-`, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			writeFiles(t, dir, map[string]string{
-				"main.go":         tc.main,
-				"tsconfig.json":   `{}`,
-				"assets/map.json": `{"level":1}`,
-				"assets/code.js":  `export const x = 1`,
-				"assets/code.ts":  `export const y: number = 2`,
-				"assets/App.tsx":  `import map from "./map.json"; import "./code.js"; import "./code.ts"; export default map`,
-				"assets/note.txt": "original",
-			})
-			names := []string{"map.json", "code.js", "code.ts", "App.tsx", "note.txt"}
-			files := []string{dir}
-			for _, name := range names {
-				files = append(files, filepath.Join(dir, "assets", name))
-			}
-			build, bundles := splitSources(dir, files)
-			for _, name := range names {
-				beforeBuild, beforeBundles := scan(build), scan(bundles)
-				path := filepath.Join(dir, "assets", name)
-				if err := os.WriteFile(path, []byte("the replacement differs in size from every original"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				wantBundle := tc.bundled && name != "note.txt"
-				if rebuilt, reloaded := scan(build) != beforeBuild, scan(bundles) != beforeBundles; rebuilt == wantBundle || reloaded != wantBundle {
-					t.Errorf("saving %s: Go rebuild = %t, bundle reload = %t; want %t, %t",
-						name, rebuilt, reloaded, !wantBundle, wantBundle)
-				}
-			}
-		})
-	}
-}
-
 func TestDevNewEmbeddedFiles(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
@@ -277,5 +222,53 @@ func TestOpenCommandShowsURLs(t *testing.T) {
 		if name != "xdg-open" || len(args) != 1 {
 			t.Fatalf("Linux opens with %q %q", name, args)
 		}
+	}
+}
+
+func TestDevGraphSnapshotReuse(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":    "module example.com/devcache\n\ngo 1.27\n",
+		"nsgo.yaml": "name: DevCache\nid: dev.example.cache\n",
+		"main.go":   "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"v1\") }\n",
+	})
+	p := &project{Dir: dir}
+	p.Dev.Target = "native"
+	dirs := []string{dir}
+	headers := map[fileStatKey]string{}
+	snap := newDevGraphSnapshot(p, session{}, nil, dirs, nil, nil, headers)
+
+	// Editing a Go function body without changing imports/tags/embeds reuses the snapshot.
+	writeFiles(t, dir, map[string]string{
+		"main.go": "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"v2 — longer body\") }\n",
+	})
+	if !snap.canReuse(p, devOptions{}, session{}, headers) {
+		t.Fatal("function-body edit invalidated dev graph snapshot")
+	}
+
+	// Adding an import invalidates the snapshot.
+	writeFiles(t, dir, map[string]string{
+		"main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() { fmt.Println(os.Args) }\n",
+	})
+	if snap.canReuse(p, devOptions{}, session{}, headers) {
+		t.Fatal("import edit should invalidate dev graph snapshot")
+	}
+	snap = newDevGraphSnapshot(p, session{}, nil, dirs, nil, nil, headers)
+
+	// Adding a //go:embed directive invalidates the snapshot.
+	writeFiles(t, dir, map[string]string{
+		"main.go": "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\n//go:embed nsgo.yaml\nvar cfg string\nfunc main() { fmt.Println(os.Args, cfg) }\n",
+	})
+	if snap.canReuse(p, devOptions{}, session{}, headers) {
+		t.Fatal("go:embed edit should invalidate dev graph snapshot")
+	}
+	snap = newDevGraphSnapshot(p, session{}, nil, dirs, nil, nil, headers)
+
+	// Adding a new file invalidates the snapshot.
+	writeFiles(t, dir, map[string]string{
+		"extra.go": "package main\n",
+	})
+	if snap.canReuse(p, devOptions{}, session{}, headers) {
+		t.Fatal("adding a new Go file should invalidate dev graph snapshot")
 	}
 }

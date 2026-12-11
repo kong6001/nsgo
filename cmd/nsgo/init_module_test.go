@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,7 @@ func TestInitModuleTemplate(t *testing.T) {
 	addTemplateVersion(t, proxy, module, "v1.0.0", map[string][]byte{
 		"nsgo.yaml":            []byte("name: {{printf \"%q\" .Name}}\nid: {{.ID}}\nversion: 0.1.0\n"),
 		"main.go":              []byte("package main\nfunc main() { println({{printf \"%q\" .Slug}}) }\n"),
-		"go.mod.tmpl":          []byte("module {{.Module}}\n\ngo 1.27.4\n"),
+		"go.mod.tmpl":          []byte("module {{.Module}}\n\ngo 1.27.5\n"),
 		"assets/images/sprite": blob,
 	})
 	addTemplateVersion(t, proxy, module, "v1.1.0", map[string][]byte{
@@ -41,7 +42,7 @@ func TestInitModuleTemplate(t *testing.T) {
 	for name, want := range map[string][]byte{
 		"nsgo.yaml":            []byte("name: \"My Game\"\nid: dev.nsgo.mygame\nversion: 0.1.0\n"),
 		"main.go":              []byte("package main\nfunc main() { println(\"my-game\") }\n"),
-		"go.mod":               []byte("module example.com/mygame\n\ngo 1.27.4\n"),
+		"go.mod":               []byte("module example.com/mygame\n\ngo 1.27.5\n"),
 		"assets/images/sprite": blob,
 	} {
 		got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
@@ -83,7 +84,7 @@ func TestInitModuleTemplate(t *testing.T) {
 		t.Errorf("existing main.go = %q, %v; want %q", got, err, existing)
 	}
 	t.Setenv("GOPROXY", "direct")
-	if _, err := downloadInitModule(t.Context(), module+"@v1.2.0"); err == nil || !strings.Contains(err.Error(), "GOPROXY=off") {
+	if _, _, err := downloadInitModule(t.Context(), module+"@v1.2.0"); err == nil || !strings.Contains(err.Error(), "GOPROXY=off") {
 		t.Errorf("proxy disabled: %v", err)
 	}
 }
@@ -96,7 +97,7 @@ func addTemplateVersion(t *testing.T, proxy, module, version string, files map[s
 	}
 	var archive bytes.Buffer
 	zipper := zip.NewWriter(&archive)
-	mod := []byte("module " + module + "\n\ngo 1.27.4\n")
+	mod := []byte("module " + module + "\n\ngo 1.27.5\n")
 	files["../go.mod"] = mod
 	for name, contents := range files {
 		name, rootFile := strings.CutPrefix(name, "../")
@@ -140,7 +141,7 @@ func TestInitModuleTemplateStandardLibraryCollisions(t *testing.T) {
 	addTemplateVersion(t, proxy, module, "v1.0.0", map[string][]byte{
 		"nsgo.yaml":   []byte("name: {{printf \"%q\" .Name}}\nid: {{.ID}}\nversion: 0.1.0\n"),
 		"main.go":     []byte("package main\nfunc main() {}\n"),
-		"go.mod.tmpl": []byte("module {{.Module}}\n\ngo 1.27.4\n"),
+		"go.mod.tmpl": []byte("module {{.Module}}\n\ngo 1.27.5\n"),
 	})
 	server := httptest.NewServer(http.FileServer(http.Dir(proxy)))
 	t.Cleanup(server.Close)
@@ -240,7 +241,7 @@ func TestInitModuleNamedTemplates(t *testing.T) {
 	if err := listInitTemplates(t.Context(), &buf, "go"); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := buf.String(), "go\ntsx\nmixed\n"; got != want {
+	if got, want := buf.String(), strings.Join(slices.Concat(templates, nsgoTemplates), "\n")+"\n"; got != want {
 		t.Errorf("builtin list = %q, want %q", got, want)
 	}
 
@@ -331,19 +332,103 @@ func TestInitGameTemplateName(t *testing.T) {
 	}
 }
 
+func TestExpandTemplate(t *testing.T) {
+	for kind, want := range map[string]string{
+		"server-todolist":               nsgoModule + "@main#server-todolist",
+		"fetch":                         nsgoModule + "@main#fetch",
+		"server-todolist@v0.6.0":        nsgoModule + "@v0.6.0#server-todolist",
+		"server-todolist@":              "server-todolist@",
+		"platformer2d":                  gameTemplates + "platformer2d",
+		"go":                            "go",
+		nsgoModule + "#server-todolist": nsgoModule + "#server-todolist",
+	} {
+		if got, _ := expandTemplate(kind); got != want {
+			t.Errorf("expandTemplate(%q) = %q, want %q", kind, got, want)
+		}
+	}
+	if _, version, name, _ := parseModuleTemplate(nsgoModule + "#server-todolist"); version != "main" || name != "server-todolist" {
+		t.Errorf("NSGo's module without a version is at %q, %q; want this development build's main", version, name)
+	}
+	for tool, want := range map[string]string{"v0.6.0": "v0.6.0", "v0.6.1-0.20261204135856-ff27dd89d257": "v0.6.1-0.20261204135856-ff27dd89d257", "v0.6.1-0.20261204135856-ff27dd89d257+dirty": "main", "": "main"} {
+		if got := nsgoTemplateVersion(tool); got != want {
+			t.Errorf("nsgoTemplateVersion(%q) = %q, want %q", tool, got, want)
+		}
+	}
+}
+
+// TestNSGoTemplatesAreTheModules keeps the names init takes in step with NSGo's template directory.
+func TestNSGoTemplatesAreTheModules(t *testing.T) {
+	names, _, err := moduleTemplateNames(os.DirFS(filepath.Join("..", "..", "template")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := slices.Sorted(slices.Values(names)), slices.Sorted(slices.Values(nsgoTemplates)); !slices.Equal(got, want) {
+		t.Errorf("template/ holds %q; nsgoTemplates names %q", got, want)
+	}
+}
+
+// TestInitNSGoTemplateName writes NSGo's template by name at this nsgo's version, main's for a development build, not the latest release.
+func TestInitNSGoTemplateName(t *testing.T) {
+	proxy := t.TempDir()
+	for _, version := range []string{"v1.0.0", "v1.1.0"} {
+		addTemplateVersion(t, proxy, nsgoModule, version, map[string][]byte{
+			"server-todolist/nsgo.yaml": []byte("name: {{printf \"%q\" .Name}}\nid: {{.ID}}\nversion: 0.1.0\n"),
+			"server-todolist/main.go":   []byte("package main\nfunc main() { println(\"" + version + "\") }\n"),
+			// The tool line init adds, which go mod tidy resolves at a version the user names.
+			"../cmd/nsgo/main.go": []byte("package main\n\nfunc main() {}\n"),
+		})
+	}
+	// main resolves to v1.0.0, older than the latest release, as main's tip does to a pseudo-version.
+	dir := filepath.Join(proxy, filepath.FromSlash(nsgoModule), "@v")
+	if err := os.WriteFile(filepath.Join(dir, "main.info"), []byte(`{"Version":"v1.0.0","Time":"2026-11-19T00:00:00Z"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.FileServer(http.Dir(proxy)))
+	t.Cleanup(server.Close)
+	t.Setenv("GOFLAGS", "-modcacherw")
+	t.Setenv("GOPROXY", server.URL+",direct")
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GONOPROXY", "*")
+	t.Setenv("GOMODCACHE", t.TempDir())
+
+	for kind, want := range map[string]string{"server-todolist": "v1.0.0", "server-todolist@v1.1.0": "v1.1.0", nsgoModule + "#server-todolist": "v1.0.0", nsgoModule + "@latest#server-todolist": "v1.1.0"} {
+		dir := filepath.Join(t.TempDir(), "myapp")
+		if err := initApp(t.Context(), dir, "", "example.com/myapp", kind); err != nil {
+			t.Fatalf("initApp(%q): %v", kind, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "main.go")); err != nil || !strings.Contains(string(got), want) {
+			t.Errorf("initApp(%q) main.go = %q, %v; want %s", kind, got, err, want)
+		}
+	}
+}
+
 func TestExpandGameTemplate(t *testing.T) {
 	for kind, want := range map[string]string{
 		"go":                    "go",
-		"tsx":                   "tsx",
+		"puzzle":                gameTemplates + "puzzle",
 		"platformer2d":          gameTemplates + "platformer2d",
 		"fps3d@v0.3.1":          gameTemplates + "fps3d@v0.3.1",
 		"example.com/templates": "example.com/templates",
 		"Platformer":            "Platformer",
 		"rpg2d#town":            "rpg2d#town",
 		"../escape":             "../escape",
+		"my_game":               "my_game",
+		"2048":                  "2048",
+		"2048@v1.0.0":           "2048@v1.0.0",
 	} {
 		if got, _ := expandGameTemplate(kind); got != want {
 			t.Errorf("expandGameTemplate(%q) = %q, want %q", kind, got, want)
+		}
+	}
+}
+
+// A name NSGo Game's registry cannot hold, such as one with an underscore or a leading digit, is refused as no template before any download.
+func TestInitRefusesNamesNoGameTemplateHas(t *testing.T) {
+	t.Setenv("GOPROXY", "off")
+	for _, kind := range []string{"my_game", "2048"} {
+		err := initApp(t.Context(), filepath.Join(t.TempDir(), "app"), "App", "", kind)
+		if err == nil || !strings.Contains(err.Error(), `no template "`+kind+`"`) || strings.Contains(err.Error(), "download") {
+			t.Errorf("initApp(%q) = %v, want a refusal naming the template without a download", kind, err)
 		}
 	}
 }

@@ -256,3 +256,75 @@ func TestScheduledNotificationsUnavailable(t *testing.T) {
 		t.Errorf("unscheduled platform: can %v, shown %v, pending %+v", scope.Env().CanScheduleNotifications(), shown, app.PendingNotifications)
 	}
 }
+
+func TestNotificationActionsReachTheirHandlers(t *testing.T) {
+	var scope *core.Scope
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	})
+	scope.RequestNotificationPermission(nil)
+	app.Settle()
+	actions := []core.NotificationAction{
+		{ID: "allow", Title: "Allow once"},
+		{ID: "deny", Title: "Deny", Destructive: true},
+		{ID: "reply", Title: "Reply", Reply: true, ReplyPlaceholder: "Message"},
+	}
+	show := func(id string) {
+		if err := scope.ShowNotification(core.Notification{ID: id, Title: "Run a command?", Actions: actions}, nil); err != nil {
+			t.Fatal(err)
+		}
+		app.Settle()
+	}
+	for _, bad := range [][]core.NotificationAction{{{ID: "a"}}, {{Title: "A"}}, {{ID: "a", Title: "A"}, {ID: "a", Title: "B"}}} {
+		if err := scope.ShowNotification(core.Notification{ID: "x", Title: "X", Actions: bad}, nil); !errors.Is(err, core.ErrNotification) {
+			t.Errorf("actions %+v: %v", bad, err)
+		}
+	}
+
+	show("tool:1")
+	if len(app.Notifications) != 1 || !slices.Equal(app.Notifications[0].Actions, actions) {
+		t.Fatalf("notifications %+v", app.Notifications)
+	}
+	// A choice before any handler waits for the first, and never reaches the press handlers.
+	app.ChooseNotificationAction("tool:1", "deny", "")
+	var got []core.NotificationResponse
+	var pressed []string
+	scope.OnNotificationPress(func(id string) { pressed = append(pressed, id) })
+	scope.OnNotificationAction(func(r core.NotificationResponse) { got = append(got, r) })
+	app.Settle()
+	show("tool:2")
+	app.ChooseNotificationAction("tool:2", "reply", "only in ./src")
+	want := []core.NotificationResponse{{NotificationID: "tool:1", ActionID: "deny"}, {NotificationID: "tool:2", ActionID: "reply", Text: "only in ./src"}}
+	if !slices.Equal(got, want) || len(pressed) != 0 || len(app.Notifications) != 0 {
+		t.Errorf("responses %+v, presses %v, notifications %+v", got, pressed, app.Notifications)
+	}
+}
+
+func TestNotificationSoundIsRecordedAndSilentWins(t *testing.T) {
+	var scope *core.Scope
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	})
+	scope.RequestNotificationPermission(nil)
+	app.Settle()
+	approval := core.NotificationSound{File: "sounds/approval.caf", Name: "Notification.Reminder"}
+	for _, n := range []core.Notification{
+		{ID: "approval", Title: "Approval needed", Sound: approval},
+		{ID: "quiet", Title: "Done", Silent: true, Sound: approval},
+	} {
+		if err := scope.ShowNotification(n, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app.Settle()
+	if len(app.Notifications) != 2 || app.Notifications[0].Sound != approval || app.Notifications[1].Sound != (core.NotificationSound{}) {
+		t.Errorf("notifications %+v", app.Notifications)
+	}
+	for _, file := range []string{"../approval.caf", "/sounds/a.caf", `sounds\a.caf`, "sounds/a.caf?x", "."} {
+		if err := scope.ShowNotification(core.Notification{ID: "x", Title: "X", Sound: core.NotificationSound{File: file}}, nil); !errors.Is(err, core.ErrNotification) {
+			t.Errorf("sound file %q: %v", file, err)
+		}
+	}
+}

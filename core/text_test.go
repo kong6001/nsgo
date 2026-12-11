@@ -18,7 +18,7 @@ func TestTextFontScaling(t *testing.T) {
 	h.tree.SetEnvironment(Environment{FontScale: 2})
 	h.commit()
 	for id, want := range map[string]Points{"scaled": 20, "fixed": 10, "capped": 15} {
-		if got := h.find(id).text.style.Font.Size; got != want {
+		if got := h.find(id).text.text.Style.Font.Size; got != want {
 			t.Errorf("%s: font size = %v, want %v", id, got, want)
 		}
 	}
@@ -87,7 +87,7 @@ func TestTextTransformShadowAndDecoration(t *testing.T) {
 	if got, want := tn.text.Shadow, (driver.TextShadow{Color: Color(0x00000055), Offset: Point{X: 1, Y: 2}}); got != want {
 		t.Errorf("shadow = %+v, want %+v", got, want)
 	}
-	if s := tn.style; s.DecorationStyle != DecorationWavy || s.DecorationColor != RGB(0xff0000) {
+	if s := tn.text.Style; s.DecorationStyle != DecorationWavy || s.DecorationColor != RGB(0xff0000) {
 		t.Errorf("decoration = %v %v, want wavy red", s.DecorationStyle, s.DecorationColor)
 	}
 	if tn.text.Ellipsize != EllipsizeTail {
@@ -160,15 +160,15 @@ func TestFontVariantAndDecorationLines(t *testing.T) {
 		}}
 	})
 	h.commit()
-	if s := h.find("inherited").text.style; s.Font.Variant != FontSmallCaps || s.DecorationThickness != 3 ||
+	if s := h.find("inherited").text.text.Style; s.Font.Variant != FontSmallCaps || s.DecorationThickness != 3 ||
 		s.UnderlineOffset != Pt(2) {
 		t.Errorf("inherited: variant %v, thickness %v, offset %v; want small caps, 3, 2", s.Font.Variant,
 			s.DecorationThickness, s.UnderlineOffset)
 	}
-	if v := h.find("own").text.style.Font.Variant; v != FontTabularNums {
+	if v := h.find("own").text.text.Style.Font.Variant; v != FontTabularNums {
 		t.Errorf("own variant = %v, want tabular figures alone", v)
 	}
-	if s := h.find("normal").text.style; s.Font.Variant != 0 || s.UnderlineOffset != Pt(0) {
+	if s := h.find("normal").text.text.Style; s.Font.Variant != 0 || s.UnderlineOffset != Pt(0) {
 		t.Errorf("normal: variant %v, offset %v; want none, and the offset with a line through", s.Font.Variant,
 			s.UnderlineOffset)
 	}
@@ -247,7 +247,7 @@ func TestTextDefaultsToFourteenPoints(t *testing.T) {
 		return Text{Content: "a", TestID: "text"}
 	})
 	h.commit()
-	if got := h.find("text").text.style.Font.Size; got != 14 {
+	if got := h.find("text").text.text.Style.Font.Size; got != 14 {
 		t.Errorf("font size = %v, want 14", got)
 	}
 }
@@ -286,7 +286,9 @@ type fontEngine struct{ registered *bool }
 
 func (e fontEngine) Prepare(t *driver.AttributedText) driver.PreparedText {
 	if *e.registered {
-		t.Style.Font.Size *= 2
+		cp := *t
+		cp.Style.Font.Size *= 2
+		return ApproxTextEngine{}.Prepare(&cp)
 	}
 	return ApproxTextEngine{}.Prepare(t)
 }
@@ -311,5 +313,43 @@ func TestARegisteredFontPreparesTheTextAgain(t *testing.T) {
 	h.commit()
 	if after := h.find("t").frame.Size.Width; after <= before*1.5 {
 		t.Errorf("the text is %v wide after the font registered, %v before: not prepared again", after, before)
+	}
+}
+
+func TestApproxLayoutPoolReuse(t *testing.T) {
+	eng := ApproxTextEngine{}
+	cases := []struct {
+		text      string
+		maxWidth  Points
+		wantLines []string
+	}{
+		{"hello world", Auto, []string{"hello world"}},
+		{"  hello world  ", Auto, []string{"hello world"}},
+		{"hello   world", Auto, []string{"hello world"}},
+		{"one two\nthree four", Auto, []string{"one two", "three four"}},
+		{"aaaa bb cc", 30, []string{"aaaa", "bb cc"}},
+		{"", Auto, []string{""}},
+		{" ", Auto, []string{""}},
+	}
+	for range 3 {
+		for _, tc := range cases {
+			p := eng.Prepare(&driver.AttributedText{
+				Text:  tc.text,
+				Style: driver.TextStyle{Font: Font{Size: 10}},
+			})
+			sz := p.Measure(tc.maxWidth)
+			l := p.Layout(sz).(*ApproxLayout)
+			if !slices.Equal(l.Lines, tc.wantLines) {
+				t.Fatalf("Layout(%q, %v).Lines = %q, want %q", tc.text, tc.maxWidth, l.Lines, tc.wantLines)
+			}
+			if len(l.TextLines()) != len(tc.wantLines) {
+				t.Fatalf("Layout(%q, %v).TextLines() = %d, want %d", tc.text, tc.maxWidth, len(l.TextLines()), len(tc.wantLines))
+			}
+			// Exercise lazy carets before releasing back to the pool.
+			_ = l.HitTest(Point{X: 3, Y: 3})
+			l.Release()
+			l.Release() // idempotent
+			p.Release()
+		}
 	}
 }

@@ -489,6 +489,54 @@ func TestCommandPendingAndError(t *testing.T) {
 	}
 }
 
+func TestCommandSearchFieldTextFuncs(t *testing.T) {
+	var placeholder, searchLabel *core.Signal[string]
+	ran := ""
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		placeholder = core.NewSignal(cx, "Search commands…")
+		searchLabel = core.NewSignal(cx, "Search commands")
+		return base.Command{
+			Label:           "Commands",
+			PlaceholderFunc: placeholder.Get,
+			SearchLabelFunc: searchLabel.Get,
+			AutoFocus:       true,
+			Style:           core.Style{Height: core.Pt(300)},
+			OnSelect:        func(id string) { ran = id },
+			Items: func() []base.CommandItem {
+				return []base.CommandItem{{ID: "a", Label: "Alpha"}, {ID: "g", Label: "Gamma"}}
+			},
+		}
+	})
+	app.Type("role:textbox", "a")
+	app.Key("down")
+	before := app.Find("role:textbox")
+	if before.Input.Placeholder != "Search commands…" || before.Props.Label != "Search commands" {
+		t.Fatalf("initial placeholder=%q label=%q", before.Input.Placeholder, before.Props.Label)
+	}
+	app.Post(func() {
+		placeholder.Set("Search files…")
+		searchLabel.Set("Search files")
+	})
+	app.Settle()
+	after := app.Find("role:textbox")
+	if after.ID != before.ID || !after.Focused || after.Text != "a" || after.Input.Placeholder != "Search files…" || after.Props.Label != "Search files" {
+		t.Fatalf("after update: id=%v/%v focus=%v text=%q placeholder=%q label=%q", after.ID, before.ID, after.Focused, after.Text, after.Input.Placeholder, after.Props.Label)
+	}
+	app.Key("enter")
+	if ran != "g" {
+		t.Fatalf("highlight did not survive update: ran %q, want g", ran)
+	}
+	app.Post(func() {
+		placeholder.Set("")
+		searchLabel.Set("")
+	})
+	app.Settle()
+	fallback := app.Find("role:textbox")
+	if fallback.ID != before.ID || fallback.Input.Placeholder != "" || fallback.Props.Label != "Commands" {
+		t.Fatalf("after clearing funcs: id=%v/%v placeholder=%q label=%q", fallback.ID, before.ID, fallback.Input.Placeholder, fallback.Props.Label)
+	}
+}
+
 func TestCommandInputSource(t *testing.T) {
 	var open *core.Signal[bool]
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
@@ -863,4 +911,106 @@ func TestDisabledPopoverStaysClosed(t *testing.T) {
 	app.Hover("id:pop")
 	app.Advance(700 * time.Millisecond)
 	app.Find("text:Not yet")
+}
+
+// A submenu with a Key is the same submenu when the row holding it renders again: open, it stays open, on a desktop and in a sheet (#3362).
+func TestKeyedSubmenuStaysOpenWhenItsRowRendersAgain(t *testing.T) {
+	for _, sheet := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sheet=%v", sheet), func(t *testing.T) {
+			var label *core.Signal[string]
+			var picked string
+			app := startDesktop(t, func(cx *core.Scope) core.Node {
+				label = core.NewSignalFunc(cx, "Mode", func(string, string) bool { return false })
+				presentation := base.PresentPopup
+				if sheet {
+					presentation = base.PresentSheet
+				}
+				return base.Menu{Trigger: core.Text{Content: "Config"}, Label: "Config", Presentation: presentation, Children: []core.Node{
+					core.Dynamic(func(cx *core.Scope) core.Node {
+						text := label.Get()
+						return base.Submenu{Key: "mode", Label: text, Trigger: core.Text{Content: text}, Children: []core.Node{
+							base.MenuItem{Label: "Plan", OnSelect: func() { picked = "Plan" }, Children: []core.Node{core.Text{Content: "Plan"}}},
+						}}
+					}),
+				}}
+			})
+			app.Press("label:Config")
+			app.Advance(300 * time.Millisecond)
+			app.Press("label:Mode")
+			app.Advance(300 * time.Millisecond)
+			if !app.Exists("label:Plan") {
+				t.Fatal("the submenu did not open")
+			}
+			label.Set("Mode")
+			app.Advance(300 * time.Millisecond)
+			if !app.Exists("label:Plan") {
+				t.Fatal("rendered again with the same text, the submenu closed")
+			}
+			label.Set("Mode: fast")
+			app.Advance(300 * time.Millisecond)
+			if !app.Exists("label:Plan") {
+				t.Fatal("rendered again with new text, the submenu closed")
+			}
+			app.Press("label:Plan")
+			if picked != "Plan" {
+				t.Errorf("picked %q after the row rendered again, want Plan", picked)
+			}
+		})
+	}
+}
+
+// A desktop dropdown (Select, Combobox, DatePicker) goes through its
+// StartingStyle and EndingStyle via popupMotion, and skips both under
+// ReduceMotion.
+func TestDesktopDropdownGoesThroughItsMotion(t *testing.T) {
+	var log []string
+	app := nsgotest.Start(t, func(*core.Scope) core.Node {
+		return base.Select{Items: fruit, Label: "Fruit", Trigger: core.Text{Content: "Trigger"},
+			OnOpen:        func() { log = append(log, "open") },
+			OnClose:       func() { log = append(log, "close") },
+			PopupClass:    "transition-opacity duration-200",
+			StartingStyle: core.Style{Opacity: core.Alpha(0)},
+			EndingStyle:   core.Style{Opacity: core.Alpha(0)}}
+	}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop, OS: core.OSMacOS}), nsgotest.ManualFrames())
+	overlay := func() *nsgotest.View {
+		for v := app.Find("text:Apple"); v != nil; v = v.Parent {
+			if v.Style.Transition.Duration > 0 {
+				return v
+			}
+		}
+		t.Fatal("dropdown overlay with transition not found")
+		return nil
+	}
+	app.Press("label:Fruit")
+	if got := overlay().Style.Opacity; got != 0 {
+		t.Errorf("dropdown starts at opacity %v, want 0", got)
+	}
+	app.Advance(60 * time.Millisecond)
+	if got := overlay().Style.Opacity; got != 1 || !slices.Equal(log, []string{"open"}) {
+		t.Errorf("past first frame: opacity %v, log %q", got, log)
+	}
+	app.Key("escape")
+	if got := overlay().Style.Opacity; got != 0 || len(log) != 1 {
+		t.Errorf("closing: opacity %v, log %q", got, log)
+	}
+	app.Advance(199 * time.Millisecond)
+	if !app.Exists("text:Apple") {
+		t.Fatal("dropdown left before its exit transition ended")
+	}
+	app.Advance(time.Millisecond)
+	if app.Exists("text:Apple") || !slices.Equal(log, []string{"open", "close"}) {
+		t.Errorf("after transition: exists=%v, log=%q", app.Exists("text:Apple"), log)
+	}
+
+	still := nsgotest.Start(t, func(*core.Scope) core.Node {
+		return base.Select{Items: fruit, Label: "Fruit", Trigger: core.Text{Content: "Trigger"},
+			PopupClass:    "transition-opacity duration-200",
+			StartingStyle: core.Style{Opacity: core.Alpha(0)},
+			EndingStyle:   core.Style{Opacity: core.Alpha(0)}}
+	}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop, OS: core.OSMacOS, ReduceMotion: true}))
+	still.Press("label:Fruit")
+	still.Key("escape")
+	if still.Exists("text:Apple") {
+		t.Error("dropdown stayed mounted under ReduceMotion")
+	}
 }

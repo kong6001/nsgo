@@ -24,7 +24,8 @@ func startReturnControl(t *testing.T, multiline bool, when core.KeyWhen) (*nsgot
 	e := new(returnEvents)
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		cx.OnKeyWith("enter", core.KeyOptions{When: when, Repeat: true}, func() { e.bound.Add(1) })
-		return core.Input{TestID: "return", Multiline: multiline,
+		// The keyboard's own capitalization of the typed text follows the simulator's Auto-Capitalization setting, which these checks are not about.
+		return core.Input{TestID: "return", Multiline: multiline, AutoCapitalize: core.AutoCapitalizeNone,
 			Style:    core.Style{Width: core.Pt(240), Height: core.Pt(100)},
 			OnSubmit: func(string) { e.submits.Add(1) }, OnBlur: func() { e.blurs.Add(1) }}
 	})
@@ -35,7 +36,7 @@ func startReturnControl(t *testing.T, multiline bool, when core.KeyWhen) (*nsgot
 // Native state is read on UIKit's main thread, independently of the test model.
 func returnInput() *input {
 	for _, v := range runner.views {
-		if v != nil && v.input != nil && v.props.TestID == "return" {
+		if v != nil && v.input != nil && v.viewProps().TestID == "return" {
 			return v.input
 		}
 	}

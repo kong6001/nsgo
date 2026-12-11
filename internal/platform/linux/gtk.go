@@ -122,6 +122,7 @@ var (
 	gGetMonotonicTime     func() int64
 	gSourceRemove         func(uint32)
 	gIdleAdd              func(uintptr, uintptr) uint32
+	gIdleAddFull          func(int32, uintptr, uintptr, uintptr) uint32
 	gFree                 func(uintptr)
 	gErrorFree            func(uintptr)
 	gSetPrgname           func(*byte)
@@ -274,8 +275,10 @@ var (
 
 	gdkDisplayGetMonitorAtSurface func(uintptr, uintptr) uintptr
 	gdkMonitorGetRefreshRate      func(uintptr) int32
-	// Optional GDK functions, nil where GTK lacks them: the fractional monitor scale (GTK 4.14), and the work area GTK 4 has only for X11 monitors, where GTK was built with X11.
+	// Optional GDK functions, nil where GTK lacks them: the fractional monitor scale (GTK 4.14), the X11 and Wayland display types, and the work area GTK 4 has only for X11 monitors, where GTK was built with X11.
 	gdkMonitorGetScale       func(uintptr) float64
+	gdkX11DisplayType        func() uintptr
+	gdkWaylandDisplayType    func() uintptr
 	gdkX11MonitorGetType     func() uintptr
 	gdkX11MonitorGetWorkarea func(uintptr, *gdkMonitorRectangle)
 
@@ -471,6 +474,10 @@ func registerWindow(w *window) uintptr {
 
 // windowOf returns the window a handler's data names, or nil.
 func windowOf(data uintptr) *window {
+	// An overlay's popup's input is its window's (overlaypopup.go).
+	if p := overlayPopups[data]; p != nil {
+		return p.w
+	}
 	v, ok := windowHandles.Load(data)
 	if !ok {
 		return nil
@@ -530,6 +537,7 @@ func bind() {
 	bindSyscall(&gGetMonotonicTime, glibLib, "g_get_monotonic_time")
 	purego.RegisterLibFunc(&gSourceRemove, glibLib, "g_source_remove")
 	purego.RegisterLibFunc(&gIdleAdd, glibLib, "g_idle_add")
+	purego.RegisterLibFunc(&gIdleAddFull, glibLib, "g_idle_add_full")
 	purego.RegisterLibFunc(&gErrorFree, glibLib, "g_error_free")
 	purego.RegisterLibFunc(&gSetPrgname, glibLib, "g_set_prgname")
 	purego.RegisterLibFunc(&gStrfreev, glibLib, "g_strfreev")
@@ -678,6 +686,12 @@ func bind() {
 	purego.RegisterLibFunc(&gdkMonitorGetConnector, gtkLib, "gdk_monitor_get_connector")
 	if _, err := purego.Dlsym(gtkLib, "gdk_monitor_get_scale"); err == nil {
 		purego.RegisterLibFunc(&gdkMonitorGetScale, gtkLib, "gdk_monitor_get_scale")
+	}
+	if _, err := purego.Dlsym(gtkLib, "gdk_x11_display_get_type"); err == nil {
+		purego.RegisterLibFunc(&gdkX11DisplayType, gtkLib, "gdk_x11_display_get_type")
+	}
+	if _, err := purego.Dlsym(gtkLib, "gdk_wayland_display_get_type"); err == nil {
+		purego.RegisterLibFunc(&gdkWaylandDisplayType, gtkLib, "gdk_wayland_display_get_type")
 	}
 	if _, err := purego.Dlsym(gtkLib, "gdk_x11_monitor_get_workarea"); err == nil {
 		if _, err := purego.Dlsym(gtkLib, "gdk_x11_monitor_get_type"); err == nil {

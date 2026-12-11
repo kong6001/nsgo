@@ -75,6 +75,14 @@ func SetCacheLimit(maxBytes int64) {
 	mu.Unlock()
 }
 
+// Trim evicts every unkept entry from the in-memory encoded image cache
+// without changing the configured byte budget.
+func Trim() {
+	mu.Lock()
+	cache.trim()
+	mu.Unlock()
+}
+
 // CacheLimit returns the current in-memory encoded image byte budget.
 func CacheLimit() int64 {
 	mu.Lock()
@@ -309,8 +317,8 @@ func resolveCheckedRedirect(baseRaw, loc string) (string, error) {
 func Info(it *driver.MountItem, size func(data []byte) (driver.Size, error)) driver.Event {
 	ev := driver.Event{Kind: driver.EventImageInfo, Count: it.Count}
 	var src driver.ImageSource
-	if it.Image != nil {
-		src = it.Image.Source
+	if it.Image() != nil {
+		src = it.Image().Source
 	}
 	data, err := Load(context.Background(), src, nil)
 	if err == nil {
@@ -638,6 +646,21 @@ func (c *lru) releaseOwner(owner any) {
 
 func (c *lru) evict() {
 	for e := c.order.Back(); e != nil && (c.unkeptBytes > c.limit || c.limit == 0); {
+		prev := e.Prev()
+		ent := e.Value.(*entry)
+		if c.kept[ent.key] == 0 {
+			n := int64(len(ent.data))
+			c.order.Remove(e)
+			delete(c.items, ent.key)
+			c.totalBytes -= n
+			c.unkeptBytes -= n
+		}
+		e = prev
+	}
+}
+
+func (c *lru) trim() {
+	for e := c.order.Back(); e != nil; {
 		prev := e.Prev()
 		ent := e.Value.(*entry)
 		if c.kept[ent.key] == 0 {

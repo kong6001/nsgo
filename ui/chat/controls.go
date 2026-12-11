@@ -290,13 +290,11 @@ func (p Picker) Render(cx *core.Scope) core.Node {
 		PopupStyleFunc: chatPopup(cx), Children: body}
 }
 
-// chatPopup is what a chat control's popover is drawn on: glass under the
-// page's color. It clips nothing, as a clip would take its shadow.
+// chatPopup is what a chat control's popover is drawn on: ui's menu
+// surface. It clips nothing, as a clip would take its shadow.
 func chatPopup(cx *core.Scope) func() core.Style {
 	return func() core.Style {
-		colors := tonesOf(cx)
-		menu := ui.FinOf(cx).Menu()
-		return chatGlass(ui.Alpha(colors.Background(), 0.92)).Merge(core.Style{CornerRadius: ui.RadiusCard, BorderWidth: 1, BorderColor: chatGlassEdge(cx, menu.Border), Shadows: menu.Shadows, Color: colors.Text()})
+		return ui.FinOf(cx).Menu().Over(core.Style{CornerRadius: ui.RadiusCard, BorderWidth: 1, Color: tonesOf(cx).Text()})
 	}
 }
 
@@ -613,7 +611,7 @@ func (q QuotaSummary) Render(cx *core.Scope) core.Node {
 		}
 		return append(core.Group(nodes), chatPaced(cx, row.Pace, chatBar(cx, func() float64 { return row.Fraction }, colors.Accent, core.Style{Width: core.Pt(48), Height: core.Pt(4), CornerRadius: 2})))
 	})
-	var panel []core.Node
+	panel := make([]core.Node, 0, len(q.Quotas))
 	for _, quota := range q.Quotas {
 		panel = append(panel, quota)
 	}
@@ -694,7 +692,7 @@ func (r ResultSummary) Render(cx *core.Scope) core.Node {
 			if expanded.Get() {
 				limit = 100
 			}
-			var rows core.Group
+			rows := make(core.Group, 0, min(len(r.Items), limit))
 			for _, i := range r.Items[:min(len(r.Items), limit)] {
 				rows = append(rows, row(i))
 			}

@@ -230,7 +230,7 @@ func TestStickyViewsPinInTheirScrollView(t *testing.T) {
 	var cells []driver.StickyCell
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemStickyCells && it.ID == h.find("scroll").id {
-			cells = it.Sticky
+			cells = it.Sticky()
 		}
 	}
 	// It starts at 130, sticks 10 below the top, and travels until its
@@ -260,12 +260,12 @@ func TestTextInheritsWrappingSelectionAndLineHeights(t *testing.T) {
 	if long.frame.Size.Height > 20 {
 		t.Errorf("unwrapped text is %v tall", long.frame.Size.Height)
 	}
-	if off.props.Selectable != SelectableOff || off.text.style.LineHeight != 40 {
-		t.Errorf("off: selectable %v, line height %v (twice its own font)", off.props.Selectable, off.text.style.LineHeight)
+	if off.props.Selectable != SelectableOff || off.text.text.Style.LineHeight != 40 {
+		t.Errorf("off: selectable %v, line height %v (twice its own font)", off.props.Selectable, off.text.text.Style.LineHeight)
 	}
 	// Em resolves where it is set: 1.5 of 20, whatever the text's font.
-	if em.text.style.LineHeight != 30 || em.text.noWrap {
-		t.Errorf("em: line height %v, no wrap %v", em.text.style.LineHeight, em.text.noWrap)
+	if em.text.text.Style.LineHeight != 30 || em.text.noWrap {
+		t.Errorf("em: line height %v, no wrap %v", em.text.text.Style.LineHeight, em.text.noWrap)
 	}
 }
 
@@ -308,10 +308,10 @@ func TestDirectionsOverrideBySubtree(t *testing.T) {
 	if f := frames(b)[h.find("first").id]; f.Origin.X != 180 {
 		t.Errorf("first child of a right-to-left row at %v, want the right edge", f.Origin.X)
 	}
-	if !h.find("inherit").text.style.RTL || h.find("ltr").text.style.RTL {
+	if !h.find("inherit").text.text.Style.RTL || h.find("ltr").text.text.Style.RTL {
 		t.Error("text direction does not follow the layout's")
 	}
-	if !h.find("auto").text.style.RTL {
+	if !h.find("auto").text.text.Style.RTL {
 		t.Error("auto direction ignores the first strong character")
 	}
 }
@@ -393,5 +393,42 @@ func TestGlassInteractiveMergeAndCommit(t *testing.T) {
 	glass.Set(GlassNone)
 	if vs := viewStyles(h.commit())[id]; vs == nil || vs.Glass != driver.GlassNone || vs.GlassInteractive {
 		t.Fatalf("after GlassNone: viewStyle = %+v, want GlassNone + !GlassInteractive", vs)
+	}
+}
+
+func TestBackdropMaterialStyleMergeAndCommit(t *testing.T) {
+	base := Style{BackdropMaterial: BackdropRegular, BackdropFilters: []Filter{Blur(24)}}
+	kept := base.Merge(Style{CornerRadius: 10})
+	if kept.BackdropMaterial != BackdropRegular || kept.CornerRadius != 10 {
+		t.Fatalf("kept = %+v, want BackdropRegular preserved", kept)
+	}
+	if vs := kept.viewStyle(Size{Width: 120, Height: 80}, 0, false); vs.Material != driver.BackdropRegular {
+		t.Fatalf("viewStyle Material = %v, want BackdropRegular", vs.Material)
+	}
+
+	var mat *Signal[BackdropMaterial]
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		mat = NewSignal(cx, BackdropRegular)
+		return View{Children: []Node{
+			Overlay{TestID: "popup", StyleFunc: func() Style {
+				return Style{Width: Pt(120), Height: Pt(80), BackdropFilters: []Filter{Blur(24)}, BackdropMaterial: mat.Get()}
+			}},
+			View{TestID: "ios-fallback", IOS: IOSViewProps{BackdropMaterial: BackdropThin},
+				Style: Style{Width: Pt(80), Height: Pt(40), BackdropFilters: []Filter{Blur(12)}}},
+		}}
+	})
+	b := h.commit()
+	popupID := h.find("popup").id
+	iosID := h.find("ios-fallback").id
+	if vs := viewStyles(b)[popupID]; vs == nil || vs.Material != driver.BackdropRegular {
+		t.Fatalf("overlay Material = %+v, want BackdropRegular", vs)
+	}
+	if vs := viewStyles(b)[iosID]; vs == nil || vs.Material != driver.BackdropThin {
+		t.Fatalf("IOS fallback Material = %+v, want BackdropThin", vs)
+	}
+	// Changing Style.BackdropMaterial emits an updated ItemViewStyle.
+	mat.Set(BackdropUltraThin)
+	if vs := viewStyles(h.commit())[popupID]; vs == nil || vs.Material != driver.BackdropUltraThin {
+		t.Fatalf("cleared Material = %+v, want BackdropUltraThin", vs)
 	}
 }

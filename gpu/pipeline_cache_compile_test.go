@@ -44,11 +44,20 @@ fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
 	if err != nil {
 		t.Fatalf("TranslateShaderModule(render) error: %v", err)
 	}
-	if ps.MSL == "" || ps.HLSLVertex == "" || ps.HLSLPixel == "" ||
-		ps.GLSLVertex == "" || ps.GLSLFragment == "" ||
-		ps.GLESVertex == "" || ps.GLESFragment == "" || ps.WGSL == "" {
-		t.Fatalf("missing expected translated sources: %+v", ps)
+	checkSource := func(name string, enabled bool, have bool) {
+		t.Helper()
+		if enabled && !have {
+			t.Errorf("%s: missing expected translated source", name)
+		}
+		if !enabled && have {
+			t.Errorf("%s: unexpectedly produced source when backend is not linked", name)
+		}
 	}
+	checkSource("MSL", pipelineMSLEnabled, ps.MSL != "")
+	checkSource("HLSL", pipelineHLSLEnabled, ps.HLSLVertex != "" && ps.HLSLPixel != "")
+	checkSource("GLSL", pipelineGLSLEnabled, ps.GLSLVertex != "" && ps.GLSLFragment != "")
+	checkSource("GLES", pipelineGLESEnabled, ps.GLESVertex != "" && ps.GLESFragment != "")
+	checkSource("WGSL", pipelineWGSLEnabled, ps.WGSL != "")
 	if ps.MSLError != nil || ps.HLSLError != nil || ps.GLSLError != nil || ps.GLESError != nil || ps.WGSLError != nil {
 		t.Fatalf("unexpected backend errors: %+v", ps)
 	}
@@ -76,19 +85,23 @@ fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
 }
 `)
 	sPS, err := TranslateShaderModule(storageMod)
-	if err == nil {
-		t.Fatal("TranslateShaderModule(storage) = nil, want GLSL/GLES errors")
+	if pipelineGLSLEnabled || pipelineGLESEnabled {
+		if err == nil {
+			t.Fatal("TranslateShaderModule(storage) = nil, want GLSL/GLES errors")
+		}
+	} else if err != nil {
+		t.Fatalf("TranslateShaderModule(storage) unexpected error: %v", err)
 	}
-	if sPS.MSL == "" || sPS.HLSLVertex == "" || sPS.HLSLPixel == "" || sPS.WGSL == "" {
-		t.Errorf("expected MSL, HLSL, WGSL sources, got %+v", sPS)
-	}
+	checkSource("storage MSL", pipelineMSLEnabled, sPS.MSL != "")
+	checkSource("storage HLSL", pipelineHLSLEnabled, sPS.HLSLVertex != "" && sPS.HLSLPixel != "")
+	checkSource("storage WGSL", pipelineWGSLEnabled, sPS.WGSL != "")
 	if sPS.MSLError != nil || sPS.HLSLError != nil || sPS.WGSLError != nil {
 		t.Errorf("unexpected errors on MSL/HLSL/WGSL: msl=%v hlsl=%v wgsl=%v", sPS.MSLError, sPS.HLSLError, sPS.WGSLError)
 	}
-	if sPS.GLSLError == nil || !strings.Contains(sPS.GLSLError.Error(), "GLSL") {
+	if pipelineGLSLEnabled && (sPS.GLSLError == nil || !strings.Contains(sPS.GLSLError.Error(), "GLSL")) {
 		t.Errorf("expected GLSLError naming GLSL, got %v", sPS.GLSLError)
 	}
-	if sPS.GLESError == nil || !strings.Contains(sPS.GLESError.Error(), "GLES") {
+	if pipelineGLESEnabled && (sPS.GLESError == nil || !strings.Contains(sPS.GLESError.Error(), "GLES")) {
 		t.Errorf("expected GLESError naming GLES, got %v", sPS.GLESError)
 	}
 
@@ -106,9 +119,11 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	if err != nil {
 		t.Fatalf("TranslateShaderModule(kage) error: %v", err)
 	}
-	if kPS.MSL == "" || kPS.HLSLPixel == "" || kPS.GLSLFragment == "" || kPS.GLESFragment == "" || kPS.WGSL == "" {
-		t.Errorf("expected all fragment backends for Kage module, got %+v", kPS)
-	}
+	checkSource("kage MSL", pipelineMSLEnabled, kPS.MSL != "")
+	checkSource("kage HLSL", pipelineHLSLEnabled, kPS.HLSLPixel != "")
+	checkSource("kage GLSL", pipelineGLSLEnabled, kPS.GLSLFragment != "")
+	checkSource("kage GLES", pipelineGLESEnabled, kPS.GLESFragment != "")
+	checkSource("kage WGSL", pipelineWGSLEnabled, kPS.WGSL != "")
 
 	// compilePipelineArtifacts still succeeds when at least one backend compiles,
 	// and returns an error instead of empty artifacts when every backend fails.
@@ -116,11 +131,15 @@ func Fragment(dst vec4, pos vec2) vec4 {
 		Vertex:   driver.GPUShaderStage{IR: storageMod.ir},
 		Fragment: driver.GPUShaderStage{IR: storageMod.ir},
 	})
-	if err != nil {
-		t.Fatalf("compilePipelineArtifacts(storage) unexpected error: %v", err)
-	}
-	if art.MSLSource == "" || art.HLSLVertexSource == "" || art.WGSLSource == "" {
-		t.Errorf("expected partial artifacts for storage shader, got %+v", art)
+	if pipelineMSLEnabled || pipelineHLSLEnabled || pipelineWGSLEnabled {
+		if err != nil {
+			t.Fatalf("compilePipelineArtifacts(storage) unexpected error: %v", err)
+		}
+		checkSource("artifact MSL", pipelineMSLEnabled, art.MSLSource != "")
+		checkSource("artifact HLSL", pipelineHLSLEnabled, art.HLSLVertexSource != "")
+		checkSource("artifact WGSL", pipelineWGSLEnabled, art.WGSLSource != "")
+	} else if err == nil {
+		t.Fatal("compilePipelineArtifacts(storage) = nil when only GLSL/GLES backends are linked, want error")
 	}
 
 	if _, err := compilePipelineArtifacts(driver.GPUPipelineDesc{
@@ -130,7 +149,7 @@ func Fragment(dst vec4, pos vec2) vec4 {
 		t.Fatal("compilePipelineArtifacts(empty IR) = nil, want error")
 	}
 
-	// Panic recovery in pipeline translation turns translator panics into errors naming every failing backend.
+	// Panic recovery in pipeline translation turns translator panics into errors naming every enabled backend.
 	panicIR := &shaderir.Program{
 		Bindings: []shaderir.Binding{{
 			Kind: shaderir.BindingUniformBuffer,
@@ -139,35 +158,50 @@ func Fragment(dst vec4, pos vec2) vec4 {
 		VertexFunc: shaderir.VertexFunc{Block: &shaderir.Block{}},
 	}
 	_, pPS := translatePipelineIR(panicIR)
-	for name, bErr := range map[string]error{
-		"MSL":  pPS.MSLError,
-		"HLSL": pPS.HLSLError,
-		"GLSL": pPS.GLSLError,
-		"GLES": pPS.GLESError,
-		"WGSL": pPS.WGSLError,
+	for _, entry := range []struct {
+		name    string
+		enabled bool
+		err     error
+	}{
+		{"MSL", pipelineMSLEnabled, pPS.MSLError},
+		{"HLSL", pipelineHLSLEnabled, pPS.HLSLError},
+		{"GLSL", pipelineGLSLEnabled, pPS.GLSLError},
+		{"GLES", pipelineGLESEnabled, pPS.GLESError},
+		{"WGSL", pipelineWGSLEnabled, pPS.WGSLError},
 	} {
-		if bErr == nil || !strings.Contains(bErr.Error(), name) || !strings.Contains(bErr.Error(), "panic:") {
-			t.Errorf("%s panic error = %v, want recovered panic naming %s", name, bErr, name)
+		if entry.enabled {
+			if entry.err == nil || !strings.Contains(entry.err.Error(), entry.name) || !strings.Contains(entry.err.Error(), "panic:") {
+				t.Errorf("%s panic error = %v, want recovered panic naming %s", entry.name, entry.err, entry.name)
+			}
+		} else if entry.err != nil {
+			t.Errorf("%s disabled backend returned unexpected error %v", entry.name, entry.err)
 		}
 	}
 }
 
-func TestCreatePipelineAsyncReportsTranslationFailure(t *testing.T) {
-	sr := NewSoftwareRenderer(8, 8, FormatUndefined)
-	dev := sr.Device()
-	cache, err := NewPipelineCache(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewPipelineCache: %v", err)
-	}
-	dev.SetPipelineCache(cache)
-
-	bad := &ShaderModule{ir: &shaderir.Program{
+// untranslatableModule returns a module that every shader translator rejects.
+func untranslatableModule() *ShaderModule {
+	return &ShaderModule{ir: &shaderir.Program{
 		Bindings: []shaderir.Binding{{
 			Kind: shaderir.BindingUniformBuffer,
 			Type: shaderir.Type{Main: shaderir.Array},
 		}},
 		VertexFunc: shaderir.VertexFunc{Block: &shaderir.Block{}},
 	}}
+}
+
+func TestCreatePipelineAsyncReportsTranslationFailure(t *testing.T) {
+	sr := NewSoftwareRenderer(8, 8, FormatUndefined)
+	dev := sr.Device()
+	// Stand in for a device that runs the native sources the cache holds.
+	dev.adapter.API = APIMetal
+	cache, err := NewPipelineCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewPipelineCache: %v", err)
+	}
+	dev.SetPipelineCache(cache)
+
+	bad := untranslatableModule()
 	var callbackErr error
 	p := dev.CreatePipelineAsync(nil, PipelineDesc{
 		Vertex:  ShaderStage{Module: bad},
@@ -187,5 +221,30 @@ func TestCreatePipelineAsyncReportsTranslationFailure(t *testing.T) {
 	}
 	if err := p.Err(); err == nil || !errors.Is(err, ErrShaderCompile) {
 		t.Fatalf("Pipeline.Err() = %v, want ErrShaderCompile", err)
+	}
+}
+
+// The software device runs the IR itself, so a pipeline no linked translator accepts is created without artifacts instead of failing, as storage-buffer shaders were in Linux builds that link only GLSL 3.30 and ES 3.00 (#3686).
+func TestSoftwareDeviceCreatesPipelineNoTranslatorAccepts(t *testing.T) {
+	sr := NewSoftwareRenderer(8, 8, FormatUndefined)
+	dev := sr.Device()
+	cache := NewMemoryPipelineCache()
+	dev.SetPipelineCache(cache)
+	desc := PipelineDesc{
+		Vertex:  ShaderStage{Module: untranslatableModule()},
+		Targets: []ColorTargetState{{Format: dev.SurfaceFormat()}},
+	}
+
+	if _, err := dev.CreatePipeline(nil, desc); err != nil {
+		t.Fatalf("CreatePipeline: %v", err)
+	}
+	var asyncErr error
+	p := dev.CreatePipelineAsync(nil, desc, func(_ *Pipeline, err error) { asyncErr = err })
+	<-p.Done()
+	if asyncErr != nil || !p.Ready() {
+		t.Fatalf("CreatePipelineAsync: err = %v, ready = %t", asyncErr, p.Ready())
+	}
+	if st := cache.CacheStats(); st.Entries != 0 || st.Compilations != 0 {
+		t.Fatalf("cache stored artifacts no translator produced: %+v", st)
 	}
 }

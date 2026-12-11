@@ -275,14 +275,14 @@ func TestGPUFrameBinaryEncodingRoundTrip(t *testing.T) {
 			{Kind: driver.GPUOpDestroyBuffer, ID: 10},
 		},
 		Copies: []driver.GPUCopyOp{
-			{Kind: driver.GPUCopyBufferToBuffer, SrcID: 10, DstID: 11, SrcOffset: 4, DstOffset: 8, Size: 32},
+			{Kind: driver.GPUCopyBufferToBuffer, PassIndex: 0, SrcID: 10, DstID: 11, SrcOffset: 4, DstOffset: 8, Size: 32},
 			{
-				Kind: driver.GPUCopyBufferToTexture, SrcID: 10, DstID: 20, Width: 8, Height: 4, Layers: 1,
+				Kind: driver.GPUCopyBufferToTexture, PassIndex: 1, SrcID: 10, DstID: 20, Width: 8, Height: 4, Layers: 1,
 				SrcLayout: driver.GPUDataLayout{Offset: 16, BytesPerRow: 32, RowsPerImage: 4},
 				DstTex:    driver.GPUTextureCopy{MipLevel: 0, ArrayLayer: 0, OriginX: 1, OriginY: 2},
 			},
 			{
-				Kind: driver.GPUCopyTextureToTexture, SrcID: 20, DstID: 21, Width: 16, Height: 16, Layers: 1,
+				Kind: driver.GPUCopyTextureToTexture, PassIndex: 2, SrcID: 20, DstID: 21, Width: 16, Height: 16, Layers: 1,
 				SrcTex: driver.GPUTextureCopy{MipLevel: 0, ArrayLayer: 0, OriginX: 0, OriginY: 0},
 				DstTex: driver.GPUTextureCopy{MipLevel: 1, ArrayLayer: 0, OriginX: 4, OriginY: 4},
 			},
@@ -316,6 +316,8 @@ func TestGPUFrameBinaryEncodingRoundTrip(t *testing.T) {
 				{Kind: driver.GPUCmdDrawIndexed, U0: 12, U1: 0, I0: -1},
 				{Kind: driver.GPUCmdDrawInstanced, U0: 3, U1: 4, U2: 0, U3: 2},
 				{Kind: driver.GPUCmdDrawIndexedInstanced, U0: 36, U1: 8, U2: 0, U3: 1, I0: 4},
+				{Kind: driver.GPUCmdDrawIndirect, ID: 12, Offset: 16},
+				{Kind: driver.GPUCmdDrawIndexedIndirect, ID: 13, Offset: 32},
 			},
 		}},
 	}
@@ -459,13 +461,13 @@ func TestGPUFrameBinaryEncodingRoundTrip(t *testing.T) {
 	if copyCount := r.u32(); copyCount != 3 {
 		t.Fatalf("copyCount=%d want 3", copyCount)
 	}
-	if k, s, d, so, do, sz := r.byte(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(); k != byte(driver.GPUCopyBufferToBuffer) || s != 10 || d != 11 || so != 4 || do != 8 || sz != 32 {
+	if k, pi, s, d, so, do, sz := r.byte(), r.u32(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(); k != byte(driver.GPUCopyBufferToBuffer) || pi != 0 || s != 10 || d != 11 || so != 4 || do != 8 || sz != 32 {
 		t.Fatalf("copy 0 mismatch")
 	}
-	if k, s, d, off, bpr, rpi, mip, layer, ox, oy, cw, ch, cl := r.byte(), r.u64(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(); k != byte(driver.GPUCopyBufferToTexture) || s != 10 || d != 20 || off != 16 || bpr != 32 || rpi != 4 || mip != 0 || layer != 0 || ox != 1 || oy != 2 || cw != 8 || ch != 4 || cl != 1 {
+	if k, pi, s, d, off, bpr, rpi, mip, layer, ox, oy, cw, ch, cl := r.byte(), r.u32(), r.u64(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(); k != byte(driver.GPUCopyBufferToTexture) || pi != 1 || s != 10 || d != 20 || off != 16 || bpr != 32 || rpi != 4 || mip != 0 || layer != 0 || ox != 1 || oy != 2 || cw != 8 || ch != 4 || cl != 1 {
 		t.Fatalf("copy 1 mismatch")
 	}
-	if k, s, d, sm, sl, sx, sy, dm, dl, dx, dy, cw, ch, cl := r.byte(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(); k != byte(driver.GPUCopyTextureToTexture) || s != 20 || d != 21 || sm != 0 || sl != 0 || sx != 0 || sy != 0 || dm != 1 || dl != 0 || dx != 4 || dy != 4 || cw != 16 || ch != 16 || cl != 1 {
+	if k, pi, s, d, sm, sl, sx, sy, dm, dl, dx, dy, cw, ch, cl := r.byte(), r.u32(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32(); k != byte(driver.GPUCopyTextureToTexture) || pi != 2 || s != 20 || d != 21 || sm != 0 || sl != 0 || sx != 0 || sy != 0 || dm != 1 || dl != 0 || dx != 4 || dy != 4 || cw != 16 || ch != 16 || cl != 1 {
 		t.Fatalf("copy 2 mismatch")
 	}
 
@@ -485,10 +487,10 @@ func TestGPUFrameBinaryEncodingRoundTrip(t *testing.T) {
 	if tex, dl, ds, cd, sl, ss, cs := r.u64(), r.byte(), r.byte(), r.float(), r.byte(), r.byte(), r.u32(); tex != 0 || dl != byte(driver.GPULoadClear) || ds != byte(driver.GPUStoreDiscard) || cd != 1.0 || sl != byte(driver.GPULoadLoad) || ss != byte(driver.GPUStoreDiscard) || cs != 0 {
 		t.Fatalf("depth attachment mismatch")
 	}
-	if cmdCount := r.u32(); cmdCount != 12 {
-		t.Fatalf("cmdCount=%d want 12", cmdCount)
+	if cmdCount := r.u32(); cmdCount != 14 {
+		t.Fatalf("cmdCount=%d want 14", cmdCount)
 	}
-	// Verify all 12 commands consume exact bytes.
+	// Verify all 14 commands consume exact bytes.
 	if k, f0, f1, f2, f3, f4, f5 := r.byte(), r.float(), r.float(), r.float(), r.float(), r.float(), r.float(); k != byte(driver.GPUCmdSetViewport) || f0 != 0 || f1 != 0 || f2 != 320 || f3 != 240 || f4 != 0 || f5 != 1 {
 		t.Fatalf("cmd 0 viewport mismatch")
 	}
@@ -524,6 +526,12 @@ func TestGPUFrameBinaryEncodingRoundTrip(t *testing.T) {
 	}
 	if k, u0, u1, u2, u3, i0 := r.byte(), r.u32(), r.u32(), r.u32(), r.u32(), int32(r.u32()); k != byte(driver.GPUCmdDrawIndexedInstanced) || u0 != 36 || u1 != 8 || u2 != 0 || u3 != 1 || i0 != 4 {
 		t.Fatalf("cmd 11 draw indexed instanced mismatch")
+	}
+	if k, id, off := r.byte(), r.u64(), r.u64(); k != byte(driver.GPUCmdDrawIndirect) || id != 12 || off != 16 {
+		t.Fatalf("cmd 12 draw indirect mismatch: k=%d id=%d off=%d", k, id, off)
+	}
+	if k, id, off := r.byte(), r.u64(), r.u64(); k != byte(driver.GPUCmdDrawIndexedIndirect) || id != 13 || off != 32 {
+		t.Fatalf("cmd 13 draw indexed indirect mismatch: k=%d id=%d off=%d", k, id, off)
 	}
 	if len(r.buf) != 0 {
 		t.Fatalf("%d trailing bytes left in GPUFrame payload", len(r.buf))
@@ -697,8 +705,18 @@ func TestGPUEventDecoding(t *testing.T) {
 			ge.SurfaceFormat != driver.GPUFormatRGBA8Unorm || ge.Limits.MaxTextureDimension2D != 8192 ||
 			ge.Limits.MaxTextureDimension3D != 2048 ||
 			ge.Limits.MaxUniformBufferSize != 65536 || ge.Limits.MinUniformBufferAlignment != 256 ||
-			ge.Features.StorageBuffers || ge.Features.Compute || !ge.Features.MSAA4x || !ge.Features.Depth32Float || !ge.Features.Anisotropy || !ge.Features.Texture3D {
+			ge.Features.StorageBuffers || ge.Features.Compute || !ge.Features.MSAA4x || !ge.Features.Depth32Float || !ge.Features.Anisotropy || !ge.Features.Texture3D ||
+			ge.Adapter != (driver.GPUAdapterInfo{API: driver.GPUAPIOpenGLES}) {
 			t.Fatalf("DeviceReady payload mismatch: %+v", ge)
+		}
+
+		// With trailing GL_VENDOR and GL_RENDERER adapter identity.
+		w.str("Qualcomm")
+		w.str("Adreno (TM) 740")
+		_, evWithAdapter := readGPUEvent(&reader{buf: w.buf})
+		geWithAdapter := evWithAdapter.Data.(*driver.GPUEvent)
+		if want := (driver.GPUAdapterInfo{API: driver.GPUAPIOpenGLES, Vendor: "Qualcomm", Description: "Adreno (TM) 740"}); geWithAdapter.Adapter != want {
+			t.Fatalf("DeviceReady Adapter = %+v, want %+v", geWithAdapter.Adapter, want)
 		}
 	}
 
@@ -768,6 +786,97 @@ func TestGPUEventDecoding(t *testing.T) {
 			t.Fatalf("Readback mismatch: %+v", ge)
 		}
 	}
+
+	// 6. TextureSource success and error
+	{
+		var w writer
+		w.u32(0)
+		w.u32(9)
+		w.byte(byte(driver.GPUEventTextureSource))
+		w.u32(3)
+		w.u64(77)
+		w.u64(12)
+		w.u32(512)
+		w.u32(256)
+		w.u32(10)
+		w.byte(0)
+		w.str("")
+		w.str("")
+		_, ev := readGPUEvent(&reader{buf: w.buf})
+		ge := ev.Data.(*driver.GPUEvent)
+		if ge.Kind != driver.GPUEventTextureSource || ge.RequestID != 77 || ge.TextureID != 12 || ge.Width != 512 || ge.Height != 256 || ge.MipLevels != 10 || ge.ErrorCode != 0 || ge.ImageError != "" {
+			t.Fatalf("TextureSource success mismatch: %+v", ge)
+		}
+	}
+	{
+		var w writer
+		w.u32(0)
+		w.u32(9)
+		w.byte(byte(driver.GPUEventTextureSource))
+		w.u32(3)
+		w.u64(78)
+		w.u64(13)
+		w.u32(0)
+		w.u32(0)
+		w.u32(0)
+		w.byte(byte(driver.GPUErrorFailed))
+		w.str(driver.ImageDecode)
+		w.str("bad png")
+		_, ev := readGPUEvent(&reader{buf: w.buf})
+		ge := ev.Data.(*driver.GPUEvent)
+		if ge.Kind != driver.GPUEventTextureSource || ge.RequestID != 78 || ge.ErrorCode != driver.GPUErrorFailed || ge.ImageError != driver.ImageDecode || ge.Message != "bad png" {
+			t.Fatalf("TextureSource error mismatch: %+v", ge)
+		}
+	}
+}
+
+func TestEncodeCreateTextureFromSource(t *testing.T) {
+	frame := driver.GPUFrame{
+		SurfaceID:  1,
+		ViewID:     7,
+		Generation: 2,
+		Ops: []driver.GPUResourceOp{
+			{
+				Kind: driver.GPUOpCreateTextureFromSource,
+				ID:   30,
+				TextureSource: &driver.GPUTextureSourceDesc{
+					RequestID:       55,
+					Source:          driver.ImageSource{URI: "asset:/textures/brick.png"},
+					Format:          driver.GPUFormatRGBA8UnormSRGB,
+					Usage:           driver.GPUTextureSampled | driver.GPUTextureCopyDst,
+					MipLevels:       0,
+					GenerateMipmaps: true,
+					AlphaMode:       driver.GPUAlphaStraight,
+				},
+			},
+			{
+				Kind: driver.GPUOpCreateTextureFromSource,
+				ID:   31,
+				TextureSource: &driver.GPUTextureSourceDesc{
+					RequestID: 56,
+					Source:    driver.ImageSource{Data: []byte{0x89, 'P', 'N', 'G'}},
+					Format:    driver.GPUFormatRGBA8Unorm,
+					Usage:     driver.GPUTextureSampled,
+					MipLevels: 1,
+				},
+			},
+		},
+	}
+	var w writer
+	if err := encodeGPUFrame(&w, frame); err != nil {
+		t.Fatalf("encodeGPUFrame: %v", err)
+	}
+	r := &reader{buf: w.buf}
+	_, _, _, _ = r.u32(), r.u32(), r.u32(), r.byte()
+	if n := r.u32(); n != 2 {
+		t.Fatalf("op count = %d, want 2", n)
+	}
+	if k, id, reqID, format, usage, mips, flags, assetPath, data := r.byte(), r.u64(), r.u64(), r.byte(), r.u32(), r.u32(), r.byte(), r.str(), r.bytes(); k != byte(driver.GPUOpCreateTextureFromSource) || id != 30 || reqID != 55 || format != byte(driver.GPUFormatRGBA8UnormSRGB) || usage != uint32(driver.GPUTextureSampled|driver.GPUTextureCopyDst) || mips != 0 || flags != 3 || assetPath != "textures/brick.png" || len(data) != 0 {
+		t.Fatalf("asset op mismatch: kind=%d id=%d req=%d fmt=%d usage=%d mips=%d flags=%d asset=%q len=%d", k, id, reqID, format, usage, mips, flags, assetPath, len(data))
+	}
+	if k, id, reqID, format, usage, mips, flags, assetPath, data := r.byte(), r.u64(), r.u64(), r.byte(), r.u32(), r.u32(), r.byte(), r.str(), r.bytes(); k != byte(driver.GPUOpCreateTextureFromSource) || id != 31 || reqID != 56 || format != byte(driver.GPUFormatRGBA8Unorm) || usage != uint32(driver.GPUTextureSampled) || mips != 1 || flags != 0 || assetPath != "" || !bytes.Equal(data, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("data op mismatch: kind=%d id=%d req=%d fmt=%d usage=%d mips=%d flags=%d asset=%q data=%x", k, id, reqID, format, usage, mips, flags, assetPath, data)
+	}
 }
 
 func TestReadEnvironmentGPUFlag(t *testing.T) {
@@ -834,6 +943,12 @@ func TestJavaGPUConstantsMatchDriver(t *testing.T) {
 		"FORMAT_RG8_UNORM": int(driver.GPUFormatRG8Unorm), "FORMAT_R8_UNORM": int(driver.GPUFormatR8Unorm),
 		"FORMAT_RGBA16_FLOAT": int(driver.GPUFormatRGBA16Float), "FORMAT_DEPTH24_PLUS": int(driver.GPUFormatDepth24Plus),
 		"FORMAT_DEPTH24_PLUS_STENCIL8": int(driver.GPUFormatDepth24PlusStencil8), "FORMAT_DEPTH32_FLOAT": int(driver.GPUFormatDepth32Float),
+		"FORMAT_BC1_RGBA_UNORM": int(driver.GPUFormatBC1RGBAUnorm), "FORMAT_BC1_RGBA_UNORM_SRGB": int(driver.GPUFormatBC1RGBAUnormSRGB),
+		"FORMAT_BC3_RGBA_UNORM": int(driver.GPUFormatBC3RGBAUnorm), "FORMAT_BC3_RGBA_UNORM_SRGB": int(driver.GPUFormatBC3RGBAUnormSRGB),
+		"FORMAT_BC7_RGBA_UNORM": int(driver.GPUFormatBC7RGBAUnorm), "FORMAT_BC7_RGBA_UNORM_SRGB": int(driver.GPUFormatBC7RGBAUnormSRGB),
+		"FORMAT_ETC2_RGB8_UNORM": int(driver.GPUFormatETC2RGB8Unorm), "FORMAT_ETC2_RGB8_UNORM_SRGB": int(driver.GPUFormatETC2RGB8UnormSRGB),
+		"FORMAT_ETC2_RGBA8_UNORM": int(driver.GPUFormatETC2RGBA8Unorm), "FORMAT_ETC2_RGBA8_UNORM_SRGB": int(driver.GPUFormatETC2RGBA8UnormSRGB),
+		"FORMAT_ASTC_4X4_UNORM": int(driver.GPUFormatASTC4x4Unorm), "FORMAT_ASTC_4X4_UNORM_SRGB": int(driver.GPUFormatASTC4x4UnormSRGB),
 		"DIM_2D": int(driver.GPUDim2D), "DIM_CUBE": int(driver.GPUDimCube), "DIM_2D_ARRAY": int(driver.GPUDim2DArray), "DIM_3D": int(driver.GPUDim3D),
 		"BUF_VERTEX": int(driver.GPUBufferVertex), "BUF_INDEX": int(driver.GPUBufferIndex),
 		"BUF_UNIFORM": int(driver.GPUBufferUniform), "BUF_COPY_DST": int(driver.GPUBufferCopyDst),
@@ -877,7 +992,7 @@ func TestJavaGPUConstantsMatchDriver(t *testing.T) {
 		"OP_DESTROY_BIND_GROUP_LAYOUT": int(driver.GPUOpDestroyBindGroupLayout),
 		"OP_CREATE_BIND_GROUP":         int(driver.GPUOpCreateBindGroup), "OP_DESTROY_BIND_GROUP": int(driver.GPUOpDestroyBindGroup),
 		"OP_CREATE_PIPELINE": int(driver.GPUOpCreatePipeline), "OP_DESTROY_PIPELINE": int(driver.GPUOpDestroyPipeline),
-		"OP_READ_TEXTURE":       int(driver.GPUOpReadTexture),
+		"OP_READ_TEXTURE": int(driver.GPUOpReadTexture), "OP_CREATE_TEXTURE_FROM_SOURCE": int(driver.GPUOpCreateTextureFromSource),
 		"COPY_BUFFER_TO_BUFFER": int(driver.GPUCopyBufferToBuffer), "COPY_BUFFER_TO_TEXTURE": int(driver.GPUCopyBufferToTexture),
 		"COPY_TEXTURE_TO_TEXTURE": int(driver.GPUCopyTextureToTexture),
 		"CMD_SET_VIEWPORT":        int(driver.GPUCmdSetViewport), "CMD_SET_SCISSOR": int(driver.GPUCmdSetScissor),
@@ -886,10 +1001,11 @@ func TestJavaGPUConstantsMatchDriver(t *testing.T) {
 		"CMD_SET_STENCIL_REFERENCE": int(driver.GPUCmdSetStencilReference), "CMD_SET_BLEND_CONSTANT": int(driver.GPUCmdSetBlendConstant),
 		"CMD_DRAW": int(driver.GPUCmdDraw), "CMD_DRAW_INDEXED": int(driver.GPUCmdDrawIndexed),
 		"CMD_DRAW_INSTANCED": int(driver.GPUCmdDrawInstanced), "CMD_DRAW_INDEXED_INSTANCED": int(driver.GPUCmdDrawIndexedInstanced),
+		"CMD_DRAW_INDIRECT": int(driver.GPUCmdDrawIndirect), "CMD_DRAW_INDEXED_INDIRECT": int(driver.GPUCmdDrawIndexedIndirect),
 		"EVENT_DEVICE_READY": int(driver.GPUEventDeviceReady), "EVENT_DEVICE_LOST": int(driver.GPUEventDeviceLost),
 		"EVENT_RESIZE": int(driver.GPUEventResize), "EVENT_ERROR": int(driver.GPUEventError),
-		"EVENT_READBACK": int(driver.GPUEventReadback),
-		"LOST_UNKNOWN":   int(driver.GPULostUnknown), "LOST_RESET": int(driver.GPULostReset),
+		"EVENT_READBACK": int(driver.GPUEventReadback), "EVENT_TEXTURE_SOURCE": int(driver.GPUEventTextureSource),
+		"LOST_UNKNOWN": int(driver.GPULostUnknown), "LOST_RESET": int(driver.GPULostReset),
 		"LOST_DESTROYED": int(driver.GPULostDestroyed), "LOST_OUT_OF_MEMORY": int(driver.GPULostOutOfMemory),
 		"ERR_UNSUPPORTED": int(driver.GPUErrorUnsupported), "ERR_INVALID_DESCRIPTOR": int(driver.GPUErrorInvalidDescriptor),
 		"ERR_SHADER_COMPILE": int(driver.GPUErrorShaderCompile), "ERR_OUT_OF_MEMORY": int(driver.GPUErrorOutOfMemory),
@@ -899,6 +1015,93 @@ func TestJavaGPUConstantsMatchDriver(t *testing.T) {
 		got, ok := values[name]
 		if !ok || got != expected {
 			t.Errorf("GpuView.java %s = %d (found %v), driver = %d", name, got, ok, expected)
+		}
+	}
+}
+
+func TestGPUEventCompressedFeatureBitsAndCanvasEnvelope(t *testing.T) {
+	// DeviceReady with ETC2 (bit 6), ASTC (bit 7) in feats and BC (bit 0) in trailing feats2 byte.
+	var w writer
+	w.u32(1)
+	w.u32(7)
+	w.byte(byte(driver.GPUEventDeviceReady))
+	w.u32(1)
+	w.u32(640)
+	w.u32(480)
+	w.byte(byte(driver.GPUFormatRGBA8Unorm))
+	w.u32(4096)
+	w.u64(128 << 20)
+	w.u64(65536)
+	w.u32(4)
+	w.u32(8)
+	w.u32(16)
+	w.u32(256)
+	w.byte((1 << 2) | (1 << 5) | (1 << 6) | (1 << 7)) // MSAA4x + Texture3D + ETC2 + ASTC
+	w.u32(2048)                                       // MaxTextureDimension3D
+	w.str("ARM")                                      // Adapter.Vendor
+	w.str("Mali-G78")                                 // Adapter.Description
+	w.byte(1 << 0)                                    // feats2: TextureCompressionBC
+	_, ev := readGPUEvent(&reader{buf: w.buf})
+	ge := ev.Data.(*driver.GPUEvent)
+	if !ge.Features.TextureCompressionETC2 || !ge.Features.TextureCompressionASTC || !ge.Features.TextureCompressionBC {
+		t.Fatalf("expected ETC2+ASTC+BC features, got %+v", ge.Features)
+	}
+	if !ge.Features.SupportsCompressedFormat(driver.GPUFormatETC2RGB8UnormSRGB) || !ge.Features.SupportsCompressedFormat(driver.GPUFormatETC2RGBA8UnormSRGB) {
+		t.Fatalf("expected sRGB ETC2 supported when TextureCompressionETC2 is true")
+	}
+
+	// NSGC envelope round-trip & capability gate.
+	blk := make([]byte, 16)
+	blk[0], blk[1] = 0xFC, 0xFD
+	for i := 2; i < 8; i++ {
+		blk[i] = 0xFF
+	}
+	comp := &driver.CompressedImage{
+		Format:        driver.CompressedASTC4x4UnormSRGB,
+		Width:         4,
+		Height:        4,
+		Data:          blk,
+		Premultiplied: true,
+	}
+	env, err := encodeCompressedCanvasPayload(comp)
+	if err != nil {
+		t.Fatalf("encodeCompressedCanvasPayload: %v", err)
+	}
+	if len(env) != compressedEnvelopeHeaderSize+16 || string(env[0:4]) != "NSGC" || env[4] != byte(driver.GPUFormatASTC4x4UnormSRGB) || env[5] != 1 {
+		t.Fatalf("unexpected NSGC envelope header: %x", env[:compressedEnvelopeHeaderSize])
+	}
+	pngData, err := decodeCompressedToPNG(comp)
+	if err != nil || len(pngData) < 8 || string(pngData[1:4]) != "PNG" {
+		t.Fatalf("decodeCompressedToPNG failed: len=%d err=%v", len(pngData), err)
+	}
+
+	if !supportsCompressedCanvasFormat(driver.CompressedETC2RGBA8UnormSRGB, true, false) {
+		t.Error("expected ETC2 sRGB supported when etc2=true")
+	}
+	if supportsCompressedCanvasFormat(driver.CompressedETC2RGBA8UnormSRGB, false, true) {
+		t.Error("expected ETC2 sRGB unsupported when etc2=false")
+	}
+	if !supportsCompressedCanvasFormat(driver.CompressedASTC4x4UnormSRGB, false, true) {
+		t.Error("expected ASTC sRGB supported when astc=true")
+	}
+	if supportsCompressedCanvasFormat(driver.CompressedBC7RGBAUnormSRGB, true, true) {
+		t.Error("expected BC7 unsupported on Android canvas GLES path")
+	}
+
+	// Verify Protocol.java capability bit values match Go.
+	testhost.RequireSource(t)
+	proto, err := os.ReadFile(filepath.Join("java", "dev", "oneo", "nsgo", "Protocol.java"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{
+		"CAP_COMPRESSED_ETC2": capCompressedETC2,
+		"CAP_COMPRESSED_ASTC": capCompressedASTC,
+	} {
+		re := regexp.MustCompile(`static final int ` + name + ` = (\d+);`)
+		m := re.FindSubmatch(proto)
+		if m == nil || string(m[1]) != strconv.Itoa(want) {
+			t.Errorf("Protocol.java %s = %q, want %d", name, m, want)
 		}
 	}
 }

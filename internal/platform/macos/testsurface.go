@@ -164,9 +164,11 @@ func (t *testSurface) postMouse(kind uint, p driver.Point, clicks int, mods driv
 	if t.s.testPointer != nil {
 		*t.s.testPointer = t.windowPoint(p)
 	}
+	// Over an overlay's panel, the panel's, as the system delivers it.
+	window, at := t.s.windowAt(t.windowPoint(p))
 	ev := objc.ID(apple.Class("NSEvent")).Send(
 		sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-		kind, t.windowPoint(p), flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), objc.ID(0), 0, clicks, float32(1))
+		kind, at, flags, uptime(), objc.Send[int](window, sel("windowNumber")), objc.ID(0), 0, clicks, float32(1))
 	rememberTestInput(ev)
 	nsApp().Send(sel("postEvent:atStart:"), ev, false)
 }
@@ -344,6 +346,7 @@ func (t *testSurface) BlurWindow() error {
 		}
 		t.s.releaseKeys()
 		t.s.releaseMouseButtons()
+		t.s.cancelPan()
 		if t.test != nil && t.s.hideOnBlur && !t.s.noActivate && objc.Send[bool](t.s.window, sel("isVisible")) {
 			t.s.hidePanel(true)
 		}
@@ -525,9 +528,7 @@ func windowPointOnScreen(w objc.ID, wp apple.CGPoint) apple.CGPoint {
 
 // hit is the view at at, as the window's hit testing finds it.
 func (t *testSurface) hit(at driver.Point) objc.ID {
-	root := t.s.native
-	wp := t.windowPoint(at)
-	return root.Send(sel("hitTest:"), objc.Send[apple.CGPoint](root.Send(sel("superview")), sel("convertPoint:fromView:"), wp, objc.ID(0)))
+	return t.s.hitTestAt(t.windowPoint(at), false)
 }
 
 // Hover moves the mouse over at: posted moves reach only the first responder, so the views under it hear what their tracking areas would report. Tracking areas fire whatever a press would hit, so the views under it are found from the deepest one that takes the pointer (hitAt), not from the pressable ancestor hitTest: gives a press: a view inside a button is entered with the button (#3039).
@@ -563,9 +564,10 @@ func (t *testSurface) Hover(at driver.Point) error {
 		}
 		t.hovered = under
 		if len(under) > 0 {
+			window, loc := t.s.windowAt(t.windowPoint(at))
 			ev := objc.ID(apple.Class("NSEvent")).Send(
 				sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
-				uint(evMoved), t.windowPoint(at), uint(0), uptime(), objc.Send[int](t.s.window, sel("windowNumber")), objc.ID(0), 0, 0, float32(0))
+				uint(evMoved), loc, uint(0), uptime(), objc.Send[int](window, sel("windowNumber")), objc.ID(0), 0, 0, float32(0))
 			rememberTestInput(ev)
 			for _, n := range under {
 				n.Send(sel("mouseMoved:"), ev)
@@ -602,7 +604,7 @@ func (t *testSurface) modifier(code uint16, flags uint) {
 		if objc.Send[bool](t.s.window, sel("isKeyWindow")) {
 			nsApp().Send(sel("postEvent:atStart:"), ev, false)
 		} else if ev = t.s.filter(ev); ev != 0 {
-			if r := t.s.window.Send(sel("firstResponder")); r != 0 {
+			if r := t.s.firstResponder(); r != 0 {
 				r.Send(sel("flagsChanged:"), ev)
 			}
 		}
@@ -623,7 +625,7 @@ func (t *testSurface) key(kind uint, code uint16, flags uint, chars, ignoring st
 			nsApp().Send(sel("postEvent:atStart:"), ev, false)
 		} else if ev = t.s.filter(ev); ev != 0 {
 			// A background app can have no key window. Its monitors still see queued keys, but AppKit never hands them to the responder: run the same filter and deliver to that responder, without activating the app.
-			r := t.s.window.Send(sel("firstResponder"))
+			r := t.s.firstResponder()
 			switch {
 			case kind == evKeyDown && flags&(flagCommand|flagControl) != 0 && t.keyEquivalent(ev):
 				// A view or the menu bar took it.
@@ -679,7 +681,7 @@ func (t *testSurface) performUntargeted(item objc.ID) bool {
 	if action == 0 || item.Send(sel("target")) != 0 || t.s.window == 0 {
 		return false
 	}
-	r := t.s.window.Send(sel("firstResponder"))
+	r := t.s.firstResponder()
 	if r == 0 {
 		r = t.s.window
 	}
@@ -778,7 +780,7 @@ func (t *testSurface) Compose(text string) error {
 	}
 	var err error
 	onMainSync(func() {
-		r := t.s.window.Send(sel("firstResponder"))
+		r := t.s.firstResponder()
 		if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), sel("setMarkedText:selectedRange:replacementRange:")) {
 			err = errors.New("no text input client has the keyboard")
 			return
@@ -802,7 +804,7 @@ func (t *testSurface) Commit(text string) error {
 	}
 	var err error
 	onMainSync(func() {
-		r := t.s.window.Send(sel("firstResponder"))
+		r := t.s.firstResponder()
 		if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), sel("insertText:replacementRange:")) {
 			err = errors.New("no text input client has the keyboard")
 			return
@@ -818,10 +820,9 @@ func (t *testSurface) Key(key string) error {
 	if err := t.keyboard(); err != nil {
 		return err
 	}
-	parts := strings.Split(strings.ToLower(key), "+")
-	name := parts[len(parts)-1]
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
 	var flags uint
-	for _, m := range parts[:len(parts)-1] {
+	for _, m := range modifiers {
 		switch m {
 		case "mod", "cmd", "meta", "command":
 			flags |= flagCommand
@@ -855,7 +856,7 @@ func (t *testSurface) Key(key string) error {
 			if t.s.filter(ev) == 0 {
 				return
 			}
-			if r := t.s.window.Send(sel("firstResponder")); r != 0 {
+			if r := t.s.firstResponder(); r != 0 {
 				r.Send(sel("tryToPerform:with:"), sel(action), objc.ID(0))
 			}
 		})
@@ -887,8 +888,8 @@ func (t *testSurface) hold(key string, down bool) error {
 	if err := t.keyboard(); err != nil {
 		return err
 	}
-	name := strings.ToLower(key)
-	if strings.Contains(name, "+") {
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
+	if len(modifiers) != 0 {
 		return fmt.Errorf("%q is a chord: a key goes down or comes up alone", key)
 	}
 	k, err := testKeyNamed(name, key)
@@ -1065,7 +1066,7 @@ func (t *testSurface) Answer(id uint32, index int) error {
 // compositing a full frame yet. Must be called on the main thread.
 func (s *surface) compositedAttempt(bounds apple.CGRect) (data []byte, retry bool) {
 	v, w := s.native, s.window
-	if s.closed || !screenshotWindowVisible(w, bounds) {
+	if s.closed || !screenshotWindowShareable(w, bounds) {
 		return nil, false
 	}
 	// Display and layer commits can call back into AppKit and close the
@@ -1137,6 +1138,14 @@ func screenshotWindowVisible(w objc.ID, bounds apple.CGRect) bool {
 		objc.Send[bool](w, sel("isVisible")) && !objc.Send[bool](w, sel("isMiniaturized"))
 }
 
+// screenshotWindowShareable reports whether WindowServer and ScreenCaptureKit
+// can read w's composited frame. A window with NSWindowSharingNone produces a
+// blank WindowServer capture (for example a live app window excluded from
+// capture under nsgo dev -automation) and must fall back to the view redraw.
+func screenshotWindowShareable(w objc.ID, bounds apple.CGRect) bool {
+	return screenshotWindowVisible(w, bounds) && objc.Send[uint](w, sel("sharingType")) != windowSharingNone
+}
+
 // bitmapRepIsAllZero reports whether rep is an alpha-bearing interleaved bitmap
 // whose pixels are all zero (fully transparent). Any composited opaque window
 // has non-zero alpha on its very first pixel and returns false immediately.
@@ -1177,7 +1186,7 @@ func (s *surface) compositedSC() []byte {
 			return
 		}
 		bounds := objc.Send[apple.CGRect](v, selBounds)
-		if !screenshotWindowVisible(w, bounds) {
+		if !screenshotWindowShareable(w, bounds) {
 			return
 		}
 		number := objc.Send[int](w, sel("windowNumber"))
@@ -1369,7 +1378,7 @@ func (t *testSurface) ScreenshotDetailed() (testhost.ScreenshotResult, error) {
 			bounds := objc.Send[apple.CGRect](v, selBounds)
 			pngData, retry = s.compositedAttempt(bounds)
 			if pngData == nil && !s.closed {
-				trySC = screenshotWindowVisible(s.window, bounds)
+				trySC = screenshotWindowShareable(s.window, bounds)
 			}
 		}); err != nil {
 			return testhost.ScreenshotResult{}, err
@@ -1414,6 +1423,10 @@ func (s *surface) fallbackScreenshot() []byte {
 		w.Send(sel("retain"))
 		defer w.Send(selRelease)
 	}
+	s.commitPending()
+	if s.closed {
+		return nil
+	}
 	bounds := objc.Send[apple.CGRect](v, selBounds)
 	screenshotFallbackOnce.Do(func() {
 		log.Printf("nsgo: macOS composited screenshot unavailable; falling back to cacheDisplayInRect: (shadows, animations and visual effects may be missing)")
@@ -1456,12 +1469,12 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return nil
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	t.follow()
 	if t.test == nil {
 		return errors.New("a running app's window follows the system's settings")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.own.engine.Repin()
 	// The windows the app opened report their last environment again, which the new pin applies over, as Repin does for the own surface.
 	onMainSync(func() {
@@ -1535,6 +1548,45 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	return err
 }
 
+var _ testhost.TraySurface = (*testSurface)(nil)
+
+// ClickTray implements testhost.TraySurface: the status item's button performs
+// its action on the main thread, as a primary or secondary click does.
+func (t *testSurface) ClickTray(id uint32, button driver.MouseButton) error {
+	var click int
+	switch button {
+	case driver.MouseButtonLeft:
+		click = 1
+	case driver.MouseButtonRight:
+		click = 2
+	default:
+		return fmt.Errorf("unsupported tray click button %s", button)
+	}
+	var err error
+	onMainSync(func() {
+		tr := trays[id]
+		if tr == nil || tr.item == 0 || (t.own != nil && tr.owner != t.own) {
+			err = fmt.Errorf("no tray icon %d", id)
+			return
+		}
+		buttonView := tr.item.Send(sel("button"))
+		if buttonView == 0 {
+			err = fmt.Errorf("tray icon %d has no status bar button", id)
+			return
+		}
+		action := objc.Send[objc.SEL](buttonView, sel("action"))
+		target := buttonView.Send(sel("target"))
+		if action == 0 || target == 0 {
+			err = fmt.Errorf("tray icon %d has no click action", id)
+			return
+		}
+		trayClickButton = click
+		defer func() { trayClickButton = 0 }()
+		buttonView.Send(sel("sendAction:to:"), action, target)
+	})
+	return err
+}
+
 // ChoosePopup implements testhost.Surface: the tracking context menu's item sends its action and the menu closes, as a click on it does. For 0 the menu showing or about to show is cancelled, and it returns once AppKit's tracking loop has ended, so the next input reaches a window; with none showing it does nothing.
 func (t *testSurface) ChoosePopup(id uint32) error {
 	t.follow()
@@ -1543,10 +1595,16 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 		onMainSync(func() {
 			t.s.closePopup()
 			tracking = t.s.tracking
+			if t.own != nil && t.own != t.s {
+				t.own.closePopup()
+				tracking = tracking || t.own.tracking
+			}
 		})
 		for deadline := time.Now().Add(3 * time.Second); tracking && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond)
-			onMainSync(func() { tracking = t.s.tracking })
+			onMainSync(func() {
+				tracking = t.s.tracking || (t.own != nil && t.own != t.s && t.own.tracking)
+			})
 		}
 		if tracking {
 			return errors.New("the context menu kept tracking after it was cancelled")
@@ -1559,6 +1617,9 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 		shown := false
 		onMainSync(func() {
 			s := t.s
+			if !(s.popup != 0 && s.tracking) && t.own != nil && t.own != s && t.own.popup != 0 && t.own.tracking {
+				s = t.own
+			}
 			if shown = s.popup != 0 && s.tracking; !shown {
 				return
 			}

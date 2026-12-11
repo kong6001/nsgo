@@ -58,9 +58,9 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	if canTransition {
 		from = *w.styleOf(v)
 	}
-	if s.Animation != v.style.Animation || !styled {
+	if !s.Animation.Equal(v.style.Animation) || !styled {
 		v.keyframeStart = time.Now()
-		if s.Animation.Keyframes != 0 {
+		if s.Animation.Active() && !w.motionReduced() {
 			w.animate(v)
 		}
 	}
@@ -256,13 +256,26 @@ func (w *window) step(v *view, now time.Time) bool {
 			keep = true
 		}
 	}
-	if a := v.style.Animation; a.Keyframes != 0 {
+	if a := v.style.Animation; a.Active() && !w.motionReduced() {
 		w.moved(v)
 		if _, running := a.At(now.Sub(v.keyframeStart)); running {
 			keep = true
 		}
 	}
-	if velocity, ok := v.wheel.Settled(now); ok {
+	if m := v.wheeling; m != nil {
+		if v.scroll.Behavior.NoScroll {
+			w.interruptScroll(v)
+		} else {
+			at, done := scrollbar.WheelOffset(m, now)
+			if done {
+				v.wheeling = nil
+			}
+			w.scrollTo(v, at)
+		}
+	}
+	if v.wheeling != nil {
+		keep = true // the wheel settles once its eased movement ends
+	} else if velocity, ok := v.wheel.Settled(now); ok {
 		w.settle(v, velocity)
 	} else if v.wheel.Turning() && v.scrolling == nil {
 		keep = true

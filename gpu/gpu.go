@@ -31,7 +31,7 @@ const (
 
 	// BufferUsageStorage is an alias for UsageStorage for storage buffers (var<storage, read> and var<storage, read_write>).
 	BufferUsageStorage = UsageStorage
-	// BufferUsageIndirect is an alias for UsageIndirect for indirect dispatch buffers.
+	// BufferUsageIndirect is an alias for UsageIndirect for indirect draw and dispatch buffers.
 	BufferUsageIndirect = UsageIndirect
 )
 
@@ -201,7 +201,9 @@ const (
 	FormatBC7RGBAUnorm        TextureFormat = TextureFormat(driver.GPUFormatBC7RGBAUnorm)
 	FormatBC7RGBAUnormSRGB    TextureFormat = TextureFormat(driver.GPUFormatBC7RGBAUnormSRGB)
 	FormatETC2RGB8Unorm       TextureFormat = TextureFormat(driver.GPUFormatETC2RGB8Unorm)
+	FormatETC2RGB8UnormSRGB   TextureFormat = TextureFormat(driver.GPUFormatETC2RGB8UnormSRGB)
 	FormatETC2RGBA8Unorm      TextureFormat = TextureFormat(driver.GPUFormatETC2RGBA8Unorm)
+	FormatETC2RGBA8UnormSRGB  TextureFormat = TextureFormat(driver.GPUFormatETC2RGBA8UnormSRGB)
 	FormatASTC4x4Unorm        TextureFormat = TextureFormat(driver.GPUFormatASTC4x4Unorm)
 	FormatASTC4x4UnormSRGB    TextureFormat = TextureFormat(driver.GPUFormatASTC4x4UnormSRGB)
 
@@ -275,12 +277,14 @@ func (f TextureFormat) BlockSize() (width, height uint32) {
 	return driver.GPUTextureFormat(f).BlockSize()
 }
 
-// BytesPerBlock returns the byte size of one texel block (or one texel for uncompressed color formats; 0 for depth or undefined formats).
+// BytesPerBlock returns the byte size of one texel block (or one texel for uncompressed color formats; 0 for depth, stencil, or undefined formats).
 func (f TextureFormat) BytesPerBlock() uint32 {
 	return driver.GPUTextureFormat(f).BytesPerBlock()
 }
 
 // ByteSize returns the tightly-packed byte size of a 2D texture level of width x height texels in format f.
+// Depth, stencil, and depth-stencil formats are not byte-addressable on all backends, so ByteSize returns an allocation estimate: 4 bytes per texel for FormatDepth24Plus, FormatDepth24PlusStencil8, and FormatDepth32Float, and 1 byte per texel for FormatStencil8.
+// It returns 0 for FormatUndefined (or unknown formats) or when width or height is 0.
 func (f TextureFormat) ByteSize(width, height uint32) uint64 {
 	return driver.GPUTextureFormat(f).ByteSize(width, height)
 }
@@ -316,7 +320,17 @@ const (
 	TextureStorageBinding   TextureUsage = TextureUsage(driver.GPUTextureStorage)
 )
 
-// TextureDesc configures Device.CreateTexture.
+// AlphaMode selects whether Device.CreateTextureFromSource premultiplies RGB channels by alpha when decoding an encoded image.
+type AlphaMode uint8
+
+const (
+	// AlphaPremultiplied stores RGB channels premultiplied by alpha (the zero-value default, matching image.RGBA and core.Image).
+	AlphaPremultiplied AlphaMode = AlphaMode(driver.GPUAlphaPremultiplied)
+	// AlphaStraight keeps unpremultiplied (straight) RGB and alpha channels, useful for data textures (normal, roughness, mask maps) and straight-alpha shaders.
+	AlphaStraight AlphaMode = AlphaMode(driver.GPUAlphaStraight)
+)
+
+// TextureDesc configures Device.CreateTexture, CreateTextureFromImage, and CreateTextureFromSource.
 type TextureDesc struct {
 	Label       string
 	Dimension   TextureDimension
@@ -324,11 +338,15 @@ type TextureDesc struct {
 	Height      uint32
 	Depth       uint32 // volume depth in texels for Dim3D; 0 for non-3D textures
 	Layers      uint32 // 0 or 1 for 2D/3D, 6 for Cube, N for 2DArray
-	MipLevels   uint32 // 0 defaults to 1
+	MipLevels   uint32 // 0 defaults to 1 (or the full chain when GenerateMipmaps is true)
 	SampleCount int    // 0 or 1; 4 for MSAA render attachments
 	Format      TextureFormat
 	Usage       TextureUsage
-	Retained    bool // opt in to automatic recreation with latest writes after device loss
+	// GenerateMipmaps populates mip levels 1..MipLevels-1 from the decoded image in CreateTextureFromSource. When true and MipLevels is 0, the full mip chain down to 1x1 is allocated and generated.
+	GenerateMipmaps bool
+	// AlphaMode selects premultiplied (default) or straight alpha when decoding an encoded image in CreateTextureFromSource.
+	AlphaMode AlphaMode
+	Retained  bool // opt in to automatic recreation with latest writes after device loss
 }
 
 // RenderTargetDesc configures Device.CreateRenderTarget.
@@ -939,10 +957,50 @@ type Features struct {
 	Texture3D bool
 }
 
-// DeviceCapabilities summarizes the active GPU device's limits, optional features, timing query support, and supported compressed texture formats. Targets without native compute support (WebGL 2, OpenGL ES 3.0) report Features.Compute false; check Device.SupportsCompute and use a CPU or render-pass fallback there.
+// AdapterInfo identifies the active GPU adapter where the platform exposes it.
+// Fields not reported by the backend remain empty, except API, which every backend sets.
+type AdapterInfo struct {
+	// API is the graphics API the device runs on.
+	API          GraphicsAPI
+	Vendor       string
+	Architecture string
+	Description  string
+}
+
+// GraphicsAPI names the graphics API a Device runs on, as AdapterInfo.API reports it. Its values are stable strings, fit for render manifests and bug reports.
+type GraphicsAPI string
+
+const (
+	// APISoftware is NSGo's software GPU: NewSoftwareRenderer, and nsgotest's headless views.
+	APISoftware GraphicsAPI = driver.GPUAPISoftware
+	// APIMetal is Metal, on macOS and iOS.
+	APIMetal GraphicsAPI = driver.GPUAPIMetal
+	// APIDirect3D11 is Direct3D 11, on Windows.
+	APIDirect3D11 GraphicsAPI = driver.GPUAPIDirect3D11
+	// APIOpenGL is desktop OpenGL, on Linux.
+	APIOpenGL GraphicsAPI = driver.GPUAPIOpenGL
+	// APIOpenGLES is OpenGL ES: on Android, and on Linux where GTK or EGL offers no desktop OpenGL.
+	APIOpenGLES GraphicsAPI = driver.GPUAPIOpenGLES
+	// APIWebGPU is WebGPU, in browsers that have it.
+	APIWebGPU GraphicsAPI = driver.GPUAPIWebGPU
+	// APIWebGL2 is WebGL 2: in browsers without WebGPU, and in mini games.
+	APIWebGL2 GraphicsAPI = driver.GPUAPIWebGL2
+)
+
+func adapterFromDriver(a driver.GPUAdapterInfo) AdapterInfo {
+	return AdapterInfo{
+		API:          GraphicsAPI(a.API),
+		Vendor:       a.Vendor,
+		Architecture: a.Architecture,
+		Description:  a.Description,
+	}
+}
+
+// DeviceCapabilities summarizes the active GPU device's limits, optional features, adapter identity, timing query support, and supported compressed texture formats. Targets without native compute support (WebGL 2, OpenGL ES 3.0) report Features.Compute false; check Device.SupportsCompute and use a CPU or render-pass fallback there.
 type DeviceCapabilities struct {
 	Limits            Limits
 	Features          Features
+	Adapter           AdapterInfo
 	TimestampQueries  bool
 	CompressedFormats []TextureFormat
 }

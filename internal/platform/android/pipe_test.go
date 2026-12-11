@@ -45,6 +45,9 @@ func TestJavaAudioPhasesMatchDriver(t *testing.T) {
 		"PROGRESS": driver.AudioProgress, "BUFFER": driver.AudioBuffer,
 		"ENDED": driver.AudioEnded, "FAILURE": driver.AudioFailure,
 		"PLAYBACK_ENDED": driver.AudioPlaybackEnded,
+		"INTERRUPTED":    driver.AudioInterrupted,
+		"ROUTE_CHANGED":  driver.AudioRouteChanged,
+		"OTHER_AUDIO":    driver.AudioOtherAudio,
 	} {
 		match := regexp.MustCompile(`\b` + name + ` = (\d+)`).FindSubmatch(data)
 		if match == nil {
@@ -72,7 +75,7 @@ func TestJavaAudioTakesEveryCommandGoSends(t *testing.T) {
 	}
 	body, _, _ = strings.Cut(body, "default:")
 	for c := driver.AudioCommand(0); c.String() != "audio-command"; c++ {
-		b := &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAudio, Count: 1, Audio: &driver.AudioRequest{Command: c}}}}
+		b := &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAudio, Count: 1, Payload: &driver.AudioRequest{Command: c}}}}
 		if len(withoutAudioLatencyReads(b, func(driver.Event) {}).Items) == 0 {
 			continue
 		}

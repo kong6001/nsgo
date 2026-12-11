@@ -15,7 +15,7 @@ func (p *player) vertices(op *driver.DrawOp) {
 	if imgSrc == nil {
 		return
 	}
-	if draw, ok := op.ImageRect(); ok {
+	if draw, ok := p.drawing.ImageRect(op); ok {
 		p.image(&draw)
 		return
 	}
@@ -32,9 +32,21 @@ func (p *player) vertices(op *driver.DrawOp) {
 		defer Release(img)
 		texture = offscreenMeshTexture(src.Offscreen.ID, img, int(width), int(height), points)
 	default:
-		im := canvasImage(src, p.host)
-		if im == nil || im.image == 0 {
-			p.waited = p.waited || im == nil || !im.failed
+		var im *loadedImage
+		if p.host.image != nil {
+			im = p.host.image(src, p.host.Ratio)
+			if !im.ready() {
+				return
+			}
+		} else {
+			im = canvasImage(src, p.host)
+			if !im.ready() {
+				p.waited = p.waited || im == nil || !im.failed
+				return
+			}
+		}
+		if im.image == 0 && im.metal != 0 {
+			p.drawCompressedMetal(op, im)
 			return
 		}
 		texture = im.meshTexture()
@@ -44,9 +56,9 @@ func (p *player) vertices(op *driver.DrawOp) {
 	}
 	// Without rotation or skew, the raster's pixels are the context's, so compositing it copies them rather than resampling them.
 	m := cgContextGetCTM(p.ctx)
-	dst, aligned := canvasmesh.Bounds(op, texture, max(math.Hypot(m.A, m.B), math.Hypot(m.C, m.D))), false
+	dst, aligned := canvasmesh.Bounds(p.drawing, op, texture, max(math.Hypot(m.A, m.B), math.Hypot(m.C, m.D))), false
 	if m.B == 0 && m.C == 0 {
-		dst, aligned = canvasmesh.Device(op, texture, m.A, m.D, m.X, m.Y)
+		dst, aligned = canvasmesh.Device(p.drawing, op, texture, m.A, m.D, m.X, m.Y)
 	}
 	if dst.Width == 0 {
 		return
@@ -58,7 +70,7 @@ func (p *player) vertices(op *driver.DrawOp) {
 	// Core Animation's backing stores are BGRA, which the raster writes directly.
 	dst.Stride, dst.BGRA = dst.Width*4, true
 	dst.Pix = make([]byte, dst.Stride*dst.Height)
-	canvasmesh.Draw(dst, op, texture)
+	canvasmesh.Draw(dst, p.drawing, op, texture)
 	img := bgraImage(dst.Pix, dst.Width, dst.Height)
 	if img != 0 {
 		defer Release(img)

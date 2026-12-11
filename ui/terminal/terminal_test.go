@@ -381,3 +381,77 @@ func TestAppStylesOverrideUIStyles(t *testing.T) {
 		t.Fatalf("item color = %#x, want %#x", got, customItemColor)
 	}
 }
+
+func TestStyledTerminalPassKeysResolveCommandAlias(t *testing.T) {
+	term := newTestTerminal(t, newPipeConn())
+	ref := &baseterminal.Ref{}
+	var ran bool
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		cx.OnKey("mod+shift+=", func() { ran = true })
+		return uiterminal.View{
+			Terminal: term, Ref: ref, AutoFocus: true,
+			Font: core.Font{Size: 13}, PassKeys: []string{"Command+Shift+="},
+			Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+		}
+	}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+
+	app.Key("mod+shift+=")
+	var size core.Points
+	app.Post(func() { size = ref.FontSize() })
+	app.Settle()
+	if !ran || size != 13 {
+		t.Fatalf("reserved zoom shortcut: app ran = %v, terminal font = %v; want true, 13", ran, size)
+	}
+}
+
+func TestStyledTerminalForwardsNewViewOptions(t *testing.T) {
+	conn := newPipeConn()
+	term := newTestTerminal(t, conn)
+	ref := &baseterminal.Ref{}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return uiterminal.View{
+			Terminal:        term,
+			Ref:             ref,
+			TestID:          "term",
+			AutoFocus:       true,
+			NoLinkHighlight: true,
+			OptionAsMeta:    true,
+			Cols:            88,
+			Rows:            22,
+			Style:           core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+		}
+	}, nsgotest.Size(320, 200), nsgotest.Environment(desktopLight))
+	app.WaitUntil(5*time.Second, func() bool { c, r := term.Size(); return c == 88 && r == 22 })
+
+	app.Key("alt+b")
+	var got string
+	app.WaitUntil(2*time.Second, func() bool { got += conn.take(); return got == "\x1bb" })
+}
+
+func TestStyledTerminalForwardsOnOpenLink(t *testing.T) {
+	conn := newPipeConn()
+	term := newTestTerminal(t, conn)
+	var opened baseterminal.Link
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return uiterminal.View{
+			Terminal: term,
+			TestID:   "term",
+			OnOpenLink: func(l baseterminal.Link) bool {
+				opened = l
+				return true
+			},
+			Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+		}
+	}, nsgotest.Size(480, 240), nsgotest.Environment(desktopLight))
+	term.Feed([]byte("\x1b[2J\x1b[Hhttps://example.com/ui"))
+	app.Settle()
+
+	app.PressAtWith("id:term-screen", core.Point{X: 30, Y: 12}, core.Modifiers{Platform: true})
+	app.Settle()
+	if opened != (baseterminal.Link{URL: "https://example.com/ui"}) {
+		t.Fatalf("opened link = %+v, want https://example.com/ui", opened)
+	}
+	if len(app.OpenedURLs) != 0 {
+		t.Fatalf("handled link fell back to OpenURL: %v", app.OpenedURLs)
+	}
+}

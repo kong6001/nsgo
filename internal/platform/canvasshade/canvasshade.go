@@ -115,13 +115,30 @@ func Plan(d *driver.Drawing, op *driver.DrawOp, m Affine, clip image.Rectangle, 
 	if !Shades(d, op) {
 		return Pass{}, false
 	}
-	p := Pass{Shader: driver.PaintShader(op.Shader)}
+	return plan(d, op, m, clip, img, driver.PaintShader(op.Shader))
+}
+
+// PlanImage lays out a DrawImage, DrawAtlas, or DrawVertices op under m within clip for direct GPU textured rendering (such as GPU-compressed textures) without requiring an active ShaderPaint.
+func PlanImage(d *driver.Drawing, op *driver.DrawOp, m Affine, clip image.Rectangle, img Image) (Pass, bool) {
+	switch op.Kind {
+	case driver.DrawImage, driver.DrawAtlas, driver.DrawVertices:
+		if d.Image(op) == nil {
+			return Pass{}, false
+		}
+		return plan(d, op, m, clip, img, nil)
+	default:
+		return Pass{}, false
+	}
+}
+
+func plan(d *driver.Drawing, op *driver.DrawOp, m Affine, clip image.Rectangle, img Image, shader *driver.Shader) (Pass, bool) {
+	p := Pass{Shader: shader}
 	n := 6
 	switch {
 	case op.Kind == driver.DrawAtlas:
 		n = 6 * len(d.AtlasSprites(op))
-	case op.Kind == driver.DrawVertices && op.Mesh != nil:
-		n = len(op.Mesh.Vertices)
+	case op.Kind == driver.DrawVertices:
+		n = len(d.MeshVertices(op))
 	}
 	pts := make([]Vertex, 0, n) // X, Y in canvas points until mapped
 	quad := func(x0, y0, x1, y1 float64, at func(u, v float64) (x, y float64), dst, pos func(u, v float64) (float64, float64), c [4]float32) {
@@ -150,7 +167,11 @@ func Plan(d *driver.Drawing, op *driver.DrawOp, m Affine, clip image.Rectangle, 
 		if src == nil || img.W <= 0 || img.H <= 0 || img.PixelsW <= 0 || img.PixelsH <= 0 {
 			return Pass{}, false
 		}
-		p.Images = append([]driver.ImageSource{*src}, p.Shader.Images...)
+		if p.Shader != nil {
+			p.Images = append([]driver.ImageSource{*src}, p.Shader.Images...)
+		} else {
+			p.Images = []driver.ImageSource{*src}
+		}
 		p.Size, p.Scale = [2]float64{img.W, img.H}, img.PixelsW/img.W
 		kx, ky := img.PixelsW/img.W, img.PixelsH/img.H
 		pos := func(u, v float64) (float64, float64) { return u, v }
@@ -181,21 +202,28 @@ func Plan(d *driver.Drawing, op *driver.DrawOp, m Affine, clip image.Rectangle, 
 				return Pass{}, false
 			}
 			for _, s := range sprites {
+				if s.Color != 0 && s.Color&0xff == 0 {
+					continue
+				}
 				r, t := s.Rect, s.Transform
 				ox, oy := float64(r.Origin.X), float64(r.Origin.Y)
-				cs, sn, tx, ty := f(t.SCos), f(t.SSin), f(t.TX), f(t.TY)
+				a, b, cc, dd, tx, ty := f(t.A), f(t.B), f(t.C), f(t.D), f(t.TX), f(t.TY)
 				at := func(u, v float64) (float64, float64) {
 					u, v = u-ox, v-oy
-					return cs*u - sn*v + tx, sn*u + cs*v + ty
+					return a*u + cc*v + tx, b*u + dd*v + ty
 				}
-				a := min(max(s.Alpha, 0), 1)
-				quad(ox, oy, ox+float64(r.Size.Width), oy+float64(r.Size.Height), at, dst, pos, [4]float32{a, a, a, a})
+				c := white
+				if s.Color != 0 {
+					c = premultiplied(s.Color)
+				}
+				quad(ox, oy, ox+float64(r.Size.Width), oy+float64(r.Size.Height), at, dst, pos, c)
 			}
 		case driver.DrawVertices:
-			if op.Mesh == nil {
+			vertices := d.MeshVertices(op)
+			if len(vertices) == 0 {
 				return Pass{}, false
 			}
-			for _, v := range op.Mesh.Vertices {
+			for _, v := range vertices {
 				u, w := float64(v.TexCoord.X), float64(v.TexCoord.Y)
 				dx, dy := dst(u, w)
 				c := white

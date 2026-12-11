@@ -2,7 +2,7 @@
 //
 // Current tells whether the app runs as a mini program or a mini game, and in which platform's app, on every target.
 //
-// Each call answers ErrUnsupported, without asking the host, where cx.Env().HasMiniProgramAPI is false for its API: on every other target, on QQ and Alipay, and where the platform does not document the API for a mini program or a mini game (docs/public/en/miniprogram-host.md lists which). Answers run on cx's engine goroutine through core.Scope.Post, and none runs once cx is disposed.
+// Each call answers ErrUnsupported, without asking the host, where cx.Env().HasMiniProgramAPI is false for its API: on every other target, on QQ and Alipay, and where the platform does not document the API for a mini program or a mini game (docs/public/en/building/mini-programs.md lists which). Answers run on cx's engine goroutine through core.Scope.Post, and none runs once cx is disposed.
 package miniprogram
 
 import (
@@ -163,6 +163,13 @@ func answer(cx *core.Scope, done func(error)) func(error) {
 	}
 }
 
+// MenuButton returns the frame of the menu and close buttons the host keeps over a mini game's screen (WeChat's and Douyin's capsule), in the surface's points, read tracked so a binding follows it as the screen resizes or turns; the zero Bounds where the host draws none, as in a mini program and on every other target. The touches on it go to the host, and core.Env.SafeArea leaves it out so a game's background can still reach under it: keep what is tapped or read clear of it, as in
+//
+//	if m := miniprogram.MenuButton(cx); m.Size.Width > 0 {
+//		top = max(top, m.Origin.Y+m.Size.Height+8) // below the capsule
+//	}
+func MenuButton(cx *core.Scope) core.Bounds { return cx.Env().MenuButton() }
+
 // LaunchOptions answers what the app launched with: the scene, the query of the share card or link that opened it, a WeChat group's share ticket and the referrer. Each return to the foreground goes to OnShow.
 func LaunchOptions(cx *core.Scope) (Launch, error) {
 	h := bridge(cx, core.MiniProgramLaunch)
@@ -273,12 +280,51 @@ func ShowRanking(cx *core.Scope, r Ranking) error {
 // RequestPayment asks the host for the virtual payment p describes and answers done: nil once the platform reports it paid, which the app's server confirms with the platform before delivering, else a core.PurchaseError: core.PurchaseCancelled (wrapped with ErrCancelled) when the user cancels, core.PurchaseFailed wrapping the HostError otherwise, and core.PurchasesUnavailable with ErrUnsupported where there is no such API.
 func RequestPayment(cx *core.Scope, p Payment, done func(error)) {
 	reply := answer(cx, done)
-	h := bridge(cx, core.MiniProgramPayment)
-	if h == nil {
+	if !supported(cx, core.MiniProgramPayment) {
 		reply(errors.Join(core.PurchasesUnavailable, ErrUnsupported))
 		return
 	}
-	h.pay(p, reply)
+	if h := platform(); h != nil {
+		h.pay(p, reply)
+		return
+	}
+	if root, _, _ := core.FrameState(cx); root != nil {
+		if pay := driver.MiniProgramPaymentFor[Payment](root); pay != nil {
+			reply(normalizePaymentError(pay(p)))
+			return
+		}
+	}
+	reply(errors.Join(core.PurchasesUnavailable, ErrUnsupported))
+}
+
+// normalizePaymentError ensures a test payment hook's error carries the same core.PurchaseError and miniprogram sentinel guarantees as a real host reply.
+func normalizePaymentError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, core.PurchasesUnavailable) || errors.Is(err, ErrUnsupported):
+		if !errors.Is(err, core.PurchasesUnavailable) {
+			return errors.Join(core.PurchasesUnavailable, err)
+		}
+		if !errors.Is(err, ErrUnsupported) {
+			return errors.Join(err, ErrUnsupported)
+		}
+		return err
+	case errors.Is(err, core.PurchaseCancelled) || errors.Is(err, ErrCancelled):
+		if !errors.Is(err, core.PurchaseCancelled) {
+			return errors.Join(core.PurchaseCancelled, err)
+		}
+		if !errors.Is(err, ErrCancelled) {
+			return errors.Join(err, ErrCancelled)
+		}
+		return err
+	default:
+		if _, ok := errors.AsType[core.PurchaseError](err); ok {
+			return err
+		}
+		return fmt.Errorf("%w: %w", core.PurchaseFailed, err)
+	}
 }
 
 // paymentError is the error a payment's host failure answers.

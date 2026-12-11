@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"sync"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // Host is the channel between an app and the host app that embeds it,
@@ -26,8 +27,9 @@ type Host struct {
 	openURL  func(url string, answer func(handled bool))
 	// queue holds the events sent and not yet delivered: taken by the
 	// running app's next turn, or kept for the next app while none runs.
-	queue []hostEvent
-	app   *hostApp
+	queue  []hostEvent
+	app    *hostApp
+	attach func(*runtime) *hostApp
 }
 
 // Tokens are colors an embedding host themes the app with, by the role
@@ -76,7 +78,11 @@ type hostEvent struct {
 }
 
 // NewHost returns a channel with no parameters or handlers.
-func NewHost() *Host { return &Host{handlers: map[string]func(*HostCall){}} }
+func NewHost() *Host {
+	h := &Host{handlers: map[string]func(*HostCall){}}
+	h.attach = func(rt *runtime) *hostApp { return rt.serve(h) }
+	return h
+}
 
 // SetParams sets the parameters the next app to start reads with
 // Scope.HostParams, fixed for its life. Later requests are events.
@@ -115,7 +121,7 @@ func (h *Host) Send(name string, data any) error {
 // keepEvent appends ev to q, dropping the oldest past HostInbox.
 func keepEvent(q []hostEvent, ev hostEvent, where string) []hostEvent {
 	if len(q) >= HostInbox {
-		log.Printf("nsgo: the %s inbox is full: event %q is dropped", where, q[0].name)
+		logging.Warnf("nsgo: the %s inbox is full: event %q is dropped", where, q[0].name)
 		q = q[1:]
 	}
 	return append(q, ev)
@@ -234,7 +240,11 @@ type hostApp struct {
 type hostListener struct{ fn func(data any) }
 
 // attachHost makes rt the app h serves.
-func (rt *runtime) attachHost(h *Host) { rt.host = rt.serve(h) }
+func (rt *runtime) attachHost(h *Host) {
+	if h != nil && h.attach != nil {
+		rt.host = h.attach(rt)
+	}
+}
 
 // serve makes an app end of h on rt, taking the events kept for it.
 func (rt *runtime) serve(h *Host) *hostApp {
@@ -277,7 +287,7 @@ type hostKey struct{}
 // of the app's host, until the owner is disposed: CallHost, PostHost,
 // OnHostEvent, HostParams and the URLs OpenURL offers h's handler. nil
 // leaves them with no host. A host app gives each view of code it did
-// not write a channel of its own this way (tsx.View).
+// not write a channel of its own this way, as a sandbox host does.
 func (cx *Scope) ProvideHost(h *Host) {
 	o := cx.current()
 	var a *hostApp
@@ -503,7 +513,7 @@ func (a *hostApp) openURL(u string, answer func(handled bool)) bool {
 	a.rt.asHost(func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("nsgo: the host's URL handler panicked: %v", r)
+				logging.Errorf("nsgo: the host's URL handler panicked: %v", r)
 				reply(false)
 			}
 		}()

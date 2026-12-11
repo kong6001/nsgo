@@ -39,10 +39,6 @@ var (
 	desktopNativeTargets = []string{"macos_arm64", "macos_x64", "windows_arm64", "windows_x64", "linux_arm64", "linux_x64"}
 	appleNativeTargets   = []string{"ios", "ios_simulator", "tvos", "tvos_simulator"}
 	linuxNativeTargets   = []string{"linux_arm64", "linux_x64"}
-	// androidNativeTargets are the fork's addition, which upstream does not
-	// package yet; androidPackageNatives (android.go) reads them into the
-	// APK's lib/<abi>/ directory.
-	androidNativeTargets = []string{"android_arm64", "android_x64", "android_universal"}
 )
 
 // nativeVersionTargets are the targets a version of nsgo-natives.yaml takes, none for a version this nsgo cannot read.
@@ -51,7 +47,7 @@ func nativeVersionTargets(version int) []string {
 	case 1:
 		return desktopNativeTargets
 	case 2:
-		return slices.Concat(desktopNativeTargets, appleNativeTargets, androidNativeTargets)
+		return slices.Concat(desktopNativeTargets, appleNativeTargets)
 	}
 	return nil
 }
@@ -180,12 +176,6 @@ func (library nativeLibrary) validate(target string) error {
 		// The name becomes a directory, the executable inside it and the last part of a bundle ID, so it is checked before it reaches any of them.
 		if !frameworkName(name) {
 			return fmt.Errorf("name %q must be <Name>.framework, Name of ASCII letters, digits, . and -, beginning and ending with a letter or digit", name)
-		}
-	} else if slices.Contains(androidNativeTargets, target) {
-		// Fork: an Android library lands in the APK's lib/<abi>/ as-is;
-		// require a portable .so name.
-		if name == "" || strings.TrimSpace(name) != name || !strings.HasSuffix(name, ".so") || strings.ContainsAny(name, "/\\:*?\"<>|\x00\r\n") {
-			return fmt.Errorf("%q is not a shared-library name for %s", name, target)
 		}
 	} else if err := desktopLibraryName(name, target); err != nil {
 		return err

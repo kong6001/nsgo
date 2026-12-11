@@ -607,7 +607,7 @@ func TestLongPressSelectsText(t *testing.T) {
 	app.LongPress("text:In an area")
 }
 
-// SelectText reports the texts its box overlaps, whole, as a copy gives them, with the box; no Size clears both.
+// SelectText reports the texts its box overlaps, whole, as a copy gives them, with the box of their lines; no Size clears both.
 func TestSelectableTextReportsItsSelectedString(t *testing.T) {
 	var got []core.TextSelection
 	app := Start(t, func(cx *core.Scope) core.Node {
@@ -631,7 +631,7 @@ func TestSelectableTextReportsItsSelectedString(t *testing.T) {
 	}
 	for _, s := range steps {
 		app.SelectText("id:area", s.box)
-		if last := got[len(got)-1]; last.Text != s.want || last.Bounds != s.box {
+		if last := got[len(got)-1]; last.Text != s.want || (last.Bounds.Size.Height > 0) != (s.want != "") {
 			t.Errorf("SelectText(%v) reported %+v, want %q", s.box, last, s.want)
 		}
 	}
@@ -697,23 +697,71 @@ func TestSelectableAreaClipboardAndFormats(t *testing.T) {
 	}
 }
 
+// A selection's Bounds is the box of the selected lines, not of the texts it touches, and FocusBounds the caret where it ends as the user moved it.
+func TestSelectableAreaBoundsAndFocus(t *testing.T) {
+	const line = "Prefix words followed by target phrase and trailing words"
+	var sel core.TextSelection
+	var text core.Ref
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.View{
+			TestID:          "area",
+			Selectable:      true,
+			OnTextSelection: func(s core.TextSelection) { sel = s },
+			Style:           core.Style{Width: core.Pt(400)},
+			Children: []core.Node{
+				core.Text{Ref: &text, Content: line, Style: core.Style{Width: core.Pt(400)}},
+				core.Text{Content: "Next paragraph"},
+			},
+		}
+	})
+	frame, _ := text.Bounds()
+	app.SelectTextRange("id:area", "text:"+line, 25, "text:"+line, 38)
+	if sel.Text != "target phrase" {
+		t.Fatalf("sel.Text = %q, want %q", sel.Text, "target phrase")
+	}
+	if sel.Bounds.Size.Width <= 0 || sel.Bounds.Size.Height <= 0 || sel.Bounds.Origin.X <= 0 || sel.Bounds.Size.Width >= frame.Size.Width {
+		t.Fatalf("Bounds = %+v, want the selected words' box inside the text's %+v", sel.Bounds, frame)
+	}
+	if sel.FocusBounds.Size.Width != 0 || sel.FocusBounds.Size.Height <= 0 {
+		t.Fatalf("forward FocusBounds = %+v, want a zero-width line-high caret", sel.FocusBounds)
+	}
+	if wantX := sel.Bounds.Origin.X + sel.Bounds.Size.Width; sel.FocusBounds.Origin.X != wantX {
+		t.Errorf("forward FocusBounds.Origin.X = %v, want the selection's right edge %v", sel.FocusBounds.Origin.X, wantX)
+	}
+	app.SelectTextRange("id:area", "text:"+line, 38, "text:"+line, 25)
+	if sel.FocusBounds.Origin.X != sel.Bounds.Origin.X {
+		t.Errorf("backward FocusBounds.Origin.X = %v, want the selection's left edge %v", sel.FocusBounds.Origin.X, sel.Bounds.Origin.X)
+	}
+	app.SelectTextRange("id:area", "text:"+line, 25, "text:Next paragraph", 0)
+	if len(sel.Ranges) != 1 || sel.FocusBounds.Origin.Y < sel.Bounds.Origin.Y+sel.Bounds.Size.Height {
+		t.Fatalf("focus at the start of the next text = %+v, selected lines = %+v, ranges = %v", sel.FocusBounds, sel.Bounds, sel.Ranges)
+	}
+	app.Key("Escape")
+	if sel.Bounds != (core.Bounds{}) || sel.FocusBounds != (core.Bounds{}) {
+		t.Errorf("cleared bounds = (%+v, %+v), want zero", sel.Bounds, sel.FocusBounds)
+	}
+}
+
 // An app looks up what the user selected in the system's dictionary, at the selection's box in the surface; a platform without the panel shows none.
 func TestLookUpTheSelection(t *testing.T) {
 	for _, can := range []bool{true, false} {
-		var area core.Ref
+		var area, word core.Ref
 		var selected core.TextSelection
 		var shown bool
 		app := Start(t, func(cx *core.Scope) core.Node {
 			return core.View{Style: core.Style{Padding: core.Edges{Top: 40, Left: 10}}, Children: []core.Node{
 				core.View{TestID: "area", Ref: &area, Selectable: true, OnTextSelection: func(s core.TextSelection) { selected = s }, Children: []core.Node{
-					core.Text{Content: "word"},
+					core.Text{Ref: &word, Content: "word"},
 				}},
 				core.View{TestID: "look-up", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) { shown = desktop.LookUp(cx, selected.Text, &area, selected.Bounds) }},
 			}}
 		}, Environment(driver.Environment{OS: driver.OSMacOS, Idiom: driver.IdiomDesktop, CanLookUp: can}))
 		app.SelectText("id:area", core.Bounds{Origin: core.Point{X: 2, Y: 1}, Size: core.Size{Width: 20, Height: 10}})
 		app.Press("id:look-up")
-		want := []LookUp{{Text: "word", At: core.Bounds{Origin: core.Point{X: 12, Y: 41}, Size: core.Size{Width: 20, Height: 10}}}}
+		at, _ := word.Bounds()
+		line := word.TextRangeBoxes(0, 4)[0]
+		at = core.Bounds{Origin: core.Point{X: at.Origin.X + line.Origin.X, Y: at.Origin.Y + line.Origin.Y}, Size: line.Size}
+		want := []LookUp{{Text: "word", At: at}}
 		if !can {
 			want = nil
 		}
@@ -812,7 +860,7 @@ func TestDragsGoToWhatAFingerMoves(t *testing.T) {
 	if len(log) < 2 || log[0] != fmt.Sprintf("pan %v 10", core.GestureBegan) || log[len(log)-1] != fmt.Sprintf("pan %v 40", core.GestureEnded) {
 		t.Fatalf("the pan heard %v", log)
 	}
-	if len(pans) < 2 || pans[len(pans)-1].Position.X-pans[0].Position.X != pans[len(pans)-1].Translation.X-pans[0].Translation.X || pans[len(pans)-1].PagePosition.X-pans[0].PagePosition.X != pans[len(pans)-1].Translation.X-pans[0].Translation.X {
+	if len(pans) < 2 || pans[len(pans)-1].Position.X-pans[0].Position.X != pans[len(pans)-1].Translation.X-pans[0].Translation.X || pans[len(pans)-1].PagePosition.X-pans[0].PagePosition.X != pans[len(pans)-1].Translation.X-pans[0].Translation.X || pans[len(pans)-1].ScreenPosition != pans[len(pans)-1].PagePosition {
 		t.Fatalf("pan positions = %+v, want translation from begin to end", pans)
 	}
 	log = nil
@@ -835,6 +883,65 @@ func TestDragsGoToWhatAFingerMoves(t *testing.T) {
 	}
 	if took := app.Clock.Now().Sub(before); took < 10*driver.FrameInterval {
 		t.Fatalf("100 points took %v of the clock, want a frame each 10", took)
+	}
+}
+
+func TestPanScreenPositionUsesWindowFrame(t *testing.T) {
+	var pans []core.PanEvent
+	origin := core.Point{X: 300, Y: 140}
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Padding: core.All(20)},
+			Children: []core.Node{
+				core.View{
+					TestID: "grip",
+					Style:  core.Style{Width: core.Pt(80), Height: core.Pt(40)},
+					OnPan:  func(e core.PanEvent) { pans = append(pans, e) },
+				},
+			},
+		}
+	}, Environment(core.Environment{
+		OS:          core.OSMacOS,
+		Idiom:       core.IdiomDesktop,
+		WindowFrame: core.WindowFrame{X: origin.X, Y: origin.Y, Move: true, Width: 200, Height: 120},
+	}), Size(200, 120))
+
+	app.Drag("id:grip", core.Point{X: 30, Y: 15})
+	if len(pans) < 2 {
+		t.Fatalf("drag reported %d pan events, want at least 2", len(pans))
+	}
+	for i, e := range pans {
+		want := core.Point{X: origin.X + e.PagePosition.X, Y: origin.Y + e.PagePosition.Y}
+		if e.ScreenPosition != want {
+			t.Fatalf("drag pan[%d] ScreenPosition = %+v, want %+v (page=%+v)", i, e.ScreenPosition, want, e.PagePosition)
+		}
+	}
+
+	pans = nil
+	app.Pan("id:grip", core.Point{X: 12, Y: 8}, core.Point{X: 25, Y: 18})
+	if len(pans) != 3 {
+		t.Fatalf("Pan reported %d events, want 3", len(pans))
+	}
+	for i, e := range pans {
+		want := core.Point{X: origin.X + e.PagePosition.X, Y: origin.Y + e.PagePosition.Y}
+		if e.ScreenPosition != want {
+			t.Fatalf("Pan[%d] ScreenPosition = %+v, want %+v (page=%+v)", i, e.ScreenPosition, want, e.PagePosition)
+		}
+	}
+
+	pans = nil
+	v := app.Find("id:grip")
+	app.Report(Event{
+		Kind:           EventPan,
+		ID:             v.ID,
+		Phase:          core.GestureChanged,
+		Point:          core.Point{X: 10, Y: 5},
+		Position:       core.Point{X: 50, Y: 25},
+		PagePosition:   core.Point{X: 70, Y: 45},
+		ScreenPosition: core.Point{X: 500, Y: 260},
+	})
+	if len(pans) != 1 || pans[0].ScreenPosition != (core.Point{X: 500, Y: 260}) {
+		t.Fatalf("Report pan = %+v, want ScreenPosition {500 260}", pans)
 	}
 }
 

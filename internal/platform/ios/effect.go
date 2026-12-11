@@ -58,11 +58,17 @@ func (s *surface) container(host *view) objc.ID {
 	})
 	host.container = c
 	host.holderFit = false
+	for _, l := range host.bgLayers {
+		host.attachContentLayer(l)
+	}
+	if host.selectionLayer != 0 {
+		host.attachContentLayer(host.selectionLayer)
+	}
 	if host.contentLayer != 0 {
 		host.attachContentLayer(host.contentLayer)
 	}
-	if sl := host.shaderLayer(); sl != nil {
-		host.attachContentLayer(sl.Layer)
+	if sh := shaders.Load(); sh != nil {
+		sh.attachLayer(host)
 	}
 	if host.web != nil {
 		host.web.SetHolder(c)
@@ -80,7 +86,7 @@ func (v *view) attachContentLayer(layer objc.ID) {
 	if v.container != 0 {
 		host = v.container
 	}
-	host.Send(selLayer).Send(sel("addSublayer:"), layer)
+	apple.InsertSublayerOrdered(host.Send(selLayer), layer)
 }
 
 // clipsInHolder reports whether v clips what it holds without its own layer, which would clip its own shadow and outline too (apple.NeedsClipHolder): a plain view, text, canvas, shader, hosted native control or scroll viewport in a holder of its children and content, or an image in its own image layer.
@@ -102,7 +108,7 @@ func (v *view) holdClip(vs *driver.ViewStyle) bool {
 		v.surface.container(v)
 	}
 	if v.container != 0 {
-		if !v.holderFit || !v.styled || held != v.clipHeld || !apple.SameClipStyle(&v.drawn, vs) {
+		if !v.holderFit || !v.styled || held != v.clipHeld || !apple.SameClipStyle(v.drawnStyle(), vs) {
 			clip := *vs
 			clip.Clip = held
 			v.fitHolder(&clip)

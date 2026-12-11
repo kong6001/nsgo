@@ -225,10 +225,25 @@ type rv struct {
 	nextID    int
 	decos     []Decoration
 	// rev counts states; geo the layouts they took.
-	rev, geo             *core.Signal[int]
-	focused              *core.Signal[bool]
-	composing, sink      *core.Signal[string]
-	typed                string
+	rev, geo        *core.Signal[int]
+	focused         *core.Signal[bool]
+	composing, sink *core.Signal[string]
+	typed           string
+	// The sink holds, while held, sinkText: the text of sinkDoc's
+	// textblocks, a line each, which sinkBlocks place. It selects sinkSel
+	// there, so input methods see and move the caret through the text.
+	// edits counts the sink's flushes; dirty notes a change made by one.
+	held            bool
+	sinkDoc         *Node
+	sinkText        string
+	sinkBlocks      []sinkBlock
+	sinkSel         core.TextRange
+	edits           int
+	flushing, dirty bool
+	// dragging is a keyboard's caret control moving the caret, from
+	// dragX, dragY.
+	dragging             bool
+	dragX, dragY         float64
 	compID               int
 	content, vs, sinkRef *core.Ref
 	viewport             *core.Signal[core.Size]
@@ -238,6 +253,7 @@ type rv struct {
 	lastDoc              *Node
 	goalX                float64
 	hasGoal              bool
+	lineUpstream         bool
 	press                pressState
 	touch                touchState
 	tableDrag            *core.Signal[tableDragState]
@@ -277,7 +293,7 @@ func (p View) Render(cx *core.Scope) core.Node {
 	v.sync(s.State())
 	v.lastSel, v.lastDoc = s.State().Selection, s.State().Doc
 	h := &viewHandle{focus: v.sinkRef.Focus, blur: v.sinkRef.Blur, geometry: v, page: v,
-		dragBlock: v.dragBlock, dragTo: v.dragTo, endDrag: v.endDrag}
+		dragBlock: v.dragBlock, dragTo: v.dragTo, endDrag: v.endDrag, nextWord: v.cx.NextWord}
 	s.views = append(s.views, h)
 	stop := s.Subscribe(func(st *State, trs []*Transaction) { v.changed(st, trs) })
 	cx.Cleanup(func() {
@@ -419,6 +435,11 @@ func (v *rv) sync(st *State) {
 }
 
 func (v *rv) changed(st *State, trs []*Transaction) {
+	if v.flushing {
+		v.dirty = true
+	} else if st.Doc != v.lastDoc || !st.Selection.Eq(v.lastSel) {
+		v.syncSink()
+	}
 	v.cx.Batch(func() {
 		v.sync(st)
 		v.rev.Update(func(n int) int { return n + 1 })
@@ -427,7 +448,9 @@ func (v *rv) changed(st *State, trs []*Transaction) {
 				v.reveal = true
 			}
 			if tr.DocChanged() || tr.SelectionSet() {
-				v.hasGoal = v.hasGoal && tr.Meta(keepGoal) != nil
+				upstream, vertical := tr.Meta(keepGoal).(bool)
+				v.hasGoal = v.hasGoal && vertical
+				v.lineUpstream = upstream
 			}
 		}
 		v.touchFollow()
@@ -805,7 +828,7 @@ func (v *rv) blockView(cx *core.Scope, b *block) core.Node {
 	if f := v.p.NodeViews[b.typ.Name]; f != nil {
 		var content core.Node
 		if !b.typ.IsLeaf() {
-			content = v.innerView(cx, b)
+			content = v.innerView(b)
 		}
 		return core.View{Ref: b.ref, Children: []core.Node{f(cx, NodeProps{Node: b.node.Get, Editor: v.s, Content: content,
 			Pos:      func() int { b.posRev.Get(); return b.pos },
@@ -818,10 +841,10 @@ func (v *rv) blockView(cx *core.Scope, b *block) core.Node {
 				v.s.Dispatch(tr)
 			}})}}
 	}
-	return v.innerView(cx, b)
+	return v.innerView(b)
 }
 
-func (v *rv) innerView(cx *core.Scope, b *block) core.Node {
+func (v *rv) innerView(b *block) core.Node {
 	look := func() core.Style {
 		st, _ := v.nodeLook(b, v.looks.Get())
 		return st
@@ -839,7 +862,7 @@ func (v *rv) innerView(cx *core.Scope, b *block) core.Node {
 			PointerEvents: core.PointerEventsBoxNone,
 			OnLayout:      bump, OnTextLayout: func([]core.TextLine) { v.geo.Update(func(i int) int { return i + 1 }) }}
 	case tableRole(b.typ) == "table":
-		return v.tableView(cx, b, look, class)
+		return v.tableView(b, look, class)
 	case b.typ.IsAtom():
 		return core.View{Ref: b.ref, StyleFunc: look, ClassFunc: class, OnLayout: bump}
 	}
@@ -908,7 +931,7 @@ func (v *rv) contentBox() core.Node {
 		box.OnPress = func(e core.PressEvent) { v.tap(e.Position, e.PagePosition, e.Modifiers, e.Clicks) }
 		box.OnLongPress = func(e core.PressEvent) { v.longPress(e.Position, e.PagePosition) }
 		box.Responder = &core.Responder{
-			Claims:      []core.TouchClaim{{OnMove: true, Ask: func(core.ResponderEvent) bool { return v.sweepArmed() }}},
+			Claims:      []core.TouchClaim{{OnMove: true, Ask: func(e core.ResponderEvent) bool { return v.sweepArmed(e.PagePosition) }}},
 			OnGrant:     func(e core.ResponderEvent) { v.beginSweep(); v.sweepTo(e.PagePosition) },
 			OnMove:      func(e core.ResponderEvent) { v.sweepTo(e.PagePosition) },
 			OnRelease:   func(core.ResponderEvent) { v.endSweep() },

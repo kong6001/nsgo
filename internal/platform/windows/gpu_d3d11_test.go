@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -104,6 +106,36 @@ func TestD3D11ConstantBufferAlignmentAndDescriptors(t *testing.T) {
 	}
 	if srv := d3dRawBufferSRV(main.byteWidth); srv != (d3d11SRVDesc{format: dxgiFmtR32Typeless, viewDimension: d3d11SRVDimBufferEx, u1: 3, u2: d3d11BufferExSRVFlagRaw}) {
 		t.Fatalf("raw storage SRV desc = %+v", srv)
+	}
+
+	// Indirect-argument buffer sets D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS and keeps BindFlags == 0 when no other bind flag is requested.
+	main, hasCB, _ = d3dBufferDescriptor(driver.GPUBufferDesc{
+		Size:  16,
+		Usage: driver.GPUBufferIndirect | driver.GPUBufferCopyDst,
+	})
+	if hasCB || main.bindFlags != 0 || main.miscFlags != d3d11MiscDrawIndirectArgs || main.byteWidth != 16 {
+		t.Fatalf("indirect buffer desc = %+v, hasCB=%v", main, hasCB)
+	}
+
+	// Combined Indirect + Storage buffer sets both misc flags and SRV bind flag.
+	main, hasCB, _ = d3dBufferDescriptor(driver.GPUBufferDesc{
+		Size:  20,
+		Usage: driver.GPUBufferIndirect | driver.GPUBufferStorage,
+	})
+	if hasCB || main.bindFlags != d3d11BindShaderResource || main.miscFlags != (d3d11MiscDrawIndirectArgs|d3d11MiscBufferAllowRawViews) || main.byteWidth != 20 {
+		t.Fatalf("indirect+storage desc = %+v, hasCB=%v", main, hasCB)
+	}
+
+	// Combined Uniform + Indirect buffer splits into shadow CB and main indirect buffer.
+	main, hasCB, cb = d3dBufferDescriptor(driver.GPUBufferDesc{
+		Size:  20,
+		Usage: driver.GPUBufferUniform | driver.GPUBufferIndirect,
+	})
+	if !hasCB || main.bindFlags != 0 || main.miscFlags != d3d11MiscDrawIndirectArgs || main.byteWidth != 20 {
+		t.Fatalf("uniform+indirect mainDesc = %+v, hasCB=%v", main, hasCB)
+	}
+	if cb.bindFlags != d3d11BindConstantBuffer || cb.byteWidth != 32 {
+		t.Fatalf("uniform+indirect cbDesc = %+v", cb)
 	}
 }
 
@@ -307,6 +339,7 @@ type fakeD3D11Ops struct {
 	lastCompiledHLSL  d3dCompiledHLSL
 	executedPasses    int
 	executedCopies    int
+	execLog           []string
 	readbackPixelsOut []byte
 	imports           int
 	sharedOpens       int
@@ -368,11 +401,13 @@ func (f *fakeD3D11Ops) CreatePipeline(desc *driver.GPUPipelineDesc, compiled d3d
 
 func (f *fakeD3D11Ops) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup) (uint32, error) {
 	f.executedCopies++
+	f.execLog = append(f.execLog, fmt.Sprintf("copy:%d->%d@%d", cp.SrcID, cp.DstID, cp.PassIndex))
 	return 0, nil
 }
 
 func (f *fakeD3D11Ops) ExecutePass(pass driver.GPUPass, swap d3dReleaser, swapW, swapH uint32, lookup *d3dPassLookup) (bool, uint32, error) {
 	f.executedPasses++
+	f.execLog = append(f.execLog, fmt.Sprintf("pass:%s", pass.Label))
 	drewSwap := false
 	for _, ca := range pass.ColorAttachments {
 		if ca.Texture == 0 {
@@ -844,5 +879,283 @@ func TestD3D11ImportedTextureRecycledHandleOpensFreshResource(t *testing.T) {
 	ctrl.Release()
 	if ops.alive != 0 {
 		t.Fatalf("leak: alive = %d", ops.alive)
+	}
+}
+
+func TestD3DGPUCopyPassInterleavedOrder(t *testing.T) {
+	ops := &fakeD3D11Ops{}
+	ctrl := newD3DGPUController(ops, nil)
+	if !ctrl.MountOrResize(16, 16) {
+		t.Fatal("mount failed")
+	}
+	ctrl.Submit(driver.GPUFrame{
+		Generation: 1,
+		Copies: []driver.GPUCopyOp{
+			{Kind: driver.GPUCopyBufferToBuffer, PassIndex: 0, SrcID: 1, DstID: 2, Size: 16},
+			{Kind: driver.GPUCopyTextureToTexture, PassIndex: 1, SrcID: 10, DstID: 11, Width: 8, Height: 8, Layers: 1},
+			{Kind: driver.GPUCopyTextureToTexture, PassIndex: 2, SrcID: 12, DstID: 13, Width: 8, Height: 8, Layers: 1},
+		},
+		Passes: []driver.GPUPass{
+			{Label: "p0"},
+			{Label: "p1"},
+		},
+	})
+	want := []string{
+		"copy:1->2@0",
+		"pass:p0",
+		"copy:10->11@1",
+		"pass:p1",
+		"copy:12->13@2",
+	}
+	if !slices.Equal(ops.execLog, want) {
+		t.Fatalf("execLog = %v, want %v", ops.execLog, want)
+	}
+	ctrl.Release()
+	if ops.alive != 0 {
+		t.Fatalf("leak: alive = %d", ops.alive)
+	}
+}
+
+type fakeD3D11OpsWithAdapter struct {
+	*fakeD3D11Ops
+	adapter driver.GPUAdapterInfo
+}
+
+func (f *fakeD3D11OpsWithAdapter) AdapterInfo() driver.GPUAdapterInfo { return f.adapter }
+
+func TestDXGIVendorNameAndAdapterPropagation(t *testing.T) {
+	for _, tc := range []struct {
+		id   uint32
+		want string
+	}{
+		{0, ""},
+		{0x10DE, "NVIDIA"},
+		{0x1002, "AMD"},
+		{0x8086, "Intel"},
+		{0x1414, "Microsoft"},
+		{0x5143, "Qualcomm"},
+		{0x1234, "0x1234"},
+	} {
+		if got := dxgiVendorName(tc.id); got != tc.want {
+			t.Errorf("dxgiVendorName(0x%04x) = %q, want %q", tc.id, got, tc.want)
+		}
+	}
+
+	input := driver.GPUAdapterInfo{Vendor: "NVIDIA", Description: "NVIDIA GeForce RTX 4090"}
+	ops := &fakeD3D11OpsWithAdapter{fakeD3D11Ops: &fakeD3D11Ops{}, adapter: input}
+	var ready *driver.GPUEvent
+	ctrl := newD3DGPUController(ops, func(ev *driver.GPUEvent) {
+		if ev.Kind == driver.GPUEventDeviceReady {
+			ready = ev
+		}
+	})
+	if !ctrl.MountOrResize(64, 64) {
+		t.Fatal("MountOrResize failed")
+	}
+	want := input
+	want.API = driver.GPUAPIDirect3D11
+	if ready == nil || ready.Adapter != want {
+		t.Fatalf("ready Adapter = %+v, want %+v", ready, want)
+	}
+	ctrl.Release()
+}
+
+func TestD3D11TimestampDurationConversion(t *testing.T) {
+	if got := d3dTimestampDuration(100, 1100, 1_000_000, false); got != time.Millisecond {
+		t.Fatalf("d3dTimestampDuration(1000 ticks @ 1MHz) = %v, want 1ms", got)
+	}
+	if got := d3dTimestampDuration(100, 1100, 1_000_000, true); got != 0 {
+		t.Fatalf("d3dTimestampDuration(disjoint=true) = %v, want 0", got)
+	}
+	if got := d3dTimestampDuration(500, 500, 1_000_000, false); got != 0 {
+		t.Fatalf("d3dTimestampDuration(equal) = %v, want 0", got)
+	}
+	if got := d3dTimestampDuration(500, 400, 1_000_000, false); got != 0 {
+		t.Fatalf("d3dTimestampDuration(backwards) = %v, want 0", got)
+	}
+	if got := d3dTimestampDuration(0, 10, 0, false); got != 0 {
+		t.Fatalf("d3dTimestampDuration(freq=0) = %v, want 0", got)
+	}
+	if got := d3dTimestampDuration(0, 1, 10_000_000_000, false); got != time.Nanosecond {
+		t.Fatalf("d3dTimestampDuration(sub-ns non-zero tick) = %v, want 1ns", got)
+	}
+}
+
+type fakeD3DTimestampOps struct {
+	fakeD3D11Ops
+	supported  bool
+	ready      bool
+	disjoint   bool
+	freq       uint64
+	tickStep   uint64
+	nextTick   uint64
+	aliveQuery int
+	pollCalls  int
+}
+
+type fakeD3DQueryHandle struct {
+	ops      *fakeD3DTimestampOps
+	tick     uint64
+	released bool
+}
+
+func (h *fakeD3DQueryHandle) Release() {
+	if !h.released {
+		h.released = true
+		h.ops.aliveQuery--
+	}
+}
+
+func (f *fakeD3DTimestampOps) SupportsTimestampQueries() bool { return f.supported }
+
+func (f *fakeD3DTimestampOps) BeginTimestampFrame() (d3dReleaser, error) {
+	f.aliveQuery++
+	return &fakeD3DQueryHandle{ops: f}, nil
+}
+
+func (f *fakeD3DTimestampOps) EndTimestampFrame(d3dReleaser) {}
+
+func (f *fakeD3DTimestampOps) WriteTimestamp() (d3dReleaser, error) {
+	f.aliveQuery++
+	f.nextTick += max(f.tickStep, 1)
+	return &fakeD3DQueryHandle{ops: f, tick: f.nextTick}, nil
+}
+
+func (f *fakeD3DTimestampOps) PollTimestampFrame(tf *d3dTimestampFrame, block bool) ([]driver.GPUPassTiming, bool) {
+	f.pollCalls++
+	if !f.ready && !block {
+		return nil, false
+	}
+	if f.disjoint || f.freq == 0 {
+		return nil, true
+	}
+	out := make([]driver.GPUPassTiming, 0, len(tf.passes))
+	for _, p := range tf.passes {
+		sq := p.start.(*fakeD3DQueryHandle)
+		eq := p.end.(*fakeD3DQueryHandle)
+		out = append(out, driver.GPUPassTiming{
+			Label:     p.label,
+			PassIndex: p.passIndex,
+			QueryID:   p.queryID,
+			Duration:  d3dTimestampDuration(sq.tick, eq.tick, f.freq, false),
+		})
+	}
+	return out, true
+}
+
+func TestD3D11ControllerTimestampQueries(t *testing.T) {
+	// Unsupported device reports TimestampQueries == false.
+	unOps := &fakeD3DTimestampOps{supported: false}
+	var unReady *driver.GPUEvent
+	unCtrl := newD3DGPUController(unOps, func(ev *driver.GPUEvent) {
+		if ev.Kind == driver.GPUEventDeviceReady {
+			unReady = ev
+		}
+	})
+	if !unCtrl.MountOrResize(16, 16) || unReady == nil || unReady.Features.TimestampQueries {
+		t.Fatalf("unsupported device ready = %+v, want TimestampQueries=false", unReady)
+	}
+	unCtrl.Release()
+
+	// Supported device reports TimestampQueries == true and delivers timings asynchronously without stalling.
+	ops := &fakeD3DTimestampOps{supported: true, ready: false, freq: 1_000_000, tickStep: 250}
+	var events []*driver.GPUEvent
+	ctrl := newD3DGPUController(ops, func(ev *driver.GPUEvent) { events = append(events, ev) })
+	if !ctrl.MountOrResize(32, 32) {
+		t.Fatal("mount failed")
+	}
+	if len(events) == 0 || !events[0].Features.TimestampQueries {
+		t.Fatalf("expected TimestampQueries=true in GPUEventDeviceReady, got %+v", events)
+	}
+	events = nil
+
+	// Frame 1: two timed passes around an untimed pass; queries are not ready yet so Submit must not block or emit.
+	ctrl.Submit(driver.GPUFrame{
+		Generation: 1,
+		Passes: []driver.GPUPass{
+			{TimingLabel: "light"},
+			{},
+			{TimingLabel: "heavy", TimestampQueryID: 99},
+		},
+	})
+	for _, ev := range events {
+		if ev.Kind == driver.GPUEventPassTimings {
+			t.Fatalf("unexpected early GPUEventPassTimings before GPU completed: %+v", ev)
+		}
+	}
+	if ops.aliveQuery != 5 { // 1 disjoint + 2*(start+end)
+		t.Fatalf("aliveQuery = %d, want 5 pending queries", ops.aliveQuery)
+	}
+
+	// Mark GPU ready; Frame 2's Submit drains Frame 1's timings and releases its queries.
+	ops.ready = true
+	ctrl.Submit(driver.GPUFrame{Generation: 1})
+	if ops.aliveQuery != 0 {
+		t.Fatalf("aliveQuery after drain = %d, want 0", ops.aliveQuery)
+	}
+	var got []driver.GPUPassTiming
+	for _, ev := range events {
+		if ev.Kind == driver.GPUEventPassTimings {
+			got = ev.PassTimings
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("PassTimings len = %d (%+v), want 2", len(got), got)
+	}
+	if got[0].Label != "light" || got[0].PassIndex != 0 || got[0].QueryID != 0 || got[0].Duration != 250*time.Microsecond {
+		t.Errorf("got[0] = %+v, want light@0 250us", got[0])
+	}
+	if got[1].Label != "heavy" || got[1].PassIndex != 2 || got[1].QueryID != 99 || got[1].Duration != 250*time.Microsecond {
+		t.Errorf("got[1] = %+v, want heavy@2 q=99 250us", got[1])
+	}
+
+	// Disjoint frame is discarded silently and releases all queries.
+	events = nil
+	ops.disjoint = true
+	ctrl.Submit(driver.GPUFrame{Generation: 1, Passes: []driver.GPUPass{{TimingLabel: "dropped"}}})
+	if ops.aliveQuery != 0 {
+		t.Fatalf("disjoint frame leaked %d queries", ops.aliveQuery)
+	}
+	for _, ev := range events {
+		if ev.Kind == driver.GPUEventPassTimings {
+			t.Fatalf("disjoint frame emitted timings: %+v", ev)
+		}
+	}
+
+	// Release cleans up unready pending queries without leaking.
+	ops.disjoint = false
+	ops.ready = false
+	ctrl.Submit(driver.GPUFrame{Generation: 1, Passes: []driver.GPUPass{{TimingLabel: "pending"}}})
+	if ops.aliveQuery == 0 {
+		t.Fatal("expected pending queries before Release")
+	}
+	ctrl.Release()
+	if ops.aliveQuery != 0 || ops.alive != 0 {
+		t.Fatalf("leaks after Release: aliveQuery=%d alive=%d", ops.aliveQuery, ops.alive)
+	}
+}
+
+func TestD3D11CompressedTextureFormatsAndFeatures(t *testing.T) {
+	if !d3d11Features().TextureCompressionBC {
+		t.Fatal("d3d11Features().TextureCompressionBC = false, want true")
+	}
+	cases := []struct {
+		fm   driver.GPUTextureFormat
+		want uint32
+	}{
+		{driver.GPUFormatBC1RGBAUnorm, dxgiFmtBC1Unorm},
+		{driver.GPUFormatBC1RGBAUnormSRGB, dxgiFmtBC1UnormSRGB},
+		{driver.GPUFormatBC3RGBAUnorm, dxgiFmtBC3Unorm},
+		{driver.GPUFormatBC3RGBAUnormSRGB, dxgiFmtBC3UnormSRGB},
+		{driver.GPUFormatBC7RGBAUnorm, dxgiFmtBC7Unorm},
+		{driver.GPUFormatBC7RGBAUnormSRGB, dxgiFmtBC7UnormSRGB},
+	}
+	for _, tc := range cases {
+		td, srv, rtv, dsv := d3dTexture2DDescriptor(driver.GPUTextureDesc{
+			Width: 8, Height: 4, Format: tc.fm, Usage: driver.GPUTextureSampled | driver.GPUTextureCopyDst,
+		})
+		if td.format != tc.want || srv.format != tc.want || rtv.format != 0 || dsv.format != 0 {
+			t.Errorf("%s: td=%d srv=%d rtv=%d dsv=%d, want %d", tc.fm, td.format, srv.format, rtv.format, dsv.format, tc.want)
+		}
 	}
 }

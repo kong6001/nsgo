@@ -4,7 +4,6 @@ package macos
 
 import (
 	"math"
-	"strings"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -103,11 +102,11 @@ func (s *surface) chromeItem(it *driver.MountItem) {
 		s.window.Send(sel("setTitle:"), apple.NSString(it.Value))
 		s.layoutTrafficLights()
 	case driver.ItemWindow:
-		s.command(it.Window)
+		s.command(it.Window())
 	case driver.ItemMenu:
-		s.setMenu(it.Menu)
+		s.setMenu(it.Menu())
 	case driver.ItemDockMenu:
-		s.setDockMenu(it.Menu)
+		s.setDockMenu(it.Menu())
 	case driver.ItemRecentFile:
 		recentFile(it.Value, it.On)
 	}
@@ -163,13 +162,15 @@ func (s *surface) command(c *driver.WindowCommand) {
 		s.setWorkspaces(c.Workspaces)
 	case driver.WindowOrderFront:
 		if s.kind == driver.SurfacePanel {
-			s.showPanel(s.anchor, s.anchorBounds, s.placement)
+			s.blurTray = c.BlurTray
+			s.showPanel(s.anchor, s.anchorBounds, s.placement, s.align)
 		} else {
 			s.orderFront()
 		}
 	case driver.WindowShow:
 		if s.kind == driver.SurfacePanel {
-			s.showPanel(c.Anchor, c.AnchorBounds, c.Placement)
+			s.blurTray = c.BlurTray
+			s.showPanel(c.Anchor, c.AnchorBounds, c.Placement, c.Align)
 		} else {
 			s.show(c.Anchor)
 		}
@@ -225,12 +226,15 @@ func (s *surface) command(c *driver.WindowCommand) {
 		if s.kind != driver.SurfacePanel {
 			break
 		}
-		s.anchorBounds, s.placement = c.AnchorBounds, c.Placement
+		s.anchor, s.anchorBounds, s.placement, s.align = 0, c.AnchorBounds, c.Placement, c.Align
+		if c.Placement != driver.WindowPlaceDefault {
+			s.panelFramed = false
+		}
 		s.panelMotion.Stop()
 		// Moving a panel that shows leaves the key window as it is.
 		if c.Placement != driver.WindowPlaceDefault && objc.Send[bool](s.window, sel("isVisible")) {
 			frame := objc.Send[apple.CGRect](s.window, sel("frame"))
-			frame.Origin = placePanel(c.AnchorBounds, frame.Size, c.Placement)
+			frame.Origin = placePanel(c.AnchorBounds, frame.Size, c.Placement, c.Align)
 			s.applyPanelFrame(frame)
 		}
 	}
@@ -505,15 +509,12 @@ func (s *surface) takePress(event objc.ID) bool {
 // WindowDrag decides; an input, a scroll view or a view with press or
 // gesture handlers nearer than it keeps the press.
 func (s *surface) dragWindow(event objc.ID) bool {
-	loc := objc.Send[apple.CGPoint](event, selLocationInWindow)
+	loc := eventLocation(event)
 	up := s.native.Send(selSuperview)
 	if up == 0 {
 		return false
 	}
-	p := objc.Send[apple.CGPoint](up, selConvertPoint, loc, objc.ID(0))
-	rawHit = true
-	hit := s.native.Send(sel("hitTest:"), p)
-	rawHit = false
+	hit := s.hitTestAt(loc, true)
 	if !dragsWindow(hit, up) {
 		return false
 	}
@@ -1060,14 +1061,10 @@ func keyEquivalent(shortcut string) (string, uint) {
 	if shortcut == "" {
 		return "", 0
 	}
-	parts := strings.Split(shortcut, "+")
-	name := parts[len(parts)-1]
-	if name == "" && len(parts) > 1 {
-		name = "+" // "mod++"
-	}
+	modifiers, name := driver.SplitKeyStroke(shortcut)
 	const shift, control, option, command = 1 << 17, 1 << 18, 1 << 19, 1 << 20
 	var mods uint
-	for _, m := range parts[:len(parts)-1] {
+	for _, m := range modifiers {
 		switch m {
 		case "mod", "meta":
 			mods |= command

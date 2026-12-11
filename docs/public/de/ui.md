@@ -2,51 +2,57 @@
 title: Komponentenreferenz
 description: Die meistgenutzten Komponenten, ihre Varianten, Zustände und Barrierefreiheit.
 group: Komponenten
-order: 30
+order: 40
 ---
 
-Dies sind die Komponenten von `ui`, im Aussehen von NSGo und dem Theme folgend. Diese Referenz beginnt mit den Komponenten, zu denen eine App zuerst greift; jede Seite beginnt mit dem kürzesten Beispiel und behandelt dann ihre Teile, Zustände und Barrierefreiheit. Die Galerie umfasst jede Komponente, auch solche, die hier noch keine eigene Seite haben.
+Das sind die Komponenten von `ui`: gestylt, mit Theme und barrierefrei. Jede Seite beginnt mit dem kürzesten Beispiel. Die [Galerie](https://nsgo.dev/gallery/) zeigt jede Komponente im Browser.
 
-Die [Galerie](https://nsgo.dev/gallery/) führt im Browser eine Demo jeder Komponente aus.
+## An Geräte und Fenster anpassen
+
+Komponenten haben auf jedem Gerät dieselbe Größe, Form und Optik. `ui.SetAdapt` an der Wurzel passt sie an, jede Art für sich:
+
+```go
+func Root(cx *core.Scope) core.Node {
+	ui.SetAdapt(cx, ui.Adapt{Touch: ui.TouchAuto, Compact: ui.CompactAuto, System: ui.SystemAuto})
+	// ...
+}
+```
+
+- `Touch` macht Buttons 40, 44 und 48 Punkte hoch, Felder so hoch wie einen Standard-Button und Formularzeilen mindestens 48 Punkte hoch. `ui.TouchAuto` wendet es auf Touchscreens an, auch im Browser eines Smartphones.
+- `Compact` öffnet Dialoge, Menüs und Picker als Sheets von unten. `ui.CompactAuto` wendet es an, solange das Fenster schmaler als 600 Punkte ist.
+- `System` zeigt den eigenen Schalter der Plattform. `ui.SystemAuto` wendet es auf macOS und iOS an; `ui.SystemOn` nimmt Android hinzu.
+- Jede Art ist aus, bis sie gesetzt wird; `ui.TouchOn` und `ui.CompactOn` wenden sie auf jedem Gerät an. Ein tieferes `SetAdapt` gilt für seinen Teilbaum; um eine Art zu ändern, ändert man `ui.AdaptOf(cx)`.
 
 ## Aktionen
 
-- [Button](ui/button.md): ein Druckknopf, schlicht oder in der Akzentfarbe, und der Icon-Button.
+- [Button](ui/button.md): Buttons, Icon-Buttons und Links.
 
 ## Text und Eingabe
 
-- [Text](ui/text.md): Absätze, Spans, Links, Schriften und Dokumenttext.
-- [Input](ui/input.md): das Textfeld der Plattform, kontrolliert oder nicht.
-- [Checkbox](ui/checkbox.md): ein Kontrollkästchen, aktiviert, deaktiviert oder unbestimmt.
-- [Switch](ui/switch.md): eine Einstellung, die ein- oder ausgeschaltet ist.
-- [Select](ui/select.md): ein Wert aus einer Liste, als Popup oder als Sheet.
-- [Slider](ui/slider.md): ein Wert oder ein Bereich entlang einer Spur.
+- [Text](ui/text.md): Absätze, Spans und Links.
+- [Input](ui/input.md): Textfelder.
+- [Checkbox](ui/checkbox.md), [Switch](ui/switch.md), [Select](ui/select.md) und [Slider](ui/slider.md).
 
 ## Sammlungen
 
-- [List](ui/list.md): Zeilen in beliebiger Anzahl, nur im sichtbaren Bereich gebaut, mit Auswahl und Aktivierung.
-- [Scroll](ui/scroll.md): die Scroll-Ansicht der Plattform, mit Paging, Einrasten, Zoom und Aktualisieren.
+- [List](ui/list.md): beliebig viele Zeilen, mit Auswahl.
+- [Scroll](ui/scroll.md): Scroll-Views mit Paging, Einrasten, Zoom und Aktualisieren.
 
 ## Navigation
 
-- [Tabs](ui/tabs.md): eine Tab-Liste, ein Segmented Control und die Tab-Leiste des Systems.
+- [Tabs](ui/tabs.md): Tab-Listen, segmentierte Steuerelemente und die System-Tab-Leiste.
 
-## Overlays
+## Überlagerungen
 
-- [Dialog](ui/dialog.md): eine modale Fläche, ein Sheet und der Hinweisdialog des Systems.
-- [Menu](ui/menu.md): ein Menü über einen Auslöser, ein Kontextmenü und ihre Einträge.
+- [Dialog](ui/dialog.md): Modale, Sheets und Hinweise.
+- [Menu](ui/menu.md): Menüs und Kontextmenüs.
 
-## Mehr
+## Toasts
 
-Die Galerie deckt den Rest ab: Tabellen, Diagramme, den Code-Editor, Rich Text, das Terminal, das Dock, die Befehlspalette, Farb-, Datums- und Emoji-Auswahl (`ui.EmojiPicker`), Toasts und mehr. Zu jeder gibt es dort eine Demo.
+`ui.Toaster` zeigt kurze Meldungen, die von selbst verschwinden. `Limit` reiht sie ein, `ToastContent.Action` fügt einen Button hinzu, und `Toasts.Style` gestaltet alle neu.
 
-`base/terminal.View` öffnet vorhandene lokale Pfade mit Command+Klick (Control+Klick unter Windows und Linux), so wie es URLs öffnet. Relative Pfade verwenden das über OSC 7 gemeldete Arbeitsverzeichnis der Shell; eine lokale Shell, die keines gemeldet hat, verwendet `terminal.Options.Dir` oder, wenn dieses nicht gesetzt ist, das Home-Verzeichnis. Setzen Sie Dateinamen, die Leerzeichen enthalten, in Anführungszeichen. Entfernte Verzeichnisangaben und Verbindungen ohne Meldung eines lokalen Verzeichnisses werden nicht gegen lokale Dateien aufgelöst. Dateien und Ordner verwenden `Scope.OpenFile`; URL-Links laufen weiterhin über `Scope.OpenURL` und den URL-Handler des einbettenden Hosts.
+## Mehr in der Galerie
 
-`base/terminal.View` verweigert Programmen standardmäßig das Lesen und Schreiben der Zwischenablage. Setzen Sie `AllowClipboardRead` und `AllowClipboardWrite` nur, wenn die App dies erlaubt; das `AccessClipboard` des anfragenden Views gilt weiterhin. Dieselben Props stehen beim `Terminal` von TSX zur Verfügung und können sich ändern, ohne dessen Sitzung neu zu starten. Apps stellen die Oberfläche für die Zustimmung bereit. Ein ausdrückliches Einfügen durch die Nutzerin oder den Nutzer bietet unabhängig davon Programmen, die das Kitty-Zwischenablageprotokoll (Modus 5522) verwenden, einen Text-/PNG-Schnappschuss an; dessen Einmalpasswort kann nur diesen Schnappschuss lesen. Programme ohne diesen Modus erhalten gewöhnlichen Text im Bracketed-Paste-Format. Ob Bilder in der Zwischenablage verfügbar sind, richtet sich nach den Zwischenablagediensten der Plattform; die primäre Auswahl von X11 wird nicht bereitgestellt.
+Tabellen, Diagramme, ein Code-Editor, Rich Text, ein Terminal, ein Dock, eine Befehlspalette sowie Farb-, Datums- und Emoji-Auswahl.
 
-## Wie es weitergeht
-
-- [Komponenten und Zustand](components.md): wie eine Komponente Elemente zurückgibt und wie Signale sie aktualisieren.
-- [Styles und Themes](styles.md): das Theme, aus dem Komponenten ihre Farben beziehen.
-- [Komponenten ohne Design](authoring/base.md): dieselben Steuerelemente ohne Aussehen, für ein eigenes Aussehen.
-- [Barrierefreiheit](accessibility.md): Labels, Rollen und Werte für jedes Steuerelement.
+Einige größere Komponenten lassen sich zum Bearbeiten in deine App kopieren: Chat, Code-Editor, Commit-Graph, Diff-Ansicht, Dateiauswahl, Flussdiagramm, Rich-Editor und Terminal. Siehe [Komponenten kopieren](copying-components.md).

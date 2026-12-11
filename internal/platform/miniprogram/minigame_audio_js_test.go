@@ -16,7 +16,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
-// standInAudioHost is a mini game's API for audio, answering asynchronously as hosts do: WebAudioContexts whose nodes record what was asked of them and whose decodeAudioData takes callbacks (a first byte 0xEE fails to decode; otherwise a byte is a tenth of a second of stereo at 1000 frames a second), InnerAudioContexts whose events tests emit, a FileSystemManager over files, and a request that fails for a URL with "missing" in it.
+// standInAudioHost is a mini game's API for audio, answering asynchronously as most hosts do (with api.synchronous set, InnerAudioContexts call their listeners from within the call that caused the event, as WeChat's developer tools do): WebAudioContexts whose nodes record what was asked of them and whose decodeAudioData takes callbacks (a first byte 0xEE fails to decode; otherwise a byte is a tenth of a second of stereo at 1000 frames a second), InnerAudioContexts whose events tests emit, a FileSystemManager over files, and a request that fails for a URL with "missing" in it.
 const standInAudioHost = `
 const later = (f) => setTimeout(f, 0)
 const api = { contexts: [], inners: [], files: {}, options: [], requests: [], env: { USER_DATA_PATH: 'wxfile://usr' } }
@@ -59,7 +59,7 @@ api.createInnerAudioContext = () => {
     c['on' + n] = (f) => { c.listeners[n] = f }
     c['off' + n] = () => { delete c.listeners[n] }
   }
-  c.emit = (n, arg) => later(() => c.listeners[n] && c.listeners[n](arg))
+  c.emit = (n, arg) => api.synchronous ? c.listeners[n] && c.listeners[n](arg) : later(() => c.listeners[n] && c.listeners[n](arg))
   c.play = () => { c.calls.push('play'); c.emit('Play') }
   c.pause = () => { c.calls.push('pause'); c.emit('Pause') }
   c.seek = (s) => { c.calls.push('seek ' + s); c.currentTime = s }
@@ -208,9 +208,10 @@ func TestMiniGameSoundDecodesOnceAndPlaysThroughAGain(t *testing.T) {
 	}
 	src := ctx.Get("sources").Index(0)
 	gain := src.Get("connected").Index(0)
+	master := gain.Get("connected").Index(0)
 	if src.Get("playbackRate").Get("value").Float() != 1.5 || gain.Get("gain").Get("value").Float() != 0.5 ||
-		gain.Get("connected").Index(0).Get("kind").String() != "destination" {
-		t.Fatal("the voice is not a buffer source at its rate through a gain at its volume to the destination")
+		master.Get("kind").String() != "gain" || master.Get("connected").Index(0).Get("kind").String() != "destination" {
+		t.Fatal("the voice is not a buffer source at its rate through a gain at its volume to the master output destination")
 	}
 	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackStop, Playback: 7})
 	if e := h.wait(1, driver.AudioPlaybackEnded); e.Playback != 7 || !src.Get("stopped").Truthy() {
@@ -356,6 +357,27 @@ func TestMiniGamePlayerOverInnerAudioContext(t *testing.T) {
 	h.do(9, driver.AudioRequest{Command: driver.AudioClose})
 	if !c.Get("destroyed").Truthy() || h.api.Get("files").Get("wxfile://usr/nsgo-audio-1.wav").Truthy() {
 		t.Error("closing did not destroy the context and remove its file")
+	}
+}
+
+// TestMiniGamePlayerOnAHostThatCallsBackSynchronously checks a host whose InnerAudioContext calls onPlay and onPause from within play and pause, which Go calls with the lock held: the player hears of them once the call has returned, in order, instead of deadlocking on the lock.
+func TestMiniGamePlayerOnAHostThatCallsBackSynchronously(t *testing.T) {
+	h := newAudioHarness(t)
+	h.api.Set("synchronous", true)
+	wav := append([]byte("RIFF\x00\x00\x00\x00WAVE"), 1, 2, 3)
+	h.do(4, driver.AudioRequest{Command: driver.AudioOpen, Source: driver.ImageSource{Data: wav}})
+	h.do(4, driver.AudioRequest{Command: driver.AudioResume})
+	c := h.inner(0)
+	c.Set("duration", 3)
+	c.Call("emit", "Canplay")
+	h.wait(4, driver.AudioOpened)
+	h.wait(4, driver.AudioPlaying)
+	h.do(4, driver.AudioRequest{Command: driver.AudioPause})
+	letHostAnswer()
+	h.do(4, driver.AudioRequest{Command: driver.AudioResume})
+	letHostAnswer()
+	if paused, playing := h.count(4, driver.AudioPaused), h.count(4, driver.AudioPlaying); paused != 1 || playing != 2 {
+		t.Errorf("pause and resume reported %d pauses and %d plays, want 1 and 2: %+v", paused, playing, h.events)
 	}
 }
 
@@ -571,5 +593,36 @@ return { decodeAudioData: (ab, ok, fail) => new Promise((resolve, reject) => lat
 	}
 	if n := logged.Length(); n > 0 {
 		t.Fatalf("console.error was called: %v", logged.Call("join", " | ").String())
+	}
+}
+
+func TestMiniGamePlaybackPauseResumeAndMono(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, loadData(make([]byte, 30))) // 3.0s
+	h.wait(1, driver.AudioLoaded)
+	ctx := h.api.Get("contexts").Index(0)
+	ctx.Set("currentTime", 10.0)
+
+	h.do(0, driver.AudioRequest{Command: driver.AudioSetMono, Mono: true})
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 1, Rate: 1, Pan: -1})
+	if !h.a.master.Truthy() || h.a.master.Get("channelCount").Int() != 1 || h.a.master.Get("channelCountMode").String() != "explicit" {
+		t.Fatal("mono master gain not configured on mini game")
+	}
+
+	// Pause at t=11.0 (1.0s played), resume at t=16.0 (5.0s later) -> restarts at offset 1.0s.
+	ctx.Set("currentTime", 11.0)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 1})
+	if len(h.a.voices) != 1 || !h.a.voices[0].paused {
+		t.Fatal("voice was not paused")
+	}
+	ctx.Set("currentTime", 16.0)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: 1})
+	sources := ctx.Get("sources")
+	if sources.Length() < 2 {
+		t.Fatalf("expected resumed buffer source, got %d sources", sources.Length())
+	}
+	resumedStart := sources.Index(sources.Length() - 1).Get("started")
+	if resumedStart.Length() < 2 || resumedStart.Index(1).Float() != 1.0 {
+		t.Fatalf("resumed source start args = %v, want offset 1.0", resumedStart)
 	}
 }

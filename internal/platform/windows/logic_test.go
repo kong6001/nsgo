@@ -117,6 +117,9 @@ func TestGlobalHotKey(t *testing.T) {
 		{"mod+shift+s", modControl | modShift, 'S', true},
 		{"meta+alt+f12", modWin | modAlt, 0x7B, true},
 		{"ctrl+plus", modControl, 0xBB, true},
+		{"ctrl++", modControl, 0x6B, true},
+		{"shift++", modShift, 0x6B, true},
+		{"ctrl+", 0, 0, false},
 		{"pageup", 0, 0x21, true},
 		{"unknown+a", 0, 0, false},
 		{"shift", 0, 0, false},
@@ -137,6 +140,8 @@ func TestShortcutLabelsUseWindowsNames(t *testing.T) {
 		{"escape", "Esc"},
 		{"f5", "F5"},
 		{"a", "A"},
+		{"mod++", "Ctrl++"},
+		{"+", "+"},
 	} {
 		if got := shortcutLabel(c.key); got != c.want {
 			t.Errorf("shortcutLabel(%q) = %q, want %q", c.key, got, c.want)
@@ -358,15 +363,15 @@ func TestWheelTurnsTheViewsAlongItsAxis(t *testing.T) {
 		frame: driver.Bounds{Origin: driver.Point{X: 10, Y: 10}, Size: driver.Size{Width: 80, Height: 80}},
 		size:  driver.Size{Width: 300, Height: 80}}
 	under := []*view{vertical, horizontal}
-	if v, to := wheelTurn(under, -1, false); v != vertical || to.Y != 48 || to.X != 0 {
-		t.Fatalf("vertical wheel = %v at %v, want the vertical view at Y 48", v, to)
+	if v, to := wheelTurn(under, -1, false); v != vertical || to.Y != 99 || to.X != 0 {
+		t.Fatalf("vertical wheel = %v at %v, want the vertical view at Y 99", v, to)
 	}
-	if v, to := wheelTurn(under, 1, true); v != horizontal || to.X != 48 || to.Y != 0 {
-		t.Fatalf("tilt = %v at %v, want the horizontal view at X 48", v, to)
+	if v, to := wheelTurn(under, 1, true); v != horizontal || to.X != 99 || to.Y != 0 {
+		t.Fatalf("tilt = %v at %v, want the horizontal view at X 99", v, to)
 	}
 	// A horizontal view takes a vertical wheel where none is vertical.
-	if v, to := wheelTurn([]*view{horizontal}, -1, false); v != horizontal || to.X != 48 {
-		t.Fatalf("vertical wheel over a row = %v at %v, want the horizontal view at X 48", v, to)
+	if v, to := wheelTurn([]*view{horizontal}, -1, false); v != horizontal || to.X != 99 {
+		t.Fatalf("vertical wheel over a row = %v at %v, want the horizontal view at X 99", v, to)
 	}
 	// At the vertical view's end, the wheel does not go to the row inside.
 	vertical.offset.Y = 200
@@ -431,13 +436,22 @@ func TestMenuKeysSkipEditingRolesAndKeepTheFirst(t *testing.T) {
 
 func TestMenuShortcutsLeaveFieldsTheirKeys(t *testing.T) {
 	w := &window{chrome: chrome{keys: map[string]menuRef{}}}
-	w.menuKeys([]driver.MenuEntry{{Label: "Run", Shortcut: "mod+r", NotInText: true}})
+	w.menuKeys([]driver.MenuEntry{
+		{Label: "Run", Shortcut: "mod+r", NotInText: true},
+		{Role: driver.MenuUndo, ID: 7},
+	})
 	if ref := w.chrome.keys["mod+r"]; !ref.notInText {
 		t.Fatalf("mod+r = %+v", ref)
+	}
+	if ref, ok := w.chrome.keys["mod+z"]; !ok || ref.id != 7 || ref.role != driver.MenuUndo {
+		t.Fatalf("mod+z = %+v, %v", ref, ok)
 	}
 	w.focus = &textInput{}
 	if w.menuShortcut("mod+r") {
 		t.Fatal("the menu took a focused field's key")
+	}
+	if w.menuShortcut("mod+z") {
+		t.Fatal("the menu took an editing role shortcut while a field had focus")
 	}
 }
 
@@ -1247,7 +1261,7 @@ func TestFrameTransitionMovesOnlyItsView(t *testing.T) {
 	w := &window{animator: driver.NewAnimator(func(driver.Event) {}), drops: map[*view]bool{}, hosts: map[*component]bool{}}
 	frame := func(id driver.NodeID, width driver.Points, tr *driver.LayoutTransition) driver.MountItem {
 		return driver.MountItem{Kind: driver.ItemFrame, ID: id, Frame: driver.Bounds{Size: driver.Size{Width: width, Height: 10}},
-			Transition: tr}
+			Payload: tr}
 	}
 	w.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
 		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
@@ -2130,13 +2144,13 @@ func TestPreciseScrollDeliversTouchpadPhasesToOnWheel(t *testing.T) {
 	}
 	wheelView.deleted = false
 
-	// Real mouse-wheel wheelTaken still scales by wheelNotch (99pt/notch) with GestureChanged.
+	// Real mouse-wheel wheelTaken still scales by wheelStep (99pt/notch) with GestureChanged.
 	events = nil
 	if !w.wheelTaken(at, 120, false, 0) {
 		t.Fatal("wheelTaken returned false for real wheel notch")
 	}
-	if len(events) != 1 || events[0].Phase != driver.GestureChanged || events[0].Precise || events[0].Delta != (driver.Point{Y: wheelNotch}) {
-		t.Fatalf("real wheelTaken event = %+v, want GestureChanged Precise:false Delta:{0 %v}", events, wheelNotch)
+	if len(events) != 1 || events[0].Phase != driver.GestureChanged || events[0].Precise || events[0].Delta != (driver.Point{Y: wheelStep(false)}) {
+		t.Fatalf("real wheelTaken event = %+v, want GestureChanged Precise:false Delta:{0 %v}", events, wheelStep(false))
 	}
 }
 
@@ -2426,4 +2440,97 @@ func TestWindowDragAtBacktracksPastNonHittingSiblings(t *testing.T) {
 	if w.windowDragAt(driver.Point{X: 400, Y: 20}) {
 		t.Fatal("windowDragAt(transformed pressable child over title bar) = true, want false")
 	}
+}
+
+// TestScrollByCarriesAGlide inserts rows above a view a finger let go,
+// as an anchored Scroll does: the glide goes on from the shifted offset
+// and stops at the content's new edges.
+func TestScrollByCarriesAGlide(t *testing.T) {
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+	for _, c := range []struct {
+		name             string
+		offset, velocity driver.Points
+		insert           driver.Points
+		want             driver.Points // where it stops; 0 for where it would have plus insert
+	}{
+		{name: "down", offset: 2500, velocity: 1, insert: 960},
+		{name: "down to the new end", offset: 5300, velocity: 1.5, insert: 960, want: 6560},
+		{name: "up to the top", offset: 300, velocity: -1.5, insert: 100, want: -1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, scroll := scrollByWindow(eng)
+			scroll.offset.Y = c.offset
+			start := time.Now()
+			lo, hi := scrollbar.Limits(&scroll.scroll, scroll.frame.Size, scroll.size, false)
+			m := scrollbar.Release(&scroll.scroll, scroll.frame.Size, scroll.size, scroll.offset, float32(c.velocity), lo, hi, start)
+			scroll.glide = &m
+			end := start.Add(10 * time.Second)
+			want := c.want
+			if want == 0 {
+				ref := m
+				at, _ := ref.At(end)
+				want = at + c.insert
+			} else if want < 0 {
+				want = 0
+			}
+
+			w.stepGlide(scroll, start.Add(50*time.Millisecond), true)
+			before := scroll.offset.Y
+			scroll.size.Height += c.insert
+			w.scrollBy(scroll, driver.Point{Y: c.insert})
+			if got := scroll.offset.Y; got != before+c.insert {
+				t.Fatalf("scrollBy moved %v to %v, want %v", before, got, before+c.insert)
+			}
+			w.stepGlide(scroll, start.Add(66*time.Millisecond), true)
+			if step := scroll.offset.Y - before - c.insert; step*c.velocity <= 0 || math.Abs(float64(step)) > 40 {
+				t.Fatalf("the next frame moved %v from the shifted offset %v", step, before+c.insert)
+			}
+			if w.stepGlide(scroll, end, true); scroll.glide != nil {
+				t.Fatal("the glide did not end")
+			}
+			if got := scroll.offset.Y; math.Abs(float64(got-want)) > 0.01 {
+				t.Errorf("it stopped at %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestScrollByCarriesAFingerDrag inserts rows above a view a finger drags:
+// the next move goes on from the shifted offset.
+func TestScrollByCarriesAFingerDrag(t *testing.T) {
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+	w, scroll := scrollByWindow(eng)
+	scroll.offset.Y = 2500
+	w.touchDown(1, driver.Point{X: 100, Y: 300})
+	w.touchMove(driver.Point{X: 100, Y: 250})
+	w.touchMove(driver.Point{X: 100, Y: 240})
+	if got := scroll.offset.Y; got != 2510 {
+		t.Fatalf("the drag moved to %v, want 2510", got)
+	}
+	scroll.size.Height += 960
+	w.scrollBy(scroll, driver.Point{Y: 960})
+	w.touchMove(driver.Point{X: 100, Y: 230})
+	if got := scroll.offset.Y; got != 3480 {
+		t.Fatalf("after rows landed above, the drag moved to %v, want 3480", got)
+	}
+}
+
+// scrollByWindow is a window showing a 400-point scroll view of 6000
+// points of content.
+func scrollByWindow(eng *engine.Engine) (*window, *view) {
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{id: 1, kind: driver.KindView, style: visible, frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 400}}}
+	scroll := &view{
+		id: 2, kind: driver.KindScroll, style: visible, parent: root,
+		frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 400}},
+		size:  driver.Size{Width: 300, Height: 6000},
+	}
+	root.children = []*view{scroll}
+	w := &window{
+		engine: eng, root: root.id, views: []*view{nil, root, scroll},
+		animator: driver.NewAnimator(func(driver.Event) {}), ticking: true,
+	}
+	return w, scroll
 }

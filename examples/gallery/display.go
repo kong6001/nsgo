@@ -134,6 +134,81 @@ func listCard(cx *core.Scope) core.Node {
 	}, Knobs: []core.Node{boolKnob("Multiple", multiple)}}
 }
 
+func swipeActionsCard(cx *core.Scope) core.Node {
+	last := core.NewSignal(cx, "")
+	tr := locales.For(cx)
+	colors := ui.ColorsOf(cx)
+	items := core.NewSignalFunc(cx, slices.Clone(demoPeople[:4]), slices.Equal)
+	group := ui.NewSwipeActionsGroup()
+	return Playground{Title: "SwipeActions", Event: last.Get, Fill: true, Base: baseSwipeActionsForm(cx, last), Stage: func() core.Node {
+		return core.View{Style: core.Style{Gap: 8}, Children: []core.Node{
+			core.List{
+				Style:         core.Style{Height: core.Pt(184)},
+				EstimatedSize: 44,
+				Gap:           4,
+				Count:         func() int { return len(items.Get()) },
+				Key:           func(i int) any { return items.Get()[i] },
+				Row: func(cx *core.Scope, row core.ListRow) core.Node {
+					name := func() string {
+						list := items.Get()
+						if i := row.Index(); i >= 0 && i < len(list) {
+							return list[i]
+						}
+						return ""
+					}
+					return ui.SwipeActions{
+						Group:    group,
+						ResetKey: func() any { return name() },
+						Style:    core.Style{CornerRadius: ui.RadiusControl},
+						LeadingFunc: func() []ui.SwipeAction {
+							cur := name()
+							if cur == "" {
+								return nil
+							}
+							return []ui.SwipeAction{{
+								Label:   tr.MenusArchive(),
+								Icon:    lucide.Archive,
+								Variant: ui.SwipeActionSuccess,
+								OnPress: func() { last.Set(tr.MenusArchive() + ": " + cur) },
+							}}
+						},
+						TrailingFunc: func() []ui.SwipeAction {
+							cur := name()
+							if cur == "" {
+								return nil
+							}
+							return []ui.SwipeAction{{
+								Label:   tr.MenusDelete(),
+								Icon:    lucide.Trash,
+								Variant: ui.SwipeActionDanger,
+								OnPress: func() {
+									last.Set(tr.MenusDelete() + ": " + cur)
+									items.Update(func(list []string) []string {
+										return slices.DeleteFunc(slices.Clone(list), func(s string) bool { return s == cur })
+									})
+								},
+							}}
+						},
+						Child: core.View{
+							Style: core.Style{Height: core.Pt(44), Padding: core.Symmetric(0, 12), Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8},
+							Children: []core.Node{
+								ui.Textf(name, 13, ui.Regular, colors.Text),
+							},
+						},
+					}
+				},
+			},
+			core.Show{
+				When: func() bool { return len(items.Get()) < 4 },
+				Then: func(*core.Scope) core.Node {
+					return ui.Button{Text: tr.SystemRestore(), Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
+						OnPress: func() { items.Set(slices.Clone(demoPeople[:4])) }}
+				},
+			},
+		}}
+	}}
+}
+
 // fileTree is the Tree card's project.
 var fileTree = map[any][]any{"source": {"source/app", "source/lib"}, "source/app": {"main.go", "view.go"}, "source/lib": {"store.go"}, "docs": {"guide.md"}}
 
@@ -174,7 +249,7 @@ func treeCard(cx *core.Scope) core.Node {
 func formFieldCard(cx *core.Scope) core.Node {
 	tr := locales.For(cx)
 	name, email, password := core.NewSignal(cx, ""), core.NewSignal(cx, ""), core.NewSignal(cx, "")
-	return Playground{Title: "FormField", UIOnly: true, Stage: func() core.Node {
+	return Playground{Title: "FormField", Adapt: adaptTouch, UIOnly: true, Stage: func() core.Node {
 		return ui.FormSection{Style: core.Style{Width: core.Pt(320)}, Children: []core.Node{
 			ui.FormField{TestID: "form-field-name", Title: tr.FormName(), Input: base.Input{Value: name.Get, OnChange: name.Set, Placeholder: "Ada Lovelace"}},
 			ui.FormField{Title: tr.FormEMail(), Input: base.Input{Value: email.Get, OnChange: email.Set, KeyboardType: core.KeyboardEmail,
@@ -188,7 +263,7 @@ func formSectionCard(cx *core.Scope) core.Node {
 	tr := locales.For(cx)
 	last := core.NewSignal(cx, "")
 	name, notify := core.NewSignal(cx, ""), core.NewSignal(cx, true)
-	return Playground{Title: "FormSection", UIOnly: true, Event: last.Get, Stage: func() core.Node {
+	return Playground{Title: "FormSection", Adapt: adaptTouch, UIOnly: true, Event: last.Get, Stage: func() core.Node {
 		return ui.FormSection{Title: tr.FormAccount(), Footer: tr.FormSectionFooter(), Style: core.Style{Width: core.Pt(320)}, Children: []core.Node{
 			ui.FormField{Title: tr.FormName(), Input: base.Input{Value: name.Get, OnChange: name.Set, Placeholder: tr.FormEnterYourName()}},
 			ui.FormRow{Icon: lucide.Bell, Title: tr.FormNotifications(),

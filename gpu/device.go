@@ -15,13 +15,22 @@ import (
 )
 
 var (
-	fallbackIDGen atomic.Uint64
-	readbackIDGen atomic.Uint64
+	fallbackIDGen      atomic.Uint64
+	readbackIDGen      atomic.Uint64
+	textureSourceIDGen atomic.Uint64
 )
 
+type pendingTextureSource struct {
+	id   driver.GPUID
+	cx   *core.Scope
+	desc TextureDesc
+	src  core.ImageSource
+	done func(*Texture, error)
+}
+
 // Device owns persistent GPU resources and submits recorded command buffers
-// for one mounted gpu.View (or a standalone SoftwareRenderer).
-// All methods are called on the engine goroutine.
+// for one mounted gpu.View, or a standalone SoftwareRenderer or HardwareRenderer.
+// All methods are called on the engine goroutine, or the renderer's goroutine.
 type Device struct {
 	surf       *core.GPUSurface
 	submitFn   func(driver.GPUFrame)
@@ -35,6 +44,7 @@ type Device struct {
 
 	limits            Limits
 	features          Features
+	adapter           AdapterInfo
 	compressedFormats []TextureFormat
 	surfaceFormat     TextureFormat
 	surfaceColorSpace ColorSpace
@@ -59,6 +69,7 @@ type Device struct {
 	opMu             sync.Mutex
 	pendingOps       []driver.GPUResourceOp
 	readbacks        map[uint64]func(rgba []byte, err error)
+	textureSources   map[uint64]pendingTextureSource
 	lastPassTimings  []PassTiming
 	timestampQueries map[driver.GPUID]*TimestampQuery
 
@@ -89,9 +100,9 @@ type pipelineRefusal struct {
 	passIndex int
 }
 
-// reportRefusals delivers each refusal not reported before as an ErrInvalidDescriptor error, numbering passes from passOffset as the submitted frame does.
+// reportRefusals delivers each refusal not reported before as an ErrInvalidDescriptor error, numbering passes from passOffset as the submitted frame does. In non-release builds without an OnError callback, each refusal is logged once as a warning.
 func (d *Device) reportRefusals(refusals []pipelineRefusal, passOffset int) {
-	if d.onError == nil {
+	if d.onError == nil && !logUnhandledRefusals {
 		return
 	}
 	for _, r := range refusals {
@@ -106,11 +117,16 @@ func (d *Device) reportRefusals(refusals []pipelineRefusal, passOffset int) {
 		if r.label != "" {
 			name = fmt.Sprintf("pipeline %q", r.label)
 		}
-		d.onError(Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("render pass %d: %s does not fit the pass's attachments, so its draws are skipped: %s", passOffset+r.passIndex, name, r.detail)})
+		msg := fmt.Sprintf("render pass %d: %s does not fit the pass's attachments, so its draws are skipped: %s", passOffset+r.passIndex, name, r.detail)
+		if d.onError != nil {
+			d.onError(Error{Code: ErrInvalidDescriptor, Message: msg})
+		} else {
+			logRefusal(msg)
+		}
 	}
 }
 
-func newDevice(surf *core.GPUSurface, scope *core.Scope, gen uint32, w, h int, fmt TextureFormat, colorSpace ColorSpace, framesInFlight int, lim Limits, feat Features, compressed []TextureFormat) *Device {
+func newDevice(surf *core.GPUSurface, scope *core.Scope, gen uint32, w, h int, fmt TextureFormat, colorSpace ColorSpace, framesInFlight int, lim Limits, feat Features, compressed []TextureFormat, adapter AdapterInfo) *Device {
 	if fmt == FormatUndefined {
 		fmt = FormatRGBA8Unorm
 	}
@@ -133,12 +149,14 @@ func newDevice(surf *core.GPUSurface, scope *core.Scope, gen uint32, w, h int, f
 		generation:        gen,
 		limits:            lim,
 		features:          feat,
+		adapter:           adapter,
 		compressedFormats: compressed,
 		surfaceFormat:     fmt,
 		surfaceColorSpace: colorSpace,
 		width:             w,
 		height:            h,
 		readbacks:         map[uint64]func([]byte, error){},
+		textureSources:    map[uint64]pendingTextureSource{},
 		timestampQueries:  map[driver.GPUID]*TimestampQuery{},
 	}
 }
@@ -180,6 +198,8 @@ func (d *Device) invalidate(reason DeviceLostReason, msg string) {
 	}
 	rbs := d.readbacks
 	d.readbacks = map[uint64]func([]byte, error){}
+	tss := d.textureSources
+	d.textureSources = map[uint64]pendingTextureSource{}
 	d.opMu.Unlock()
 
 	d.inFrame = false
@@ -204,6 +224,11 @@ func (d *Device) invalidate(reason DeviceLostReason, msg string) {
 	for _, fn := range rbs {
 		if fn != nil {
 			fn(nil, err)
+		}
+	}
+	for _, req := range tss {
+		if req.done != nil {
+			req.done(nil, err)
 		}
 	}
 }
@@ -289,6 +314,84 @@ func (d *Device) completeReadback(id uint64, pixels []byte, errMsg string) {
 		return
 	}
 	fn(pixels, nil)
+}
+
+func (d *Device) completeTextureSource(ev *driver.GPUEvent) {
+	if d == nil || ev == nil || ev.RequestID == 0 {
+		return
+	}
+	d.opMu.Lock()
+	req, ok := d.textureSources[ev.RequestID]
+	if ok {
+		delete(d.textureSources, ev.RequestID)
+	}
+	d.opMu.Unlock()
+	if !ok {
+		return
+	}
+	if ev.ErrorCode != 0 || ev.ImageError != "" || ev.Message != "" {
+		if req.cx != nil && req.cx.Disposed() {
+			return
+		}
+		if req.done != nil {
+			code := ErrorCode(ev.ErrorCode)
+			if code == 0 {
+				code = ErrFailed
+			}
+			var cause error
+			switch ev.ImageError {
+			case driver.ImageNetwork:
+				cause = core.ImageNetwork
+			case driver.ImageDecode:
+				cause = core.ImageDecode
+			}
+			req.done(nil, Error{Code: code, Message: ev.Message, Cause: cause})
+		}
+		return
+	}
+	if !d.alive() {
+		if req.done != nil {
+			req.done(nil, Error{Code: ErrDeviceLost, Message: "device is lost or disposed"})
+		}
+		return
+	}
+	if req.cx != nil && req.cx.Disposed() {
+		d.enqueueOp(driver.GPUResourceOp{Kind: driver.GPUOpDestroyTexture, ID: req.id})
+		d.flushOpsOnly()
+		return
+	}
+	finalDesc := req.desc
+	finalDesc.Dimension = Dim2D
+	finalDesc.Width = uint32(max(ev.Width, 1))
+	finalDesc.Height = uint32(max(ev.Height, 1))
+	finalDesc.Layers = 1
+	finalDesc.SampleCount = 1
+	finalDesc.MipLevels = max(ev.MipLevels, 1)
+	retained := finalDesc.Retained || d.retainResources
+	var retainedSrc *core.ImageSource
+	if retained {
+		cp := req.src
+		if len(cp.Data) > 0 {
+			cp.Data = slices.Clone(cp.Data)
+		}
+		retainedSrc = &cp
+	}
+	tex := &Texture{
+		dev:         d,
+		id:          req.id,
+		epoch:       d.generation,
+		desc:        finalDesc,
+		retained:    retained,
+		retainedIdx: -1,
+		source:      retainedSrc,
+	}
+	if retained {
+		keepRetained(&d.retainedMu, &d.retainedTextures, tex)
+	}
+	tex.cleanup = d.bindCleanup(req.cx, tex)
+	if req.done != nil {
+		req.done(tex, nil)
+	}
 }
 
 func (d *Device) enqueueOp(op driver.GPUResourceOp) {
@@ -401,11 +504,18 @@ func (d *Device) Limits() Limits { return d.limits }
 // Features returns optional features supported by the device.
 func (d *Device) Features() Features { return d.features }
 
-// Capabilities returns the device's limits, optional features, GPU timestamp query support, and supported compressed texture formats.
+// Adapter returns the active GPU adapter's identity where the platform exposes it.
+func (d *Device) Adapter() AdapterInfo { return d.adapter }
+
+// runsShaderIR reports whether d executes shader IR itself, as the software GPU does, rather than the native sources a PipelineCache holds.
+func (d *Device) runsShaderIR() bool { return d.adapter.API == APISoftware }
+
+// Capabilities returns the device's limits, optional features, adapter identity, GPU timestamp query support, and supported compressed texture formats.
 func (d *Device) Capabilities() DeviceCapabilities {
 	return DeviceCapabilities{
 		Limits:            d.limits,
 		Features:          d.features,
+		Adapter:           d.adapter,
 		TimestampQueries:  d.features.TimestampQueries,
 		CompressedFormats: slices.Clone(d.compressedFormats),
 	}
@@ -641,6 +751,7 @@ type Texture struct {
 	retained     bool
 	retainedIdx  int
 	shadowWrites []retainedTextureWrite
+	source       *core.ImageSource
 	cleanup      func()
 	closed       bool
 	// external marks a texture from ImportTexture, which is only sampled.
@@ -675,6 +786,7 @@ func (t *Texture) Close() error {
 	}
 	t.closed = true
 	t.shadowWrites = nil
+	t.source = nil
 	unbind(&t.cleanup)
 	if t.dev != nil {
 		forgetRetained(&t.dev.retainedMu, &t.dev.retainedTextures, t)
@@ -1283,10 +1395,78 @@ func (d *Device) CreateTexture(cx *core.Scope, desc TextureDesc) (*Texture, erro
 	return tex, nil
 }
 
-// CreateTextureFromImage allocates a 2D texture from an ImageSource with Pixels and uploads its RGBA pixels.
+// CreateTextureFromImage allocates a 2D texture from an ImageSource with Pixels, Compressed, or KTX2 Data and uploads its contents.
+// For Compressed (or KTX2 Data), if desc.Format is FormatUndefined and the device supports the compressed format, all mip levels are uploaded directly; if desc.Format is uncompressed or the device lacks the compressed format, level 0 is decoded to RGBA once.
 func (d *Device) CreateTextureFromImage(cx *core.Scope, src core.ImageSource, desc TextureDesc) (*Texture, error) {
+	comp := src.Compressed
+	if comp == nil && driver.IsKTX2(src.Data) {
+		parsed, err := driver.ParseKTX2(src.Data)
+		if err != nil {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: err.Error()}
+		}
+		comp = parsed
+	}
+	if comp != nil {
+		compFmt := TextureFormat(driver.CompressedGPUFormat(comp.Format))
+		if !compFmt.IsCompressed() || comp.Width == 0 || comp.Height == 0 || comp.LevelCount() == 0 {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromImage: invalid CompressedImage"}
+		}
+		if desc.Width == 0 {
+			desc.Width = comp.Width
+		}
+		if desc.Height == 0 {
+			desc.Height = comp.Height
+		}
+		if desc.Usage == 0 {
+			desc.Usage = TextureSampled | TextureCopyDst
+		}
+		useCompressed := false
+		if desc.Format == FormatUndefined {
+			if d.SupportsCompressedFormat(compFmt) {
+				desc.Format = compFmt
+				useCompressed = true
+			} else if compFmt.IsSRGB() {
+				desc.Format = FormatRGBA8UnormSRGB
+			} else {
+				desc.Format = FormatRGBA8Unorm
+			}
+		} else if desc.Format.IsCompressed() {
+			if desc.Format != compFmt {
+				return nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("CreateTextureFromImage: descriptor format %s does not match compressed image format %s", desc.Format, compFmt)}
+			}
+			useCompressed = true
+		}
+		if useCompressed {
+			if desc.MipLevels == 0 {
+				desc.MipLevels = uint32(comp.LevelCount())
+			}
+			tex, err := d.CreateTexture(cx, desc)
+			if err != nil {
+				return nil, err
+			}
+			n := min(int(desc.MipLevels), comp.LevelCount())
+			for i := range n {
+				lv, ok := comp.Level(i)
+				if !ok {
+					break
+				}
+				d.WriteTexture(tex, TextureCopy{Texture: tex, MipLevel: uint32(i)}, lv.Data, DataLayout{BytesPerRow: lv.BytesPerRow})
+			}
+			return tex, nil
+		}
+		rgba, err := driver.DecodeCompressedImageToRGBA(comp)
+		if err != nil {
+			return nil, Error{Code: ErrInvalidDescriptor, Message: err.Error()}
+		}
+		tex, err := d.CreateTexture(cx, desc)
+		if err != nil {
+			return nil, err
+		}
+		d.WriteTextureRGBA(tex, 0, 0, rgba)
+		return tex, nil
+	}
 	if src.Pixels == nil {
-		return nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromImage requires ImageSource.Pixels"}
+		return nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromImage requires ImageSource.Pixels or ImageSource.Compressed"}
 	}
 	if desc.Format.IsCompressed() {
 		return nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromImage requires an uncompressed format"}
@@ -1310,6 +1490,180 @@ func (d *Device) CreateTextureFromImage(cx *core.Scope, src core.ImageSource, de
 	}
 	d.WriteTextureRGBA(tex, 0, 0, src.Pixels)
 	return tex, nil
+}
+
+// CreateTextureFromSource asynchronously loads and decodes src with the
+// platform's image decoder (ImageBitmap on the web, CGImageSource on Apple,
+// BitmapFactory on Android, imagedecode on Windows and Linux) and invokes done
+// with the resulting 2D Texture on the engine goroutine, or in a
+// HardwareRenderer's WaitIdle. Sources with Pixels upload synchronously on the
+// existing path.
+//
+// Set TextureDesc.Format to FormatRGBA8Unorm (default when FormatUndefined) or
+// FormatRGBA8UnormSRGB (or BGRA8 equivalents where supported), TextureDesc.AlphaMode
+// to AlphaPremultiplied (default) or AlphaStraight, and TextureDesc.GenerateMipmaps
+// to build mip levels from the decoded image. Fetch and decode failures wrap
+// core.ImageNetwork and core.ImageDecode.
+func (d *Device) CreateTextureFromSource(cx *core.Scope, src core.ImageSource, desc TextureDesc, done func(*Texture, error)) {
+	if done == nil {
+		return
+	}
+	if !d.alive() {
+		done(nil, Error{Code: ErrDeviceLost, Message: "device is lost or disposed"})
+		return
+	}
+	if src.Empty() {
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromSource requires a non-empty ImageSource"})
+		return
+	}
+	if src.Offscreen != nil {
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromSource does not support OffscreenCanvas sources"})
+		return
+	}
+	if desc.Dimension != Dim2D {
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromSource requires Dim2D texture dimension"})
+		return
+	}
+	if desc.Layers > 1 {
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("CreateTextureFromSource requires single-layer 2D texture, got %d layers", desc.Layers)})
+		return
+	}
+	if desc.Depth > 1 {
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromSource does not support 3D textures"})
+		return
+	}
+	if desc.SampleCount > 1 {
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromSource does not support multisampled textures"})
+		return
+	}
+	if desc.Format == FormatUndefined {
+		desc.Format = FormatRGBA8Unorm
+	}
+	switch desc.Format {
+	case FormatRGBA8Unorm, FormatRGBA8UnormSRGB, FormatBGRA8Unorm, FormatBGRA8UnormSRGB:
+	default:
+		done(nil, Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("CreateTextureFromSource does not support texture format %s", desc.Format)})
+		return
+	}
+	if !d.SupportsFormat(desc.Format) {
+		done(nil, Error{Code: ErrUnsupported, Message: fmt.Sprintf("texture format %s is not supported on this device", desc.Format)})
+		return
+	}
+	if desc.Usage == 0 {
+		desc.Usage = TextureSampled | TextureCopyDst
+	}
+	if desc.Usage&TextureStorageBinding != 0 && !d.features.StorageTextures {
+		done(nil, Error{Code: ErrUnsupported, Message: "storage textures are not supported on this device"})
+		return
+	}
+
+	if src.Pixels != nil {
+		b := src.Pixels.Bounds()
+		if b.Dx() <= 0 || b.Dy() <= 0 {
+			done(nil, Error{Code: ErrInvalidDescriptor, Message: "CreateTextureFromSource requires non-empty ImageSource.Pixels"})
+			return
+		}
+		if desc.Width == 0 {
+			desc.Width = uint32(b.Dx())
+		}
+		if desc.Height == 0 {
+			desc.Height = uint32(b.Dy())
+		}
+		if desc.GenerateMipmaps && desc.MipLevels == 0 {
+			desc.MipLevels = MaxMipLevels(desc.Width, desc.Height)
+		}
+		tex, err := d.CreateTexture(cx, desc)
+		if err != nil {
+			done(nil, err)
+			return
+		}
+		uploadImg := preparePixelsForTexture(src.Pixels, desc.Format, desc.AlphaMode)
+		d.WriteTextureRGBA(tex, 0, 0, uploadImg)
+		if desc.GenerateMipmaps && tex.desc.MipLevels > 1 {
+			if d.features.MipmapGeneration {
+				_ = d.GenerateMipmaps(tex)
+			} else {
+				chain := GenerateMipChainRGBA(uploadImg, tex.desc.MipLevels)
+				for lvl := 1; lvl < len(chain); lvl++ {
+					d.WriteTextureRGBA(tex, uint32(lvl), 0, chain[lvl])
+				}
+			}
+		}
+		done(tex, nil)
+		return
+	}
+
+	prepared, err := core.PrepareImageSource(cx, src)
+	if err != nil {
+		done(nil, err)
+		return
+	}
+	lbl := debugLabel(desc.Label)
+	desc.Label = lbl
+	desc.Dimension = Dim2D
+	desc.Layers = 1
+	desc.SampleCount = 1
+
+	id := d.nextID()
+	reqID := textureSourceIDGen.Add(1)
+	wireSrc := prepared
+	if len(wireSrc.Data) > 0 {
+		wireSrc.Data = slices.Clone(wireSrc.Data)
+	}
+	d.opMu.Lock()
+	d.textureSources[reqID] = pendingTextureSource{
+		id:   id,
+		cx:   cx,
+		desc: desc,
+		src:  wireSrc,
+		done: done,
+	}
+	d.pendingOps = append(d.pendingOps, driver.GPUResourceOp{
+		Kind: driver.GPUOpCreateTextureFromSource,
+		ID:   id,
+		TextureSource: &driver.GPUTextureSourceDesc{
+			RequestID:       reqID,
+			Source:          wireSrc,
+			Label:           lbl,
+			Format:          driver.GPUTextureFormat(desc.Format),
+			Usage:           driver.GPUTextureUsage(desc.Usage),
+			MipLevels:       desc.MipLevels,
+			GenerateMipmaps: desc.GenerateMipmaps,
+			AlphaMode:       driver.GPUAlphaMode(desc.AlphaMode),
+		},
+	})
+	d.opMu.Unlock()
+	d.flushOpsOnly()
+}
+
+func preparePixelsForTexture(src *image.RGBA, format TextureFormat, alpha AlphaMode) *image.RGBA {
+	swapRB := format == FormatBGRA8Unorm || format == FormatBGRA8UnormSRGB
+	if alpha == AlphaPremultiplied && !swapRB {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			si := src.PixOffset(b.Min.X+x, b.Min.Y+y)
+			di := out.PixOffset(x, y)
+			r, g, bl, a := src.Pix[si+0], src.Pix[si+1], src.Pix[si+2], src.Pix[si+3]
+			if alpha == AlphaStraight && a > 0 && a < 255 {
+				r = uint8(min((uint32(r)*255+uint32(a)/2)/uint32(a), 255))
+				g = uint8(min((uint32(g)*255+uint32(a)/2)/uint32(a), 255))
+				bl = uint8(min((uint32(bl)*255+uint32(a)/2)/uint32(a), 255))
+			}
+			if swapRB {
+				r, bl = bl, r
+			}
+			out.Pix[di+0] = r
+			out.Pix[di+1] = g
+			out.Pix[di+2] = bl
+			out.Pix[di+3] = a
+		}
+	}
+	return out
 }
 
 // CreateRenderTarget allocates an offscreen render target (color-only, color+depth, depth-only shadow map, or depth/stencil) whose attachments can be rendered to and sampled by subsequent passes, scoped to cx. With SampleCount 4 the color texture is multisampled and a single-sampled Resolve texture is created for sampling; pass Resolve as the color attachment's ResolveTarget (or call Encoder.ResolveTexture) to fill it.
@@ -1666,7 +2020,9 @@ func renderPipelineIR(vertex, fragment ShaderStage) (vs, fs *shaderir.Program, e
 
 	// For a shared WGSL source the fragment must use the selected vertex's
 	// varying layout, even if the two stages name separately compiled modules.
-	if fm != nil && vm.selectEntries != nil && fm.selectEntries != nil && vm.source == fm.source {
+	sameSource := vm == fm || (vm.source != "" && vm.source == fm.source) ||
+		(vm.ir != nil && fm != nil && fm.ir != nil && vm.ir.SourceID != (shaderir.SourceID{}) && vm.ir.SourceID == fm.ir.SourceID)
+	if fm != nil && vm.selectEntries != nil && fm.selectEntries != nil && sameSource {
 		v, f := vertex.EntryPoint, fragment.EntryPoint
 		if v == "" {
 			v = vs.VertexEntry
@@ -1842,6 +2198,20 @@ func (d *Device) preparePipelineDesc(desc PipelineDesc) (driver.GPUPipelineDesc,
 	if err != nil {
 		return driver.GPUPipelineDesc{}, "", err
 	}
+	if desc.Fragment.Module != nil && fs != nil && fs.FragmentVoid {
+		if len(desc.Targets) > 0 {
+			return driver.GPUPipelineDesc{}, "", Error{
+				Code:    ErrInvalidDescriptor,
+				Message: fmt.Sprintf("void @fragment entry point %q returns no color and cannot be used with color targets", fs.FragmentEntry),
+			}
+		}
+		if desc.DepthStencil == nil {
+			return driver.GPUPipelineDesc{}, "", Error{
+				Code:    ErrInvalidDescriptor,
+				Message: fmt.Sprintf("void @fragment entry point %q requires a DepthStencil attachment", fs.FragmentEntry),
+			}
+		}
+	}
 	fragStage := driver.GPUShaderStage{}
 	if desc.Fragment.Module != nil {
 		fragStage = driver.GPUShaderStage{
@@ -1883,7 +2253,7 @@ func (d *Device) CreatePipeline(cx *core.Scope, desc PipelineDesc) (*Pipeline, e
 		return nil, err
 	}
 	if d.cache != nil {
-		art, err := compileOrLoadPipelineArtifacts(d.cache, key, dd)
+		art, err := compileOrLoadPipelineArtifacts(d.cache, key, dd, d.runsShaderIR())
 		if err != nil {
 			return nil, err
 		}
@@ -1948,8 +2318,9 @@ func (d *Device) CreatePipelineAsync(cx *core.Scope, desc PipelineDesc, onReady 
 
 	cache := d.cache
 	gen := d.generation
+	runsIR := d.runsShaderIR()
 	go func() {
-		art, compileErr := compileOrLoadPipelineArtifacts(cache, key, dd)
+		art, compileErr := compileOrLoadPipelineArtifacts(cache, key, dd, runsIR)
 		finish := func() {
 			if p.closed || !d.alive() || gen != d.generation {
 				errOut := compileErr
@@ -2085,6 +2456,25 @@ func (d *Device) restoreRetainedFrom(prev *Device) {
 			Usage:       driver.GPUTextureUsage(t.desc.Usage),
 		}
 		d.enqueueOp(driver.GPUResourceOp{Kind: driver.GPUOpCreateTexture, ID: id, Texture: &dd})
+		if t.source != nil {
+			srcCopy := *t.source
+			if len(srcCopy.Data) > 0 {
+				srcCopy.Data = slices.Clone(srcCopy.Data)
+			}
+			d.enqueueOp(driver.GPUResourceOp{
+				Kind: driver.GPUOpCreateTextureFromSource,
+				ID:   id,
+				TextureSource: &driver.GPUTextureSourceDesc{
+					Source:          srcCopy,
+					Label:           t.desc.Label,
+					Format:          driver.GPUTextureFormat(t.desc.Format),
+					Usage:           driver.GPUTextureUsage(t.desc.Usage),
+					MipLevels:       t.desc.MipLevels,
+					GenerateMipmaps: t.desc.GenerateMipmaps,
+					AlphaMode:       driver.GPUAlphaMode(t.desc.AlphaMode),
+				},
+			})
+		}
 		for _, w := range t.shadowWrites {
 			d.enqueueOp(driver.GPUResourceOp{
 				Kind: driver.GPUOpWriteTexture,
@@ -2260,7 +2650,7 @@ func (d *Device) restoreRetainedFrom(prev *Device) {
 			continue
 		}
 		if d.cache != nil {
-			if art, err := compileOrLoadPipelineArtifacts(d.cache, key, dd); err == nil {
+			if art, err := compileOrLoadPipelineArtifacts(d.cache, key, dd, d.runsShaderIR()); err == nil {
 				dd.CachedArtifacts = art
 			}
 		}
@@ -2847,6 +3237,7 @@ func (e *Encoder) CopyBufferToBuffer(src *Buffer, srcOffset uint64, dst *Buffer,
 	}
 	e.copies = append(e.copies, driver.GPUCopyOp{
 		Kind:      driver.GPUCopyBufferToBuffer,
+		PassIndex: len(e.passes),
 		SrcID:     src.id,
 		DstID:     dst.id,
 		SrcOffset: srcOffset,
@@ -2864,12 +3255,13 @@ func (e *Encoder) CopyBufferToTexture(src BufferCopy, dst TextureCopy, width, he
 		return
 	}
 	e.copies = append(e.copies, driver.GPUCopyOp{
-		Kind:   driver.GPUCopyBufferToTexture,
-		SrcID:  src.Buffer.id,
-		DstID:  dst.Texture.id,
-		Width:  width,
-		Height: height,
-		Layers: max(layers, 1),
+		Kind:      driver.GPUCopyBufferToTexture,
+		PassIndex: len(e.passes),
+		SrcID:     src.Buffer.id,
+		DstID:     dst.Texture.id,
+		Width:     width,
+		Height:    height,
+		Layers:    max(layers, 1),
 		SrcLayout: driver.GPUDataLayout{
 			Offset:       src.Layout.Offset,
 			BytesPerRow:  src.Layout.BytesPerRow,
@@ -2895,12 +3287,13 @@ func (e *Encoder) CopyTextureToTexture(src, dst TextureCopy, width, height, laye
 		return
 	}
 	e.copies = append(e.copies, driver.GPUCopyOp{
-		Kind:   driver.GPUCopyTextureToTexture,
-		SrcID:  src.Texture.id,
-		DstID:  dst.Texture.id,
-		Width:  width,
-		Height: height,
-		Layers: max(layers, 1),
+		Kind:      driver.GPUCopyTextureToTexture,
+		PassIndex: len(e.passes),
+		SrcID:     src.Texture.id,
+		DstID:     dst.Texture.id,
+		Width:     width,
+		Height:    height,
+		Layers:    max(layers, 1),
 		SrcTex: driver.GPUTextureCopy{
 			Texture:    src.Texture.id,
 			MipLevel:   src.MipLevel,
@@ -3253,6 +3646,51 @@ func (p *RenderPass) DrawIndexedInstanced(indexCount, instanceCount, firstIndex 
 	})
 }
 
+func (p *RenderPass) drawIndirect(indexed bool, buf *Buffer, offset uint64) error {
+	if p == nil || p.ended || p.enc == nil || p.enc.dev == nil || p.enc.finished {
+		return Error{Code: ErrInvalidDescriptor, Message: "render pass is closed"}
+	}
+	dev := p.enc.dev
+	if !dev.alive() || p.enc.epoch != dev.generation {
+		return Error{Code: ErrDeviceLost, Message: "device is lost or disposed"}
+	}
+	if p.invalid {
+		return Error{Code: ErrInvalidDescriptor, Message: "render pass is invalid"}
+	}
+	name, argSize, kind := "DrawIndirect", uint64(16), driver.GPUCmdDrawIndirect
+	if indexed {
+		name, argSize, kind = "DrawIndexedIndirect", uint64(20), driver.GPUCmdDrawIndexedIndirect
+	}
+	if !buf.Valid() || buf.dev != dev || buf.epoch != p.enc.epoch {
+		return Error{Code: ErrInvalidDescriptor, Message: name + " requires a live Buffer"}
+	}
+	if buf.usage&UsageIndirect == 0 {
+		return Error{Code: ErrInvalidDescriptor, Message: name + " buffer lacks UsageIndirect"}
+	}
+	if offset%4 != 0 || offset > buf.size || buf.size-offset < argSize {
+		return Error{Code: ErrInvalidDescriptor, Message: fmt.Sprintf("%s offset must be 4-byte aligned with at least %d bytes remaining", name, argSize)}
+	}
+	if !p.drawnBound(indexed) {
+		return nil
+	}
+	p.pass.Commands = append(p.pass.Commands, driver.GPUCommand{
+		Kind:   kind,
+		ID:     buf.id,
+		Offset: offset,
+	})
+	return nil
+}
+
+// DrawIndirect draws primitives whose arguments (vertexCount, instanceCount, firstVertex, firstInstance as four little-endian uint32 values, 16 bytes) are read from buf at byte offset. buf must have UsageIndirect, and offset must be 4-byte aligned with at least 16 bytes remaining.
+func (p *RenderPass) DrawIndirect(buf *Buffer, offset uint64) error {
+	return p.drawIndirect(false, buf, offset)
+}
+
+// DrawIndexedIndirect draws indexed primitives whose arguments (indexCount, instanceCount, firstIndex as uint32, baseVertex as int32, firstInstance as uint32, 20 bytes) are read from buf at byte offset. buf must have UsageIndirect, and offset must be 4-byte aligned with at least 20 bytes remaining.
+func (p *RenderPass) DrawIndexedIndirect(buf *Buffer, offset uint64) error {
+	return p.drawIndirect(true, buf, offset)
+}
+
 // End finishes the render pass and appends it to its owning Encoder.
 func (p *RenderPass) End() {
 	if p.ended {
@@ -3317,7 +3755,10 @@ func (d *Device) Submit(cmds ...*CommandBuffer) {
 		passOffset := len(frame.Passes)
 		d.reportRefusals(cb.refusals, passOffset)
 		appendFrameDebugOps(&frame, cb.debugOps, passOffset)
-		frame.Copies = append(frame.Copies, cb.copies...)
+		for _, cp := range cb.copies {
+			cp.PassIndex += passOffset
+			frame.Copies = append(frame.Copies, cp)
+		}
 		frame.Passes = append(frame.Passes, cb.passes...)
 	}
 	if len(frame.Ops) == 0 && len(frame.Copies) == 0 && len(frame.Passes) == 0 && len(frame.DebugOps) == 0 {
@@ -3338,8 +3779,10 @@ func (d *Device) Submit(cmds ...*CommandBuffer) {
 	d.dispatchFrame(frame)
 }
 
-// ReadTexture asynchronously copies region of tex back to CPU RGBA bytes and
-// invokes fn on the engine goroutine.
+// ReadTexture asynchronously copies region of tex back to CPU bytes and
+// invokes fn on the engine goroutine, or in a HardwareRenderer's WaitIdle.
+//
+// The bytes run top row first, a pixel after another with no row padding, in the same layout on every backend for these formats: the 8-bit RGBA and BGRA formats as four bytes R, G, B, A; FormatRGBA16Float as four little-endian half floats; FormatRGBA32Float as four little-endian float32s; FormatR32Float as one; and FormatRG11B10Float and FormatRGB10A2Unorm as the little-endian uint32 they pack. Metal refuses other formats; for FormatR8Unorm and FormatRG8Unorm, Direct3D 11 returns the bytes the texture stores, and OpenGL and the software GPU four bytes RGBA. The software GPU reads a depth texture back as a little-endian float32 per texel.
 func (d *Device) ReadTexture(tex *Texture, region TextureRegion, fn func(rgba []byte, err error)) {
 	if !d.alive() {
 		if fn != nil {
@@ -3380,7 +3823,7 @@ func (d *Device) ReadTexture(tex *Texture, region TextureRegion, fn func(rgba []
 	d.flushOpsOnly()
 }
 
-// ReadBuffer asynchronously copies size bytes from buf starting at offset back to CPU memory and invokes fn on the engine goroutine. If size is 0, it reads from offset to the end of buf. buf must have UsageCopySrc. Buffer readback is part of the compute feature set: it returns ErrUnsupported when SupportsCompute() is false.
+// ReadBuffer asynchronously copies size bytes from buf starting at offset back to CPU memory and invokes fn on the engine goroutine, or in a HardwareRenderer's WaitIdle. If size is 0, it reads from offset to the end of buf. buf must have UsageCopySrc. Buffer readback is part of the compute feature set: it returns ErrUnsupported when SupportsCompute() is false.
 func (d *Device) ReadBuffer(buf *Buffer, offset, size uint64, fn func(data []byte, err error)) {
 	if !d.alive() {
 		if fn != nil {
@@ -3436,7 +3879,8 @@ func (d *Device) ReadBuffer(buf *Buffer, offset, size uint64, fn func(data []byt
 }
 
 // ReadSurface asynchronously copies the view's current swapchain color buffer
-// back to CPU RGBA bytes and invokes fn on the engine goroutine.
+// back to CPU RGBA bytes and invokes fn on the engine goroutine, or in a
+// HardwareRenderer's WaitIdle.
 func (d *Device) ReadSurface(fn func(rgba []byte, err error)) {
 	if !d.alive() {
 		if fn != nil {

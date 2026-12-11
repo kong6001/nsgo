@@ -60,7 +60,6 @@
 - **Components.** `base` offers unstyled components from buttons to a million-row `DataTable`, charts, flow diagrams, a code editor, a rich-text editor and a terminal, and `ui` gives them NSGo's look.
 - **Platform services.** Navigation, notifications, permissions, pickers, sharing, haptics, in-app purchases, widgets and Live Activities, and on desktops windows, panels, menus, tray icons and global shortcuts.
 - **Localized.** YAML message catalogs with CLDR plurals, numbers and dates, and right-to-left layout.
-- **TSX apps.** Write apps in TSX as NSH does, with hot updates that keep state, and ship them as signed, sandboxed packages a Go app runs.
 - **Tests that act as users do.** `nsgotest` presses, types and reads what is on screen, headless or on each platform with native input and screenshots.
 - **The `nsgo` tool.** Create apps, run them with hot reload and DevTools, and package them for app stores, Flathub and direct downloads with updates.
 - **Small and fast.** A counter app packs to about 8 MB on the desktops and starts faster than NSH, MyGo and GPUI in NSGo's benchmarks.
@@ -77,19 +76,20 @@
 | Windows | Direct2D and DirectWrite | Runs |
 | Linux | GTK 4, Pango and Cairo | Runs |
 | Web | DOM elements, from WebAssembly | Runs |
-| HarmonyOS | ArkUI | Preview |
+| HarmonyOS | ArkUI | Experimental |
 | WeChat, QQ, Alipay and Douyin mini programs | Each platform's views | Experimental, within their 2 MB limit |
+| WeChat and Douyin mini games | A canvas Go paints its views onto | Experimental |
 
 Apps also embed in iOS, Android, Go desktop and web apps of their own. [ARCHITECTURE.md](ARCHITECTURE.md#platforms) says how each target reaches its system.
 
 ## Getting started
 
-With [Go](https://go.dev/dl/) 1.27.4 or later, and Xcode for iOS, tvOS and watchOS, install `nsgo` ([other ways](docs/public/en/getting-started.md#install-nsgo)), then create an app and run it with hot reload:
+With [Go](https://go.dev/dl/) 1.27.5 or later, and Xcode for iOS, tvOS and watchOS, install `nsgo` ([other ways](docs/public/en/getting-started.md#install-nsgo)), then create an app and run it with hot reload:
 
 ```sh
 brew install nsgo-dev/tap/nsgo
 curl -fsSL https://nsgo.dev/install.sh | sh # or, without Homebrew, on macOS and Linux
-nsgo init -module example.com/hello hello   # -template tsx for a TSX app
+nsgo init -module example.com/hello hello
 cd hello
 nsgo dev    # -target web, ios_simulator, tvos_simulator, watchos_simulator, android or miniprogram_wechat to run elsewhere
 nsgo doctor # which targets this machine builds and runs, and what the others lack
@@ -146,7 +146,7 @@ NSGo is early, and its API is not stable yet. [Releases](https://github.com/nsgo
 
 ## Documentation
 
-The [docs](https://nsgo.dev/docs/) cover components and state, layout, styles, navigation, a component reference, TSX apps, localization, testing, embedding, building and shipping; the [live demo](https://nsgo.dev/gallery/) runs the gallery in the browser.
+The [docs](https://nsgo.dev/docs/) cover components and state, layout, styles, navigation, a component reference, localization, testing, embedding, building and shipping; the [live demo](https://nsgo.dev/gallery/) runs the gallery in the browser.
 
 Coding agents learn NSGo from its skill, `bunx skills add nsgo-dev/nsgo`, and read the docs as Markdown from [llms.txt](https://nsgo.dev/llms.txt).
 
@@ -154,6 +154,12 @@ For games, [NSGo Game](https://github.com/nsgo-dev/game) builds 2D and 3D games 
 
 ```sh
 nsgo init platformer2d mygame
+```
+
+For apps in TSX, [NSGo TSX](https://github.com/nsgo-dev/nsgo-tsx) writes them as NSH does, with hot updates that keep state, and ships them as signed, sandboxed packages a Go app runs. Start from its template:
+
+```sh
+nsgo init -template github.com/nsgo-dev/nsgo-tsx#tsx myapp
 ```
 
 ## Development
@@ -176,14 +182,12 @@ Questions, ideas and what you build with NSGo are welcome in nsgo-dev-community,
   <a href="https://t.me/nsgo_dev"><img src="docs/assets/telegram-qr.png" alt="The QR code of the Telegram group @nsgo_dev" width="200"></a>
 </p>
 
-## Sponsors
-
-[Depot](https://depot.dev) sponsors NSGo's CI: its runners build and test NSGo on Linux, macOS and Windows.
+## Star History
 
 <p align="center">
-  <a href="https://depot.dev"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/src/assets/sponsors/depot-dark.svg">
-    <img src="website/src/assets/sponsors/depot-light.svg" alt="Depot" height="40">
+  <a href="https://www.starhistory.link/nsgo-dev/nsgo"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=default&theme=blue">
+    <img src="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=light&theme=blue" alt="Star History Chart" width="100%">
   </picture></a>
 </p>
 

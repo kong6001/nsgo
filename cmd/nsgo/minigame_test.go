@@ -33,16 +33,16 @@ func TestMiniGameSizeLimits(t *testing.T) {
 	cases := []struct {
 		name string
 		mg   miniGamePlatform
-		z    miniGameSizes
+		z    packageSizes
 		want string
 	}{
-		{"fits", wechat, miniGameSizes{main: 3 * mb, module: 20 * mb}, ""},
-		{"main", wechat, miniGameSizes{main: 5 * mb, module: mb}, "the main package is"},
-		{"wechat module has no subpackage limit", wechat, miniGameSizes{main: mb, module: 25 * mb}, ""},
-		{"wechat total", wechat, miniGameSizes{main: mb, module: 20 * mb, subpackages: map[string]int64{"levels": 10 * mb}}, "in all its packages"},
-		{"douyin module", douyin, miniGameSizes{main: mb, module: 21 * mb}, "the module's subpackage (nsgo-app)"},
-		{"douyin subpackage", douyin, miniGameSizes{main: mb, module: mb, subpackages: map[string]int64{"a": mb, "b": 21 * mb}}, "subpackage b is"},
-		{"douyin total", douyin, miniGameSizes{main: mb, module: 15 * mb, subpackages: map[string]int64{"a": 5 * mb}}, "in all its packages"},
+		{"fits", wechat, packageSizes{main: 3 * mb, module: 20 * mb}, ""},
+		{"main", wechat, packageSizes{main: 5 * mb, module: mb}, "the main package is"},
+		{"wechat module has no subpackage limit", wechat, packageSizes{main: mb, module: 25 * mb}, ""},
+		{"wechat total", wechat, packageSizes{main: mb, module: 20 * mb, subpackages: map[string]int64{"levels": 10 * mb}}, "in all its packages"},
+		{"douyin module", douyin, packageSizes{main: mb, module: 21 * mb}, "the module's subpackage (nsgo-app)"},
+		{"douyin subpackage", douyin, packageSizes{main: mb, module: mb, subpackages: map[string]int64{"a": mb, "b": 21 * mb}}, "subpackage b is"},
+		{"douyin total", douyin, packageSizes{main: mb, module: 15 * mb, subpackages: map[string]int64{"a": 5 * mb}}, "in all its packages"},
 	}
 	for _, c := range cases {
 		err := c.mg.checkSizes(c.z)
@@ -114,7 +114,7 @@ func TestMeasureMiniGameSplitsPackages(t *testing.T) {
 	write("resources/a.png", 1000)
 	write("nsgo-app/app.wasm.br", 5000)
 	write("subpackages/levels/resources/l1.yaml", 300)
-	z := measureMiniGame(dir)
+	z := measurePackages(dir)
 	if z.main != 1100 || z.module != 5000 || z.subpackages["levels"] != 300 || z.total() != 6400 {
 		t.Fatalf("sizes = %+v", z)
 	}
@@ -489,4 +489,22 @@ cases.forEach(function (c) {
 h = glHost('WebGL 2.0', true)
 s = minigame.screenContext(h, false)
 check(s.webgl2 === undefined && !s.gl && h.probe === null && h.asked.join() === '2d', 'a game without shaders tried WebGL')`)
+}
+
+// TestMiniGameDeviceReportsTheMenuButton checks that gameDevice reports the host's capsule from getMenuButtonBoundingClientRect, in the screen's points, and leaves it out where the host has no such function or reports an empty frame; the safe area stays the system's either way.
+func TestMiniGameDeviceReportsTheMenuButton(t *testing.T) {
+	vm := runRandomModule(t)
+	loadMiniGameRuntime(t, vm)
+	runJS(t, vm, `var info = { windowWidth: 812, windowHeight: 375, screenWidth: 812, screenHeight: 375, pixelRatio: 3, safeArea: { top: 0, left: 44, right: 768, bottom: 354 } }
+function api(menu) {
+  var a = { getWindowInfo: () => info, getAppBaseInfo: () => info, getDeviceInfo: () => info }
+  if (menu !== undefined) a.getMenuButtonBoundingClientRect = () => menu
+  return a
+}
+var d = minigame.gameDevice(api({ left: 717, top: 8, right: 804, bottom: 40, width: 87, height: 32 }))
+check(JSON.stringify(d.menuButton) === JSON.stringify({ x: 717, y: 8, width: 87, height: 32 }), 'menuButton ' + JSON.stringify(d.menuButton))
+check(d.safeTop === 0 && d.safeRight === 44 && d.safeLeft === 44 && d.safeBottom === 21, 'the safe area took the capsule in: ' + JSON.stringify([d.safeTop, d.safeRight, d.safeBottom, d.safeLeft]))
+check(!('menuButton' in minigame.gameDevice(api())), 'a host without getMenuButtonBoundingClientRect reported a capsule')
+check(!('menuButton' in minigame.gameDevice(api({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }))), 'an empty frame was reported as a capsule')
+check(!('menuButton' in minigame.gameDevice(api(null))), 'a null frame was reported as a capsule')`)
 }

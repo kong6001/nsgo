@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/crc32"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/toolplugin"
 )
 
 func TestSplitTestRun(t *testing.T) {
@@ -153,17 +156,17 @@ func TestSelectedSubtestCounts(t *testing.T) {
 
 func TestTreeOf(t *testing.T) {
 	for in, want := range map[string]string{
-		"":              "",
-		".":             ".",
-		"...":           ".",
-		"./...":         ".",
-		"./core/...":    filepath.FromSlash("./core"),
-		"examples/tsx":  "examples/tsx",
-		"/abs/pkg/...":  filepath.FromSlash("/abs/pkg"),
-		"/...":          "/",
-		"App.tsx":       "App.tsx",
-		"core/x...y":    "core/x...y",
-		"core/...extra": "core/...extra",
+		"":               "",
+		".":              ".",
+		"...":            ".",
+		"./...":          ".",
+		"./core/...":     filepath.FromSlash("./core"),
+		"examples/hello": "examples/hello",
+		"/abs/pkg/...":   filepath.FromSlash("/abs/pkg"),
+		"/...":           "/",
+		"App.fake":       "App.fake",
+		"core/x...y":     "core/x...y",
+		"core/...extra":  "core/...extra",
 	} {
 		if got := treeOf(in); got != want {
 			t.Errorf("treeOf(%q) = %q, want %q", in, got, want)
@@ -582,7 +585,7 @@ func TestForwardedTestFlagsDoNotNameADirectory(t *testing.T) {
 		{[]string{".", "--", "-timeout=20m"}, []string{"."}, []string{"-timeout=20m"}},
 		{[]string{"./core"}, []string{"./core"}, nil},
 		{[]string{".", "./cmd/...", "./ui/...", "--", "-short"}, []string{".", "./cmd/...", "./ui/..."}, []string{"-short"}},
-		{[]string{"App.tsx", "--", "-count=1"}, []string{"App.tsx"}, []string{"-count=1"}},
+		{[]string{"App.fake", "--", "-count=1"}, []string{"App.fake"}, []string{"-count=1"}},
 	} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		if err := fs.Parse(tc.in); err != nil {
@@ -817,23 +820,6 @@ func TestSlow(t *testing.T) { <-make(chan struct{}) }
 	}
 }
 
-func TestTSXTestsSkipOwnTrees(t *testing.T) {
-	dir := t.TempDir()
-	for _, f := range []string{"app/nsgo.yaml", "app/app.test.tsx", "lib/go.mod", "lib/lib.test.tsx", "testdata/x.test.tsx"} {
-		path := filepath.Join(dir, filepath.FromSlash(f))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	p := &project{Dir: dir, bare: true}
-	if file, err := p.tsxTestFile(); err != nil || file != "" {
-		t.Fatalf("tsxTestFile = %q, %v, want none", file, err)
-	}
-}
-
 func TestIsTestName(t *testing.T) {
 	for name, want := range map[string]bool{
 		"Test": true, "TestFeel": true, "Test_x": true, "Test2": true,
@@ -1007,6 +993,117 @@ func TestTestHostError(t *testing.T) {
 	}
 }
 
+func TestTargetHeadlessWarning(t *testing.T) {
+	got := targetHeadlessWarning("example.com/rec/pkg", "macos")
+	for _, want := range []string{"example.com/rec/pkg", "runs headless on macos", `import _ "github.com/nsgo-dev/nsgo"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("targetHeadlessWarning = %q, want %q", got, want)
+		}
+	}
+
+	mod := t.TempDir()
+	sub := filepath.Join(mod, "pkg")
+	writeFiles(t, mod, map[string]string{
+		"go.mod":     "module example.com/rec\n\ngo 1.26\n",
+		"pkg/pkg.go": "package pkg\n",
+	})
+	if got := testPackageName(&project{Dir: mod}); got != "example.com/rec" {
+		t.Errorf("testPackageName(root) = %q, want example.com/rec", got)
+	}
+	if got := testPackageName(&project{Dir: sub}); got != "example.com/rec/pkg" {
+		t.Errorf("testPackageName(sub) = %q, want example.com/rec/pkg", got)
+	}
+	t.Run("relative dir", func(t *testing.T) {
+		t.Chdir(sub)
+		if got := testPackageName(&project{Dir: "."}); got != "example.com/rec/pkg" {
+			t.Errorf("testPackageName(.) = %q, want example.com/rec/pkg", got)
+		}
+	})
+	outside := t.TempDir()
+	if got := testPackageName(&project{Dir: outside}); got != rel(outside) {
+		t.Errorf("testPackageName(outside) = %q, want %q", got, rel(outside))
+	}
+}
+
+// TestTargetTestsWarnWhenRunningHeadless verifies that a desktop target run on
+// a package whose tests do not link github.com/nsgo-dev/nsgo warns naming the
+// package and the blank import fix, while a host-linked package prints no such
+// warning and an unavailable target fails without a spurious headless warning.
+func TestTargetTestsWarnWhenRunningHeadless(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs target executables")
+	}
+	target := map[string]string{"darwin": "macos", "linux": "linux", "windows": "windows"}[runtime.GOOS]
+	if target == "" {
+		t.Skip("needs a desktop target runner")
+	}
+	elsewhere := "windows"
+	if target == "windows" {
+		elsewhere = "linux"
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requires := strings.Replace(string(mod), "module github.com/nsgo-dev/nsgo", "module example.com/lib", 1)
+	requires, _, _ = strings.Cut(requires, "\ntool ")
+	requires += "\nrequire github.com/nsgo-dev/nsgo v0.0.0\n\nreplace github.com/nsgo-dev/nsgo => " + root + "\n"
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":                 requires,
+		"go.sum":                 string(sum),
+		"unhosted/plain_test.go": "package unhosted\n\nimport \"testing\"\n\nfunc TestPlain(t *testing.T) {}\n",
+		"hosted/hosted_test.go":  "package hosted\n\nimport (\n\t\"os\"\n\t\"testing\"\n\n\t_ \"github.com/nsgo-dev/nsgo\"\n)\n\nfunc TestMain(m *testing.M) { os.Exit(m.Run()) }\n\nfunc TestHosted(t *testing.T) {}\n",
+	})
+	p, err := loadForTest(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+
+	var runErr error
+	unhostedOut := captureStderr(t, func() {
+		runErr = runTests(t.Context(), p, testOptions{target: target, patterns: []string{"./unhosted"}})
+	})
+	if runErr != nil {
+		t.Fatalf("unhosted target run failed: %v\n%s", runErr, unhostedOut)
+	}
+	wantWarn := yellow("warn") + " " + targetHeadlessWarning("example.com/lib/unhosted", target)
+	if !strings.Contains(unhostedOut, wantWarn) {
+		t.Errorf("unhosted stderr missing %q:\n%s", wantWarn, unhostedOut)
+	}
+
+	hostedOut := captureStderr(t, func() {
+		runErr = runTests(t.Context(), p, testOptions{target: target, patterns: []string{"./hosted"}})
+	})
+	if runErr != nil {
+		t.Fatalf("hosted target run failed: %v\n%s", runErr, hostedOut)
+	}
+	if strings.Contains(hostedOut, "runs headless") {
+		t.Errorf("hosted stderr printed headless warning:\n%s", hostedOut)
+	}
+
+	elsewhereOut := captureStderr(t, func() {
+		runErr = runTests(t.Context(), p, testOptions{target: elsewhere, patterns: []string{"./unhosted"}})
+	})
+	if runErr == nil {
+		t.Fatalf("target %s unexpectedly succeeded:\n%s", elsewhere, elsewhereOut)
+	}
+	if strings.Contains(elsewhereOut, "runs headless") {
+		t.Errorf("unavailable target %s printed spurious headless warning:\n%s", elsewhere, elsewhereOut)
+	}
+}
+
 // TestBackendTestsLinkTheirHost has the tool see a backend's own tests as linking the test host, which they register without NSGo's root package, which imports the backend and so cannot be imported back; and keeps hostBackends to the backends that register one.
 func TestBackendTestsLinkTheirHost(t *testing.T) {
 	if testing.Short() {
@@ -1084,20 +1181,27 @@ func TestListTestsUsesTargetBuildTags(t *testing.T) {
 		"ios_test.go":     "//go:build ios && nsgotest\n\npackage lib\nimport \"testing\"\nfunc TestIOS(t *testing.T) {}\n",
 		"android_test.go": "//go:build android && nsgotest\n\npackage lib\nimport \"testing\"\nfunc TestAndroid(t *testing.T) {}\n",
 		"desktop_test.go": "//go:build darwin && !ios\n\npackage lib\nimport \"testing\"\nfunc TestDesktop(t *testing.T) {}\n",
-		// The tool adds the TSX tests' file to every target's test build.
-		"app.test.tsx": "",
+		// The tool adds its plugins' test files to every target's test build.
+		"nsgo.yaml": "name: Lib\nplugins:\n  " + fakeTool + ":\n",
+	})
+	writeFiles(t, dir, map[string]string{"go.mod": "module example.com/lib\n\ngo 1.26\n\ntool " + fakeTool + "\n"})
+	ctx, _ := fakePlugins(t, func(req toolplugin.Request) (toolplugin.Response, string) {
+		if req.Hook != toolplugin.Test {
+			return toolplugin.Response{}, ""
+		}
+		return toolplugin.Response{Files: []toolplugin.File{{Name: "plugin_test.go", Content: "package lib\nimport \"testing\"\nfunc TestPlugin(t *testing.T) {}\n"}}}, ""
 	})
 	p, err := loadForTest(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for target, want := range map[string][]string{
-		"ios_simulator": {"ExampleShown", "TestIOS", "TestPortable", "TestTSX"},
-		"android":       {"ExampleShown", "TestAndroid", "TestPortable", "TestTSX"},
-		"macos_arm64":   {"ExampleShown", "TestDesktop", "TestPortable", "TestTSX"},
-		"web":           {"ExampleShown", "TestPortable", "TestTSX"},
+		"ios_simulator": {"ExampleShown", "TestIOS", "TestPlugin", "TestPortable"},
+		"android":       {"ExampleShown", "TestAndroid", "TestPlugin", "TestPortable"},
+		"macos_arm64":   {"ExampleShown", "TestDesktop", "TestPlugin", "TestPortable"},
+		"web":           {"ExampleShown", "TestPlugin", "TestPortable"},
 	} {
-		names, err := listTests(t.Context(), p, target, ".")
+		names, err := listTests(ctx, p, target, ".")
 		slices.Sort(names)
 		if err != nil || !slices.Equal(names, want) {
 			t.Errorf("listTests(%q) = %q, %v; want %q", target, names, err, want)
@@ -1120,7 +1224,7 @@ func TestSaveScreenshotsKeepsNamesAndRejectsDuplicates(t *testing.T) {
 		return out
 	}
 	seen := map[string]bool{}
-	if _, saved, err := saveScreenshots(line("en/my library")+"\n"+line("ja/my library")+"\n", dir, seen); err != nil {
+	if _, saved, err := saveScreenshots(line("en/my library")+"\n"+line("ja/my library")+"\n", dir, seen, nil); err != nil {
 		t.Fatal(err)
 	} else if len(saved) != 2 {
 		t.Fatalf("saved %v, want two screenshots", saved)
@@ -1130,14 +1234,14 @@ func TestSaveScreenshotsKeepsNamesAndRejectsDuplicates(t *testing.T) {
 			t.Errorf("screenshot %s: %v", name, err)
 		}
 	}
-	if _, saved, err := saveScreenshots(line("en/my library")+"\n"+line("after")+"\n", dir, seen); err == nil {
+	if _, saved, err := saveScreenshots(line("en/my library")+"\n"+line("after")+"\n", dir, seen, nil); err == nil {
 		t.Fatal("duplicate screenshot path succeeded")
 	} else if len(saved) != 1 || filepath.Base(saved[0].path) != "after.png" {
 		t.Fatalf("saved %v beside a duplicate, want after.png", saved)
 	}
 	// Two shots of one name in one process, the second larger, fail without corrupting the first.
 	two := strings.Join(chunks("twice", []byte("a larger second shot"), 8), "\n") + "\n"
-	if _, saved, err := saveScreenshots(line("twice")+"\n"+two, dir, map[string]bool{}); err == nil {
+	if _, saved, err := saveScreenshots(line("twice")+"\n"+two, dir, map[string]bool{}, nil); err == nil {
 		t.Fatal("a name shot twice in one process succeeded")
 	} else if len(saved) != 1 {
 		t.Fatalf("saved %v, want the first shot", saved)
@@ -1145,11 +1249,11 @@ func TestSaveScreenshotsKeepsNamesAndRejectsDuplicates(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(dir, "twice.png")); err != nil || len(b) != 8 {
 		t.Fatalf("twice.png holds %d bytes (%v), want the first shot's 8", len(b), err)
 	}
-	if _, _, err := saveScreenshots(line("../outside")+"\n", dir, map[string]bool{}); err == nil {
+	if _, _, err := saveScreenshots(line("../outside")+"\n", dir, map[string]bool{}, nil); err == nil {
 		t.Fatal("parent screenshot path succeeded")
 	}
 	for _, name := range []string{".", "./"} {
-		if _, _, err := saveScreenshots(line(name)+"\n", dir, map[string]bool{}); err == nil {
+		if _, _, err := saveScreenshots(line(name)+"\n", dir, map[string]bool{}, nil); err == nil {
 			t.Errorf("screenshot %q succeeded", name)
 		}
 	}
@@ -1157,7 +1261,7 @@ func TestSaveScreenshotsKeepsNamesAndRejectsDuplicates(t *testing.T) {
 		t.Error("screenshot \".\" wrote a file beside the directory")
 	}
 	// A path an earlier screenshot made a directory cannot be written.
-	if _, saved, err := saveScreenshots(line("shot.png/a")+"\n"+line("shot.png")+"\n", dir, map[string]bool{}); err == nil {
+	if _, saved, err := saveScreenshots(line("shot.png/a")+"\n"+line("shot.png")+"\n", dir, map[string]bool{}, nil); err == nil {
 		t.Fatal("a screenshot over a directory succeeded")
 	} else if len(saved) != 1 {
 		t.Fatalf("saved %v, want only shot.png/a.png", saved)
@@ -1176,25 +1280,25 @@ func TestSaveScreenshotsKeepsNamesAndRejectsDuplicates(t *testing.T) {
 		{"total", cut("total", func(l []string) []string { l[2] = strings.Replace(l[2], parts, "/99 ", 1); return l }), `screenshot "total": chunk 3 declares 99 parts`},
 		{"base64", cut("base64", func(l []string) []string { l[1] = l[1][:len(l[1])-8] + "!!!!!!!!"; return l }), `screenshot "base64": illegal base64`},
 	} {
-		if _, saved, err := saveScreenshots(c.out, dir, map[string]bool{}); err == nil || !strings.Contains(err.Error(), c.want) || len(saved) != 0 {
+		if _, saved, err := saveScreenshots(c.out, dir, map[string]bool{}, nil); err == nil || !strings.Contains(err.Error(), c.want) || len(saved) != 0 {
 			t.Errorf("%s: saved %v, error %v; want %q", c.name, saved, err, c.want)
 		}
 		if _, err := os.Stat(filepath.Join(dir, c.name+".png")); err == nil {
 			t.Errorf("%s: wrote a file", c.name)
 		}
 	}
-	if _, saved, err := saveScreenshots(strings.Join(chunks("complete", png, 8), "\n")+"\n", dir, map[string]bool{}); err != nil || len(saved) != 1 {
+	if _, saved, err := saveScreenshots(strings.Join(chunks("complete", png, 8), "\n")+"\n", dir, map[string]bool{}, nil); err != nil || len(saved) != 1 {
 		t.Fatalf("complete chunks: saved %v, error %v", saved, err)
 	} else if b, _ := os.ReadFile(saved[0].path); string(b) != string(png) {
 		t.Fatalf("complete chunks saved %q, want %q", b, png)
 	}
 	// Names that differ only in case are one file where the volume ignores case.
 	seen = map[string]bool{}
-	if _, _, err := saveScreenshots(line("en/Home")+"\n", dir, seen); err != nil {
+	if _, _, err := saveScreenshots(line("en/Home")+"\n", dir, seen, nil); err != nil {
 		t.Fatal(err)
 	}
 	_, folds := os.Stat(filepath.Join(dir, "en", "home.png"))
-	_, _, err := saveScreenshots(line("en/home")+"\n", dir, seen)
+	_, _, err := saveScreenshots(line("en/home")+"\n", dir, seen, nil)
 	if folds == nil && err == nil {
 		t.Error("en/home overwrote en/Home on a case-insensitive volume")
 	} else if folds != nil && err != nil {
@@ -1217,7 +1321,7 @@ func TestSaveScreenshotsMarksFallback(t *testing.T) {
 	}
 	normalLine := "nsgo-screenshot " + encode("composited") + " 1/1 8:7a0709a4 iVBORw0KGgo="
 	out := normalLine + "\n" + strings.Join(multiFallback, "\n") + "\n"
-	_, saved, err := saveScreenshots(out, dir, map[string]bool{})
+	_, saved, err := saveScreenshots(out, dir, map[string]bool{}, nil)
 	if err != nil {
 		t.Fatalf("saveScreenshots: %v", err)
 	}
@@ -1236,7 +1340,7 @@ func TestSaveScreenshotsMarksFallback(t *testing.T) {
 	// Chunks of one shot that disagree on fallback fail without saving.
 	mixed := append([]string(nil), multiFallback...)
 	mixed[len(mixed)-1] = strings.Replace(mixed[len(mixed)-1], ":fallback ", " ", 1)
-	if _, got, err := saveScreenshots(strings.Join(mixed, "\n")+"\n", dir, map[string]bool{}); err == nil || len(got) != 0 {
+	if _, got, err := saveScreenshots(strings.Join(mixed, "\n")+"\n", dir, map[string]bool{}, nil); err == nil || len(got) != 0 {
 		t.Fatalf("mixed fallback chunks: saved=%v err=%v, want error and no saved file", got, err)
 	}
 }
@@ -1246,8 +1350,8 @@ func TestToolFailureIsTheMessage(t *testing.T) {
 	dir := t.TempDir()
 	shot := "nsgo-screenshot ~" + base64.RawURLEncoding.EncodeToString([]byte("home")) + " 1/1 8:7a0709a4 iVBORw0KGgo=\n"
 	passed := "=== RUN   TestShot\n    shot_test.go:9: took it\n" + shot + shot + "--- PASS: TestShot (0.01s)\nPASS\n"
-	dup, _ := targetResult("TestShot", 0, passed, 0, nil, dir, map[string]bool{})
-	exited, _ := targetResult("TestExit", 0, "=== RUN   TestExit\n--- PASS: TestExit (0.01s)\nPASS\n", 1, nil, dir, map[string]bool{})
+	dup, _ := targetResult("TestShot", 0, passed, 0, nil, dir, map[string]bool{}, nil)
+	exited, _ := targetResult("TestExit", 0, "=== RUN   TestExit\n--- PASS: TestExit (0.01s)\nPASS\n", 1, nil, dir, map[string]bool{}, nil)
 	for _, c := range []struct {
 		res  *testResult
 		want string
@@ -1324,6 +1428,114 @@ func TestJSONWritesTheRawStream(t *testing.T) {
 	}
 	if raw.String() != stream {
 		t.Fatalf("raw stream:\n%s\nwant:\n%s", raw.String(), stream)
+	}
+}
+
+func TestStripVerboseFlag(t *testing.T) {
+	for _, tc := range []struct {
+		args        []string
+		wantRest    []string
+		wantVerbose bool
+		wantSet     bool
+	}{
+		{nil, []string{}, false, false},
+		{[]string{"-v"}, []string{}, true, true},
+		{[]string{"--v"}, []string{}, true, true},
+		{[]string{"-test.v"}, []string{}, true, true},
+		{[]string{"--test.v=true"}, []string{}, true, true},
+		{[]string{"-v=1"}, []string{}, true, true},
+		{[]string{"-v=test2json"}, []string{}, true, true},
+		{[]string{"-v=false"}, []string{}, false, true},
+		{[]string{"-test.v=0"}, []string{}, false, true},
+		{[]string{"-v", "-v=false"}, []string{}, false, true},
+		{[]string{"-v=false", "-v"}, []string{}, true, true},
+		{[]string{"-count=1", "-v", "-short"}, []string{"-count=1", "-short"}, true, true},
+		{[]string{"-v=maybe"}, []string{"-v=maybe"}, false, false},
+		{[]string{"-run", "-v"}, []string{"-run", "-v"}, false, false},
+		{[]string{"-ldflags", "-v"}, []string{"-ldflags", "-v"}, false, false},
+		{[]string{"-args", "-v"}, []string{"-args", "-v"}, false, false},
+		{[]string{"--", "-v"}, []string{"--", "-v"}, false, false},
+		{[]string{"-custom", "val", "-v"}, []string{"-custom", "val"}, true, true},
+	} {
+		rest, verbose, set := stripVerboseFlag(tc.args)
+		if !slices.Equal(rest, tc.wantRest) || verbose != tc.wantVerbose || set != tc.wantSet {
+			t.Errorf("stripVerboseFlag(%q) = %q, %v, %v; want %q, %v, %v",
+				tc.args, rest, verbose, set, tc.wantRest, tc.wantVerbose, tc.wantSet)
+		}
+	}
+}
+
+func TestVerbosePrintsPassingSkippedAndBenchmarkLogs(t *testing.T) {
+	stream := `{"Action":"run","Package":"p","Test":"TestPass"}
+{"Action":"output","Package":"p","Test":"TestPass","Output":"=== RUN   TestPass\n"}
+{"Action":"output","Package":"p","Test":"TestPass","Output":"    x_test.go:10: metric=1\n"}
+{"Action":"output","Package":"p","Test":"TestPass","Output":"        continued\n"}
+{"Action":"output","Package":"p","Test":"TestPass","Output":"--- PASS: TestPass (0.01s)\n"}
+{"Action":"pass","Package":"p","Test":"TestPass","Elapsed":0.01}
+{"Action":"run","Package":"p","Test":"TestQuiet"}
+{"Action":"output","Package":"p","Test":"TestQuiet","Output":"=== RUN   TestQuiet\n"}
+{"Action":"output","Package":"p","Test":"TestQuiet","Output":"--- PASS: TestQuiet (0.00s)\n"}
+{"Action":"pass","Package":"p","Test":"TestQuiet","Elapsed":0}
+{"Action":"run","Package":"p","Test":"TestEmpty"}
+{"Action":"pass","Package":"p","Test":"TestEmpty","Elapsed":0}
+{"Action":"run","Package":"p","Test":"TestSkip"}
+{"Action":"output","Package":"p","Test":"TestSkip","Output":"=== RUN   TestSkip\n"}
+{"Action":"output","Package":"p","Test":"TestSkip","Output":"    x_test.go:20: no gpu\n"}
+{"Action":"output","Package":"p","Test":"TestSkip","Output":"--- SKIP: TestSkip (0.00s)\n"}
+{"Action":"skip","Package":"p","Test":"TestSkip","Elapsed":0}
+{"Action":"run","Package":"p","Test":"BenchmarkLoop"}
+{"Action":"output","Package":"p","Test":"BenchmarkLoop","Output":"=== RUN   BenchmarkLoop\n"}
+{"Action":"output","Package":"p","Test":"BenchmarkLoop","Output":"BenchmarkLoop\n"}
+{"Action":"output","Package":"p","Test":"BenchmarkLoop","Output":"    x_test.go:30: fps=60\n"}
+{"Action":"output","Package":"p","Test":"BenchmarkLoop","Output":"BenchmarkLoop-10 \t 10\t 500 ns/op\n"}
+{"Action":"output","Package":"p","Output":"    x_test.go:30: fps=61\n"}
+{"Action":"output","Package":"p","Output":"BenchmarkLoop-10 \t"}
+{"Action":"output","Package":"p","Output":" 10\t 490 ns/op\n"}
+{"Action":"output","Package":"p","Output":"PASS\n"}
+{"Action":"pass","Package":"p","Elapsed":0.05}
+`
+	var verboseOut bytes.Buffer
+	r := &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, verbose: true, out: &verboseOut}
+	r.read(strings.NewReader(stream))
+	if err := r.finish(testOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantVerbose := margin + "✓ TestPass (10ms)\n" +
+		margin + "    x_test.go:10: metric=1\n" +
+		margin + "        continued\n" +
+		margin + "✓ TestQuiet (0s)\n" +
+		margin + "✓ TestEmpty (0s)\n" +
+		margin + "- TestSkip (0s)\n" +
+		margin + "    x_test.go:20: no gpu\n" +
+		margin + "✓ BenchmarkLoop-10 10 500 ns/op\n" +
+		margin + "    x_test.go:30: fps=60\n" +
+		margin + "✓ BenchmarkLoop-10 10 490 ns/op\n" +
+		margin + "    x_test.go:30: fps=61\n" +
+		margin + "5 passed, 0 failed, 1 skipped\n"
+	if verboseOut.String() != wantVerbose {
+		t.Fatalf("verbose output:\n%s\nwant:\n%s", verboseOut.String(), wantVerbose)
+	}
+
+	var quietOut bytes.Buffer
+	r = &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, out: &quietOut}
+	r.read(strings.NewReader(stream))
+	if err := r.finish(testOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden := range []string{"metric=1", "no gpu", "fps=60", "fps=61"} {
+		if strings.Contains(quietOut.String(), hidden) {
+			t.Errorf("non-verbose output printed %q:\n%s", hidden, quietOut.String())
+		}
+	}
+
+	// Target-style subtest output strips indented --- PASS lines too.
+	target := parseTestOutput("TestOne", 0, "=== RUN   TestOne\n=== RUN   TestOne/sub\n    one_test.go:5: target log\n    --- PASS: TestOne/sub (0.01s)\n--- PASS: TestOne (0.02s)\nPASS\n", 0, nil)
+	var targetOut bytes.Buffer
+	(&testRun{verbose: true, out: &targetOut}).print(target)
+	wantTarget := margin + "✓ TestOne (20ms)\n" +
+		margin + "    one_test.go:5: target log\n"
+	if targetOut.String() != wantTarget {
+		t.Fatalf("target verbose output:\n%s\nwant:\n%s", targetOut.String(), wantTarget)
 	}
 }
 
@@ -1497,5 +1709,49 @@ func TestRunCoversGatesDevClient(t *testing.T) {
 		if got := runCovers(t.Context(), tc.dir, tc.patterns, dev); got != tc.want {
 			t.Errorf("%s: runCovers(%q) = %v, want %v", tc.name, tc.patterns, got, tc.want)
 		}
+	}
+}
+
+// An iPhone's test host saves a screenshot to a file in its container and prints only where it is, since devicectl's console drops a burst of chunks; the tool copies the file and checks it against the length and CRC-32 the line declares: https://github.com/nsgo-dev/nsgo/issues/3390.
+func TestSaveScreenshotsCopiesAFileSavedOnTheTarget(t *testing.T) {
+	png := []byte("\x89PNG\r\n\x1a\nnot really a picture")
+	encode := func(name string) string { return "~" + base64.RawURLEncoding.EncodeToString([]byte(name)) }
+	line := func(name, sum string) string {
+		return "nsgo-screenshot " + encode(name) + " 1/1 " + sum + " @tmp/nsgo-screenshots/shot-1-1.png\n"
+	}
+	sum := fmt.Sprintf("%d:%08x", len(png), crc32.ChecksumIEEE(png))
+	var asked []string
+	fetch := func(file string) ([]byte, error) {
+		asked = append(asked, file)
+		return png, nil
+	}
+
+	dir := t.TempDir()
+	text, saved, err := saveScreenshots("before\n"+line("home", sum)+"after\n", dir, map[string]bool{}, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "before\nafter\n" {
+		t.Errorf("output without the screenshot = %q", text)
+	}
+	if len(saved) != 1 || !slices.Equal(asked, []string{"tmp/nsgo-screenshots/shot-1-1.png"}) {
+		t.Fatalf("saved %v after copying %v, want home.png from the file the line names", saved, asked)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "home.png")); err != nil || !bytes.Equal(got, png) {
+		t.Fatalf("home.png = %q, %v; want the copied file", got, err)
+	}
+
+	// A copy that does not hold what the line declares fails rather than saving it.
+	if _, saved, err := saveScreenshots(line("short", "3:00000000"), t.TempDir(), map[string]bool{}, fetch); err == nil || len(saved) != 0 {
+		t.Fatalf("a copy with the wrong CRC saved %v, %v", saved, err)
+	}
+	// A target that cannot copy files names the shot.
+	if _, _, err := saveScreenshots(line("nowhere", sum), t.TempDir(), map[string]bool{}, nil); err == nil || !strings.Contains(err.Error(), `"nowhere"`) {
+		t.Fatalf("no fetch: %v", err)
+	}
+	// A failed copy names the shot and the file.
+	broken := func(string) ([]byte, error) { return nil, errors.New("device gone") }
+	if _, _, err := saveScreenshots(line("gone", sum), t.TempDir(), map[string]bool{}, broken); err == nil || !strings.Contains(err.Error(), "shot-1-1.png") || !strings.Contains(err.Error(), "device gone") {
+		t.Fatalf("failed copy: %v", err)
 	}
 }

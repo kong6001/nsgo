@@ -268,6 +268,10 @@ func (w *window) snapshotChild(v *view, c, cur uintptr, clip bool, sh *shape) ui
 
 // snapshotChildWidget snapshots child widget c of v into snap: walking directly into the next ancestor on backdropPath without touching GTK's cached render nodes, walking every view of a tray icon's tree (walkChild), and delegating other children to GTK.
 func (w *window) snapshotChildWidget(v *view, c, snap uintptr) {
+	// An overlay shown past the window is its popup's to draw.
+	if w.captureOverlay(v, c) {
+		return
+	}
 	if w.trayWalk {
 		if r, ok := lookupWidget(c); ok && r.v != nil {
 			w.walkChild(v, r.v, snap)
@@ -324,7 +328,9 @@ func (w *window) snapshotContent(v *view, s *driver.ViewStyle, snap uintptr) {
 	switch {
 	case width <= 0 || height <= 0:
 	case v.kind == driver.KindImage && (v.source.pic != nil || v.placeholder.pic != nil):
-		w.snapshotImage(v, s.TintColor, snap, width, height)
+		if snapImg, ok := linuxImageSnapshot.Get(); ok {
+			snapImg(w, v, s.TintColor, snap, width, height)
+		}
 	case v.kind == driver.KindCanvas && v.drawing != nil:
 		if ch := canvases.Load(); ch != nil {
 			ch.snapshotCanvas(w, v, snap, width, height)

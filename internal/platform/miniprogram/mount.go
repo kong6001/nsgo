@@ -78,6 +78,10 @@ type host interface {
 	// imageMaskURL is a CSS-usable URL (https/http or data URI) for a tinted
 	// image's mask-image layer.
 	imageMaskURL(src driver.ImageSource) string
+	// loadAsset reports true when src can be loaded now; otherwise it loads the
+	// subpackage holding src and calls done once it has (with the surface's lock
+	// held), with nil on success or the subpackage's error on failure.
+	loadAsset(src driver.ImageSource, done func(error)) bool
 	supportsPixelImages() bool
 	// imagePixels writes a version into an image view (recoloring opaque pixels
 	// when tint != 0), or releases it for nil.
@@ -149,6 +153,8 @@ type view struct {
 	picture      bool
 	image        *driver.ImageConfig
 	imageNatural driver.Size
+	imageGen     uint32
+	imageSent    bool
 	pixelImage   *driver.ImageConfig
 	pixelTint    driver.Color
 	pixelCSS     string
@@ -187,7 +193,9 @@ type mounter struct {
 	// back is whether back goes through the app, as last sent.
 	back    bool
 	reduce  bool // the environment reduces motion
+	apple   bool // "mod" is Command (iOS / macOS)
 	touches touches
+	keys    keyState
 	// repaint are canvases whose drawing waits for an image.
 	repaint map[driver.NodeID]bool
 	// presenting holds modals currently playing their entrance keyframe animation until tick reaches their end and reports EventModalShown.
@@ -203,7 +211,9 @@ type mounter struct {
 	selHandleActive bool
 	selGrab         driver.Point
 	// scrollTo and focusChanged, when set, take what a render layer would: a mini game scrolls its scroll views and shows the keyboard itself, so the mounter hands it the scrolls the app asks for and the fields it focuses and blurs instead of writing their operations.
-	scrollTo     func(v *view, to driver.Point, animated bool)
+	scrollTo func(v *view, to driver.Point, animated bool)
+	// scrollBy, when set, moves a scroll view by the offset given, carrying what moves it along.
+	scrollBy     func(v *view, by driver.Point)
 	focusChanged func(v *view, focused bool)
 	// scrollChanged, when set, is told of a scroll view whose content size, frame or refreshing changed: a mini game keeps its offset within its scrolling itself, as a render layer would.
 	scrollChanged func(v *view)
@@ -302,7 +312,10 @@ func (m *mounter) flush() {
 func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.LayoutAnimation) {
 	switch it.Kind {
 	case driver.ItemAnimation:
-		m.animator.Apply(it.Animation)
+		m.animator.Apply(it.Animation())
+		return
+	case driver.ItemKeymap:
+		m.setKeymap(it.Keys(), it.HeldKeys)
 		return
 	case driver.ItemCreate:
 		for len(m.views) <= int(it.ID) {
@@ -346,8 +359,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 	v := m.view(it.ID)
 	if v == nil {
 		if it.ID == 0 {
-			if it.Kind == driver.ItemAlert && it.Alert != nil {
-				m.alerts[it.Alert.ID] = it.Alert
+			if it.Kind == driver.ItemAlert && it.Alert() != nil {
+				m.alerts[it.Alert().ID] = it.Alert()
 			}
 			m.h.service(it)
 		}
@@ -431,7 +444,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 	case driver.ItemFrame:
 		resized := v.frame.Size != it.Frame.Size
 		v.frame, v.framed = it.Frame, true
-		tr := it.Transition
+		tr := it.Transition()
 		if lb != nil && lb.Update != nil {
 			tr = lb.Update
 		}
@@ -493,7 +506,7 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 				m.sendImage(v)
 			}
 		}
-		if v.style.Animation != anim {
+		if !v.style.Animation.Equal(anim) {
 			m.keyframes(v)
 		}
 		if v.animated.Set != 0 {
@@ -523,11 +536,11 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		v.layout, _ = it.Text.Layout.(*TextLayout)
 		m.sendText(v)
 	case driver.ItemInput:
-		v.inputConfig = it.Input
-		v.inputDisabled = it.Input.Disabled
-		v.inputReadonly = it.Input.Readonly
-		v.maxLength = it.Input.MaxLength
-		m.sendInput(v, it.Input)
+		v.inputConfig = it.Input()
+		v.inputDisabled = it.Input().Disabled
+		v.inputReadonly = it.Input().Readonly
+		v.maxLength = it.Input().MaxLength
+		m.sendInput(v, it.Input())
 	case driver.ItemInputValue:
 		// A value the app set before the user's latest edit is stale; one
 		// the field shows is not sent again, which would move the caret.
@@ -538,36 +551,50 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		v.selectedAll = false
 		m.o.op("iv", v.id).str(it.Value)
 	case driver.ItemFocus:
+		prev := m.focused
 		m.focused = v
 		if m.focusChanged != nil {
+			if prev != nil && prev != v {
+				if prev.kind == driver.KindInput {
+					m.focusChanged(prev, false)
+				}
+				m.send(prev, driver.Event{Kind: driver.EventBlur})
+			}
 			m.focusChanged(v, true)
+			if v.kind != driver.KindInput && prev != v {
+				m.send(v, driver.Event{Kind: driver.EventFocus})
+			}
 			break
 		}
 		m.o.op("fo", v.id).boolean(true)
 	case driver.ItemBlur:
-		if m.focused == v {
+		wasFocused := m.focused == v
+		if wasFocused {
 			m.focused = nil
 		}
 		if m.focusChanged != nil {
 			m.focusChanged(v, false)
+			if wasFocused && v.kind != driver.KindInput {
+				m.send(v, driver.Event{Kind: driver.EventBlur})
+			}
 			break
 		}
 		m.o.op("fo", v.id).boolean(false)
 	case driver.ItemSelection:
 		m.o.op("sel", v.id).num(float64(it.Selection.Start)).num(float64(it.Selection.End))
 	case driver.ItemScrollConfig:
-		v.horizontal = it.Scroll.Horizontal
-		v.scrollBehavior = it.Scroll.Behavior
+		v.horizontal = it.Scroll().Horizontal
+		v.scrollBehavior = it.Scroll().Behavior
 		refreshing := v.refreshing
-		v.refreshable, v.refreshing = it.Scroll.Refreshable, it.Scroll.Refreshing
+		v.refreshable, v.refreshing = it.Scroll().Refreshable, it.Scroll().Refreshing
 		if m.scrollChanged != nil && refreshing != v.refreshing {
 			m.scrollChanged(v)
 		}
 		var cfg object
-		cfg.boolean("h", it.Scroll.Horizontal).boolean("hide", it.Scroll.HideIndicator).
-			boolean("rf", it.Scroll.Refreshable).boolean("rt", it.Scroll.Refreshing).
-			boolean("off", it.Scroll.Behavior.NoScroll).boolean("bounce", !it.Scroll.Behavior.NoBounces).
-			boolean("paging", it.Scroll.Behavior.Paging)
+		cfg.boolean("h", it.Scroll().Horizontal).boolean("hide", it.Scroll().HideIndicator).
+			boolean("rf", it.Scroll().Refreshable).boolean("rt", it.Scroll().Refreshing).
+			boolean("off", it.Scroll().Behavior.NoScroll).boolean("bounce", !it.Scroll().Behavior.NoBounces).
+			boolean("paging", it.Scroll().Behavior.Paging)
 		m.o.op("sc", v.id).raw(cfg.bytes())
 	case driver.ItemScrollContent:
 		v.contentSize = it.Size
@@ -584,11 +611,11 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		m.o.op("so", v.id).pt(it.Point.X).pt(it.Point.Y).boolean(it.Animated)
 	case driver.ItemScrollBy:
 		v.applied++
-		to := driver.Point{X: v.offset.X + it.Point.X, Y: v.offset.Y + it.Point.Y}
-		if m.scrollTo != nil {
-			m.scrollTo(v, to, false)
+		if m.scrollBy != nil {
+			m.scrollBy(v, it.Point)
 			break
 		}
+		to := driver.Point{X: v.offset.X + it.Point.X, Y: v.offset.Y + it.Point.Y}
 		m.o.op("so", v.id).pt(to.X).pt(to.Y).boolean(false)
 	case driver.ItemStickyCells:
 		for _, c := range v.sticky {
@@ -597,19 +624,21 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 				m.animatedStyle(cell)
 			}
 		}
-		v.sticky = it.Sticky
+		v.sticky = it.Sticky()
 		m.stick(v)
 	case driver.ItemImage:
-		if it.Image.Source.Pixels != nil && m.h.supportsPixelImages() {
-			if v.pixelImage == nil || v.pixelImage.Source.Pixels != it.Image.Source.Pixels || v.pixelTint != v.style.TintColor {
+		if it.Image().Source.Pixels != nil && m.h.supportsPixelImages() {
+			if v.pixelImage == nil || v.pixelImage.Source.Pixels != it.Image().Source.Pixels || v.pixelTint != v.style.TintColor {
 				v.pixelTint = v.style.TintColor
-				m.h.imagePixels(v.id, it.Image.Source.Pixels, v.style.TintColor)
+				m.h.imagePixels(v.id, it.Image().Source.Pixels, v.style.TintColor)
 			}
 			if v.pixelImage == nil {
 				m.o.op("im", v.id).str("").str("").str("")
 			}
 			v.image, v.imageNatural = nil, driver.Size{}
-			v.pixelImage = it.Image
+			v.imageGen++
+			v.imageSent = false
+			v.pixelImage = it.Image()
 			m.placePixelImage(v)
 			break
 		}
@@ -618,13 +647,13 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 			m.h.imagePixels(v.id, nil, 0)
 			m.o.op("px", v.id).str("")
 		}
-		if v.image == nil || v.image.Source.Key() != it.Image.Source.Key() {
+		if v.image == nil || v.image.Source.Key() != it.Image().Source.Key() {
 			v.imageNatural = driver.Size{}
 		}
-		v.image = it.Image
+		v.image = it.Image()
 		m.sendImage(v)
 	case driver.ItemVideo:
-		m.setVideo(v, it.Video)
+		m.setVideo(v, it.Video())
 	case driver.ItemVideoSeek:
 		m.seekVideo(v, it.Time)
 	case driver.ItemCanvas:
@@ -647,15 +676,17 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		m.animator.BindCanvas(v.id, slots)
 		m.paint(v)
 	case driver.ItemModal:
-		v.modal = it.Modal.Animation
+		v.modal = it.Modal().Animation
 	case driver.ItemWeb:
-		if it.Web != nil {
-			m.webViewUnsupported(v, it.Web.Source)
+		if it.Web() != nil {
+			m.webViewUnsupported(v, it.Web().Source)
 		}
 	case driver.ItemWebCommand:
 		switch it.WebCommand {
+		case driver.WebSnapshotPage:
+			m.h.dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
 		case driver.WebLoad:
-			if src, ok := it.Data.(*driver.WebSource); ok && src != nil {
+			if src, ok := it.Data().(*driver.WebSource); ok && src != nil {
 				m.webViewUnsupported(v, *src)
 			}
 		case driver.WebInjectJavaScript:
@@ -707,12 +738,16 @@ func samplingCSS(sampling driver.ImageSampling) string {
 
 // sendImage emits the "im" op for an encoded image view, including a CSS mask
 // layer when TintColor is non-zero so opaque pixels recolor without leaking
-// untinted pixels.
+// untinted pixels. If the image is an asset in an unloaded subpackage, it loads
+// the subpackage first and emits the op (or reports the subpackage's error)
+// once the load completes.
 func (m *mounter) sendImage(v *view) {
 	c := v.image
 	if c == nil {
 		return
 	}
+	v.imageGen++
+	gen := v.imageGen
 	mode := "aspectFill"
 	switch c.ResizeMode {
 	case driver.Contain, driver.ScaleDown:
@@ -722,11 +757,30 @@ func (m *mounter) sendImage(v *view) {
 	case driver.Center:
 		mode = "center"
 	}
+	inline := imageInlineCSS(c)
 	src := ""
 	if c.Source.URI != "" || len(c.Source.Data) > 0 {
+		if !m.h.loadAsset(c.Source, func(err error) {
+			if m.view(v.id) != v || v.image == nil || v.imageGen != gen {
+				return
+			}
+			if err != nil {
+				m.send(v, driver.Event{Kind: driver.EventError, Text: err.Error()})
+				m.send(v, driver.Event{Kind: driver.EventLoadEnd})
+				return
+			}
+			m.sendImage(v)
+			m.flush()
+		}) {
+			if v.imageSent {
+				v.imageSent = false
+				m.o.op("im", v.id).str("").str(mode).str(inline)
+			}
+			return
+		}
 		src = m.h.imageURL(c.Source)
 	}
-	inline := imageInlineCSS(c)
+	v.imageSent = src != ""
 	if v.style.TintColor != 0 && src != "" {
 		maskURL := m.h.imageMaskURL(c.Source)
 		if maskURL == "" {
@@ -979,7 +1033,9 @@ func (m *mounter) sendInput(v *view, c *driver.InputConfig) {
 	if c.Multiline && driver.KeepAllWords(c.Style.Font.Language) {
 		css += "word-break:keep-all;"
 	}
-	if c.CaretColor != 0 {
+	if c.HideCaret {
+		css += "caret-color:transparent;"
+	} else if c.CaretColor != 0 {
 		css += "caret-color:" + webstyle.Color(c.CaretColor) + ";"
 	}
 	switch c.Style.Align {
@@ -1080,6 +1136,13 @@ func (m *mounter) keyframes(v *view) {
 	}
 	var j object
 	j.num("d", float64(d.Milliseconds())).num("n", float64(a.Iterations)).num("delay", float64(a.Delay.Milliseconds()))
+	hasX := false
+	for _, f := range frames {
+		if f.TranslateX != 0 {
+			hasX = true
+			break
+		}
+	}
 	list := []byte{'['}
 	for k, f := range frames {
 		if k > 0 {
@@ -1087,7 +1150,11 @@ func (m *mounter) keyframes(v *view) {
 		}
 		var o object
 		o.num("offset", float64(f.Offset)).num("opacity", float64(f.Opacity)).num("scale", float64(f.Scale)).
-			num("rotate", float64(f.Rotate)).str("translateY", formatPercent(f.TranslateY))
+			num("rotate", float64(f.Rotate))
+		if hasX {
+			o.str("translateX", formatPercent(f.TranslateX))
+		}
+		o.str("translateY", formatPercent(f.TranslateY))
 		if f.Easing != (driver.Curve{}) {
 			o.str("ease", webstyle.Easing(f.Easing))
 		}

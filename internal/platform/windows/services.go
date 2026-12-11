@@ -466,6 +466,7 @@ var keyNames = map[uintptr]string{
 	0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x1B: "escape", 0x20: "space",
 	0x21: "pageup", 0x22: "pagedown", 0x23: "end", 0x24: "home",
 	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2E: "delete",
+	vkAdd: "+",
 }
 
 // keyName names a virtual key as core.NormalizeKey does, or "" for the
@@ -499,6 +500,10 @@ func (v *view) PointerVisibility() (hidden, transparent bool) {
 
 func (v *view) PointerChildren(local driver.Point) (driver.Point, []*view) {
 	return v.contentPoint(local), v.children
+}
+
+func (v *view) PointerModal() bool {
+	return v.kind == driver.KindModal || v.props.BeyondWindow || v.events.Has(driver.EventPressOutside)
 }
 
 func (v *view) ScrollbarContains(local driver.Point) bool {

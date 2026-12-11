@@ -47,6 +47,9 @@ func TestPortalTriggersUseXDGNames(t *testing.T) {
 		{"meta+alt+space", "LOGO+ALT+space", true},
 		{"ctrl+f12", "CTRL+F12", true},
 		{"ctrl+plus", "CTRL+plus", true},
+		{"ctrl++", "CTRL+plus", true},
+		{"shift++", "SHIFT+plus", true},
+		{"ctrl+", "", false},
 		{"pageup", "Page_Up", true},
 		{"unknown+a", "", false},
 		{"shift", "", false},
@@ -55,6 +58,12 @@ func TestPortalTriggersUseXDGNames(t *testing.T) {
 		if got != test.want || ok != test.ok {
 			t.Errorf("portalTrigger(%q) = (%q, %v), want (%q, %v)", test.key, got, ok, test.want, test.ok)
 		}
+	}
+}
+
+func TestX11HotKeyUsesTheKeypadForLiteralPlus(t *testing.T) {
+	if got, ok := hotKeyTrigger("mod++", "KP_Add"); !ok || got != "CTRL+KP_Add" {
+		t.Fatalf("X11 trigger for mod++ = (%q, %v), want CTRL+KP_Add", got, ok)
 	}
 }
 
@@ -299,6 +308,11 @@ func TestScrollsAtPassesThroughViewsThatTakeNoPointer(t *testing.T) {
 	if got := scrollsAt(root, at, nil); len(got) != 0 {
 		t.Fatalf("scrollsAt under a view that takes the pointer = %v", got)
 	}
+	// Naming the scroll view as ScrollTarget hands scrolls over the overlay to it.
+	overlay.props.ScrollTarget = scroll.id
+	if got := scrollsAt(root, at, nil); len(got) != 1 || got[0] != scroll {
+		t.Fatalf("scrollsAt with ScrollTarget = %v, want [%v]", got, scroll)
+	}
 }
 
 // TestBarAtPassesThroughViewsThatTakeNoPointer grabs the bar of a scroll
@@ -378,13 +392,22 @@ func TestMenuKeysSkipEditingRolesAndKeepTheFirst(t *testing.T) {
 
 func TestMenuShortcutsLeaveFieldsTheirKeys(t *testing.T) {
 	w := &window{chrome: chrome{keys: map[string]menuRef{}}}
-	w.menuKeys([]driver.MenuEntry{{Label: "Run", Shortcut: "mod+r", NotInText: true}})
+	w.menuKeys([]driver.MenuEntry{
+		{Label: "Run", Shortcut: "mod+r", NotInText: true},
+		{Role: driver.MenuUndo, ID: 7},
+	})
 	if ref := w.chrome.keys["mod+r"]; !ref.notInText {
 		t.Fatalf("mod+r = %+v", ref)
+	}
+	if ref, ok := w.chrome.keys["mod+z"]; !ok || ref.id != 7 || ref.role != driver.MenuUndo {
+		t.Fatalf("mod+z = %+v, %v", ref, ok)
 	}
 	w.focus = &view{}
 	if w.menuShortcut("mod+r") {
 		t.Fatal("the menu took a focused field's key")
+	}
+	if w.menuShortcut("mod+z") {
+		t.Fatal("the menu took an editing role shortcut while a field had focus")
 	}
 }
 
@@ -1754,5 +1777,255 @@ func TestPinnedMotionWinsOverTheMachines(t *testing.T) {
 		if animated := scroll.zooming != nil; animated == pinned {
 			t.Errorf("pinned ReduceMotion %v: animated zoom %v", pinned, animated)
 		}
+	}
+}
+
+// TestScrollByCarriesAGlide inserts rows above a gliding view, as an
+// anchored Scroll does: the glide goes on from the shifted offset and
+// stops at the content's new edges.
+func TestScrollByCarriesAGlide(t *testing.T) {
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+	for _, c := range []struct {
+		name             string
+		offset, velocity driver.Points
+		insert           driver.Points
+		touchpad         bool
+		want             driver.Points // where it stops; 0 for where it would have plus insert
+	}{
+		{name: "down", offset: 2500, velocity: 1, insert: 960},
+		{name: "down to the new end", offset: 5300, velocity: 1.5, insert: 960, want: 6560},
+		{name: "up to the top", offset: 300, velocity: -1.5, insert: 100, want: -1},
+		{name: "touchpad up to the top", offset: 300, velocity: -1.5, insert: 100, touchpad: true, want: -1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, scroll := scrollByWindow(eng)
+			scroll.offset.Y = c.offset
+			start := time.Now()
+			if c.touchpad {
+				w.wheeled = scroll
+				w.wheelGlide(0, float32(c.velocity))
+			} else {
+				lo, hi := scrollbar.Limits(&scroll.scroll, scroll.frame.Size, scroll.size, false)
+				m := scrollbar.Release(&scroll.scroll, scroll.frame.Size, scroll.size, scroll.offset, float32(c.velocity), lo, hi, start)
+				scroll.glide = &m
+			}
+			if scroll.glide == nil {
+				t.Fatal("the view does not glide")
+			}
+			end := start.Add(10 * time.Second)
+			want := c.want
+			if want == 0 {
+				ref := *scroll.glide
+				at, _ := ref.At(end)
+				want = at + c.insert
+			} else if want < 0 {
+				want = 0
+			}
+
+			w.stepGlide(scroll, start.Add(50*time.Millisecond))
+			before := scroll.offset.Y
+			scroll.size.Height += c.insert
+			w.scrollBy(scroll, driver.Point{Y: c.insert})
+			if got := scroll.offset.Y; got != before+c.insert {
+				t.Fatalf("scrollBy moved %v to %v, want %v", before, got, before+c.insert)
+			}
+			w.stepGlide(scroll, start.Add(66*time.Millisecond))
+			if step := scroll.offset.Y - before - c.insert; step*c.velocity <= 0 || math.Abs(float64(step)) > 40 {
+				t.Fatalf("the next frame moved %v from the shifted offset %v", step, before+c.insert)
+			}
+			if w.stepGlide(scroll, end); scroll.glide != nil {
+				t.Fatal("the glide did not end")
+			}
+			if got := scroll.offset.Y; math.Abs(float64(got-want)) > 0.01 {
+				t.Errorf("it stopped at %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestScrollByCarriesAFingerDrag inserts rows above a view a finger drags:
+// the next move goes on from the shifted offset.
+func TestScrollByCarriesAFingerDrag(t *testing.T) {
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+	w, scroll := scrollByWindow(eng)
+	scroll.offset.Y = 2500
+	w.touchDown(driver.Point{X: 100, Y: 300})
+	w.touchMove(driver.Point{X: 100, Y: 250})
+	w.touchMove(driver.Point{X: 100, Y: 240})
+	if got := scroll.offset.Y; got != 2510 {
+		t.Fatalf("the drag moved to %v, want 2510", got)
+	}
+	scroll.size.Height += 960
+	w.scrollBy(scroll, driver.Point{Y: 960})
+	w.touchMove(driver.Point{X: 100, Y: 230})
+	if got := scroll.offset.Y; got != 3480 {
+		t.Fatalf("after rows landed above, the drag moved to %v, want 3480", got)
+	}
+}
+
+// TestWheelEasesNotchesAndCarriesScrollBy turns a mouse wheel over a
+// scroll view: the notches ease to where they add up, rows landing above
+// carry that movement along, a reversed notch moves on from the shown
+// offset, and a touchpad's scroll takes over at once.
+func TestWheelEasesNotchesAndCarriesScrollBy(t *testing.T) {
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+	w, scroll := scrollByWindow(eng)
+	scroll.offset.Y = 1000
+	at := driver.Point{X: 150, Y: 200}
+
+	w.wheel(at, 0, 48, true)
+	w.wheel(at, 0, 48, true)
+	m := scroll.wheeling
+	if m == nil || scroll.offset.Y != 1000 || m.From.Y != 1000 || m.To.Y != 1096 {
+		t.Fatalf("two notches: offset %v, motion %+v; want 1000 easing to 1096", scroll.offset.Y, m)
+	}
+	w.step(scroll, m.Start.Add(100*time.Millisecond))
+	if y := scroll.offset.Y; y <= 1000 || y >= 1096 {
+		t.Fatalf("mid-ease offset = %v, want between 1000 and 1096", y)
+	}
+	scroll.size.Height += 960
+	w.scrollBy(scroll, driver.Point{Y: 960})
+	if !w.step(scroll, m.Start.Add(200*time.Millisecond)) {
+		t.Fatal("the ease ended early")
+	}
+	w.step(scroll, m.Start.Add(scrollbar.Animation))
+	if scroll.wheeling != nil || scroll.offset.Y != 2056 {
+		t.Fatalf("after rows landed above, the ease ended at %v (motion %+v), want 2056", scroll.offset.Y, scroll.wheeling)
+	}
+
+	w.wheel(at, 0, 48, true)
+	w.step(scroll, scroll.wheeling.Start.Add(50*time.Millisecond))
+	shown := scroll.offset.Y
+	w.wheel(at, 0, -48, true)
+	if m := scroll.wheeling; m == nil || m.From.Y != shown || m.To.Y != shown-48 {
+		t.Fatalf("reversed notch = %+v, want %v easing to %v", m, shown, shown-48)
+	}
+
+	w.wheel(at, 0, 10, false)
+	if scroll.wheeling != nil || scroll.offset.Y != shown+10 {
+		t.Fatalf("touchpad scroll: offset %v, motion %+v; want %v at once", scroll.offset.Y, scroll.wheeling, shown+10)
+	}
+}
+
+// TestWheelNotchesPassOnAtThePendingEdge turns the wheel over an inner
+// scroll view easing to its end: the next notch scrolls the outer view.
+func TestWheelNotchesPassOnAtThePendingEdge(t *testing.T) {
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+	w, outer := scrollByWindow(eng)
+	visible := driver.ViewStyle{Opacity: 1}
+	inner := &view{
+		id: 3, kind: driver.KindScroll, style: visible, parent: outer,
+		frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 100}},
+		size:  driver.Size{Width: 300, Height: 150},
+	}
+	outer.children = []*view{inner}
+	w.views = append(w.views, inner)
+	at := driver.Point{X: 150, Y: 50}
+
+	w.wheel(at, 0, 48, true)
+	w.wheel(at, 0, 48, true)
+	if inner.wheeling == nil || inner.wheeling.To.Y != 50 || outer.wheeling != nil {
+		t.Fatalf("inner motion %+v, outer motion %+v; want only the inner easing to its end at 50", inner.wheeling, outer.wheeling)
+	}
+	w.wheel(at, 0, 48, true)
+	if outer.wheeling == nil || outer.wheeling.To.Y != 48 || inner.wheeling == nil {
+		t.Fatalf("outer motion %+v, inner motion %+v; want the outer easing to 48 while the inner goes on", outer.wheeling, inner.wheeling)
+	}
+
+	// Once inner has settled at its bottom edge while outer still eases down,
+	// a reversed upward turn is taken by inner and must stop outer's downward ease
+	// while leaving an orthogonal horizontal inner scroll untouched.
+	horiz := &view{
+		id: 4, kind: driver.KindScroll, style: visible, parent: inner,
+		scroll: driver.ScrollConfig{Horizontal: true},
+		frame:  driver.Bounds{Size: driver.Size{Width: 300, Height: 200}},
+		size:   driver.Size{Width: 600, Height: 200},
+	}
+	inner.children = []*view{horiz}
+	w.views = append(w.views, horiz)
+	inner.wheeling = nil
+	inner.offset.Y = 50
+	w.wheel(at, 48, 0, true) // start horizontal ease
+	if horiz.wheeling == nil {
+		t.Fatal("horizontal view did not start easing")
+	}
+	w.wheel(at, 0, -48, true) // reverse vertically
+	if outer.wheeling != nil {
+		t.Fatalf("outer wheeling = %+v after vertical reversal, want stopped", outer.wheeling)
+	}
+	if inner.wheeling == nil || inner.wheeling.To.Y != 2 {
+		t.Fatalf("inner wheeling = %+v, want easing up to 2", inner.wheeling)
+	}
+	if horiz.wheeling == nil {
+		t.Fatal("vertical reversal stopped an unrelated horizontal ease")
+	}
+}
+
+// scrollByWindow is a window showing a 400-point scroll view of 6000
+// points of content.
+func scrollByWindow(eng *engine.Engine) (*window, *view) {
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{id: 1, kind: driver.KindView, style: visible, frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 400}}}
+	scroll := &view{
+		id: 2, kind: driver.KindScroll, style: visible, parent: root,
+		frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 400}},
+		size:  driver.Size{Width: 300, Height: 6000},
+	}
+	root.children = []*view{scroll}
+	w := &window{
+		engine: eng, root: root.id, views: []*view{nil, root, scroll},
+		animator: driver.NewAnimator(func(driver.Event) {}), ticking: true,
+	}
+	return w, scroll
+}
+
+func TestOverlayPopupBlocksClickThroughAndFindsPopupInput(t *testing.T) {
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{id: 1, kind: driver.KindView, style: visible, frame: driver.Bounds{Size: driver.Size{Width: 400, Height: 400}}}
+	behindBtn := &view{
+		id: 2, kind: driver.KindView, parent: root, style: visible,
+		events: 1 << driver.EventPress,
+		frame:  driver.Bounds{Origin: driver.Point{X: 20, Y: 20}, Size: driver.Size{Width: 200, Height: 200}},
+	}
+	popup := &view{
+		id: 3, kind: driver.KindView, parent: root, style: visible,
+		props:  driver.ViewProps{BeyondWindow: true},
+		events: 1 << driver.EventPressOutside,
+		frame:  driver.Bounds{Origin: driver.Point{X: 50, Y: 50}, Size: driver.Size{Width: 160, Height: 160}},
+	}
+	input := &view{
+		id: 4, kind: driver.KindInput, parent: popup, style: visible,
+		frame: driver.Bounds{Origin: driver.Point{X: 10, Y: 10}, Size: driver.Size{Width: 120, Height: 30}},
+	}
+	clearBtn := &view{
+		id: 5, kind: driver.KindView, parent: popup, style: visible,
+		events: 1 << driver.EventPress,
+		frame:  driver.Bounds{Origin: driver.Point{X: 110, Y: 15}, Size: driver.Size{Width: 20, Height: 20}},
+	}
+	popup.children = []*view{input, clearBtn}
+	root.children = []*view{behindBtn, popup}
+
+	// Unmatched click on padding inside the overlay popup must not click through to behindBtn.
+	if got := hit(root, driver.Point{X: 100, Y: 150}, func(v *view) bool { return v.events.Has(driver.EventPress) }); got != nil {
+		t.Fatalf("hit on overlay popup padding leaked through to %v, want nil", got.id)
+	}
+
+	// Click on the KindInput inside the popup identifies that field for focusing.
+	if got := popupInputTarget(popup, driver.Point{X: 80, Y: 70}); got != input {
+		t.Fatalf("popupInputTarget on input = %v, want input (%d)", got, input.id)
+	}
+
+	// Click on the pressable clear button above the input yields nil so the button press runs.
+	if got := popupInputTarget(popup, driver.Point{X: 165, Y: 75}); got != nil {
+		t.Fatalf("popupInputTarget on clearBtn = %v, want nil", got)
+	}
+
+	// Click outside the popup still reaches behindBtn.
+	if got := hit(root, driver.Point{X: 30, Y: 30}, func(v *view) bool { return v.events.Has(driver.EventPress) }); got != behindBtn {
+		t.Fatalf("hit outside popup = %v, want behindBtn (%d)", got, behindBtn.id)
 	}
 }

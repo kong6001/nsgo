@@ -107,6 +107,36 @@ func TestClassifyStyleInvalidation(t *testing.T) {
 			mutate:  func(_, next *driver.ViewStyle) { next.Cursor = driver.Cursor(1) },
 			wantInv: invalidateNone,
 		},
+		{
+			name: "equal custom keyframes with distinct pointers need no invalidation",
+			mutate: func(old, next *driver.ViewStyle) {
+				old.Animation = driver.KeyframeAnimation{
+					Keyframes: driver.CustomKeyframes(
+						driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(1)},
+						driver.KeyframeStep{Offset: 1, Opacity: driver.Alpha(0.5)},
+					),
+				}
+				next.Animation = driver.KeyframeAnimation{
+					Keyframes: driver.CustomKeyframes(
+						driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(1)},
+						driver.KeyframeStep{Offset: 1, Opacity: driver.Alpha(0.5)},
+					),
+				}
+			},
+			wantInv: invalidateNone,
+		},
+		{
+			name: "changed custom keyframes invalidate both",
+			mutate: func(old, next *driver.ViewStyle) {
+				old.Animation = driver.KeyframeAnimation{
+					Keyframes: driver.CustomKeyframes(driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(1)}),
+				}
+				next.Animation = driver.KeyframeAnimation{
+					Keyframes: driver.CustomKeyframes(driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(0.5)}),
+				}
+			},
+			wantInv: invalidateBoth,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,7 +247,7 @@ func TestStyleHasTransform(t *testing.T) {
 		t.Fatal("translated style reported no transform")
 	}
 	s = driver.DefaultViewStyle
-	s.Animation.Keyframes = 1
+	s.Animation.Keyframes = driver.KeyframesSpin
 	if !styleHasTransform(&s) {
 		t.Fatal("keyframe animation style reported no transform")
 	}

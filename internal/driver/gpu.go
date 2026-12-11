@@ -46,6 +46,9 @@ const (
 	GPUFormatRG16Unorm
 	// GPUFormatRGB10A2Unorm is a 10-bit-per-channel RGB + 2-bit alpha normalized format used for HDR10 (PQ/HLG) swapchains and render targets.
 	GPUFormatRGB10A2Unorm
+	// sRGB ETC2 compressed formats, appended after existing wire values.
+	GPUFormatETC2RGB8UnormSRGB
+	GPUFormatETC2RGBA8UnormSRGB
 )
 
 // GPUColorSpace selects the color space and transfer function of a GPU view's swapchain.
@@ -133,7 +136,8 @@ func (f GPUTextureFormat) IsCompressed() bool {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
-		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGBA8Unorm,
+		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
+		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return true
 	default:
@@ -148,6 +152,8 @@ func (f GPUTextureFormat) IsSRGB() bool {
 		GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnormSRGB,
 		GPUFormatBC7RGBAUnormSRGB,
+		GPUFormatETC2RGB8UnormSRGB,
+		GPUFormatETC2RGBA8UnormSRGB,
 		GPUFormatASTC4x4UnormSRGB:
 		return true
 	default:
@@ -161,7 +167,8 @@ func (f GPUTextureFormat) BlockSize() (width, height uint32) {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
-		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGBA8Unorm,
+		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
+		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return 4, 4
 	case GPUFormatRGBA8Unorm, GPUFormatRGBA8UnormSRGB, GPUFormatBGRA8Unorm,
@@ -175,14 +182,15 @@ func (f GPUTextureFormat) BlockSize() (width, height uint32) {
 	}
 }
 
-// BytesPerBlock returns the encoded byte size of one texel block. For uncompressed color formats it equals BytesPerPixel; for depth/undefined it is 0.
+// BytesPerBlock returns the encoded byte size of one texel block. For uncompressed color formats it equals BytesPerPixel; for depth, stencil, or undefined formats it is 0.
 func (f GPUTextureFormat) BytesPerBlock() uint32 {
 	switch f {
-	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB, GPUFormatETC2RGB8Unorm:
+	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
+		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB:
 		return 8
 	case GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
-		GPUFormatETC2RGBA8Unorm,
+		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return 16
 	default:
@@ -190,11 +198,34 @@ func (f GPUTextureFormat) BytesPerBlock() uint32 {
 	}
 }
 
-// ByteSize returns the tightly-packed byte size required for a 2D image of width x height texels in format f (0 for depth or undefined formats).
+// depthStencilBytesPerTexel returns the estimated GPU storage size per texel
+// for depth, stencil, and combined depth-stencil formats. These formats are not
+// directly byte-addressable on all backends, so BytesPerPixel and BytesPerBlock
+// return 0 while ByteSize uses this estimate for memory accounting.
+func (f GPUTextureFormat) depthStencilBytesPerTexel() uint32 {
+	switch f {
+	case GPUFormatDepth24Plus, GPUFormatDepth24PlusStencil8, GPUFormatDepth32Float:
+		return 4
+	case GPUFormatStencil8:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ByteSize returns the tightly-packed byte size required for a 2D texture level of width x height texels in format f.
+// Depth, stencil, and depth-stencil formats are not directly byte-addressable on all backends, so ByteSize returns an allocation estimate (4 bytes per texel for GPUFormatDepth24Plus, GPUFormatDepth24PlusStencil8, and GPUFormatDepth32Float; 1 byte per texel for GPUFormatStencil8).
+// It returns 0 for undefined/unknown formats or when width or height is 0.
 func (f GPUTextureFormat) ByteSize(width, height uint32) uint64 {
+	if width == 0 || height == 0 {
+		return 0
+	}
 	bw, bh := f.BlockSize()
 	bpb := f.BytesPerBlock()
-	if bw == 0 || bh == 0 || bpb == 0 || width == 0 || height == 0 {
+	if bpb == 0 {
+		bpb = f.depthStencilBytesPerTexel()
+	}
+	if bw == 0 || bh == 0 || bpb == 0 {
 		return 0
 	}
 	blocksX := (uint64(width) + uint64(bw) - 1) / uint64(bw)
@@ -257,8 +288,12 @@ func (f GPUTextureFormat) String() string {
 		return "BC7RGBAUnormSRGB"
 	case GPUFormatETC2RGB8Unorm:
 		return "ETC2RGB8Unorm"
+	case GPUFormatETC2RGB8UnormSRGB:
+		return "ETC2RGB8UnormSRGB"
 	case GPUFormatETC2RGBA8Unorm:
 		return "ETC2RGBA8Unorm"
+	case GPUFormatETC2RGBA8UnormSRGB:
+		return "ETC2RGBA8UnormSRGB"
 	case GPUFormatASTC4x4Unorm:
 		return "ASTC4x4Unorm"
 	case GPUFormatASTC4x4UnormSRGB:
@@ -806,7 +841,9 @@ func (f GPUFeatures) SupportedCompressedFormats() []GPUTextureFormat {
 	if f.TextureCompressionETC2 {
 		out = append(out,
 			GPUFormatETC2RGB8Unorm,
+			GPUFormatETC2RGB8UnormSRGB,
 			GPUFormatETC2RGBA8Unorm,
+			GPUFormatETC2RGBA8UnormSRGB,
 		)
 	}
 	if f.TextureCompressionASTC {
@@ -831,7 +868,8 @@ func (f GPUFeatures) SupportsCompressedFormat(fm GPUTextureFormat) bool {
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB:
 		return f.TextureCompressionBC
-	case GPUFormatETC2RGB8Unorm, GPUFormatETC2RGBA8Unorm:
+	case GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
+		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB:
 		return f.TextureCompressionETC2
 	case GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return f.TextureCompressionASTC
@@ -1111,6 +1149,26 @@ type GPUTextureRegion struct {
 	Height     uint32
 }
 
+// GPUAlphaMode selects whether an encoded image is premultiplied by alpha during decode.
+type GPUAlphaMode uint8
+
+const (
+	GPUAlphaPremultiplied GPUAlphaMode = iota
+	GPUAlphaStraight
+)
+
+// GPUTextureSourceDesc configures GPUOpCreateTextureFromSource.
+type GPUTextureSourceDesc struct {
+	RequestID       uint64
+	Source          ImageSource
+	Label           string
+	Format          GPUTextureFormat
+	Usage           GPUTextureUsage
+	MipLevels       uint32 // 0 with GenerateMipmaps means full chain; 0 without means 1
+	GenerateMipmaps bool
+	AlphaMode       GPUAlphaMode
+}
+
 // GPUResourceOpKind identifies a retained GPU resource lifecycle or upload op.
 type GPUResourceOpKind uint8
 
@@ -1137,6 +1195,8 @@ const (
 	GPUOpGenerateMipmaps
 	// GPUOpImportTexture opens External as the texture ID; GPUOpDestroyTexture releases it.
 	GPUOpImportTexture
+	// GPUOpCreateTextureFromSource asynchronously loads and decodes TextureSource with the platform's decoder, allocates texture ID with its decoded dimensions, uploads its pixels, optionally generates mipmaps, and reports GPUEventTextureSource.
+	GPUOpCreateTextureFromSource
 )
 
 // GPUResourceOp is one resource creation, update, destruction, or readback op.
@@ -1147,6 +1207,7 @@ type GPUResourceOp struct {
 	Data            []byte
 	Buffer          *GPUBufferDesc
 	Texture         *GPUTextureDesc
+	TextureSource   *GPUTextureSourceDesc
 	Sampler         *GPUSamplerDesc
 	BindGroupLayout *GPUBindGroupLayoutDesc
 	BindGroup       *GPUBindGroupDesc
@@ -1183,6 +1244,8 @@ const (
 	GPUCmdSetComputePipeline
 	GPUCmdDispatch
 	GPUCmdDispatchIndirect
+	GPUCmdDrawIndirect
+	GPUCmdDrawIndexedIndirect
 )
 
 // GPUCommand is one encoded command inside a GPUPass.
@@ -1270,9 +1333,10 @@ const (
 	GPUCopyTextureToTexture
 )
 
-// GPUCopyOp describes a buffer/texture copy recorded on an encoder.
+// GPUCopyOp describes a buffer/texture copy recorded on an encoder, positioned relative to the frame's Passes slice (PassIndex is the pass index before which the copy runs, matching len(passes) when recorded).
 type GPUCopyOp struct {
 	Kind      GPUCopyOpKind
+	PassIndex int
 	SrcID     GPUID
 	DstID     GPUID
 	SrcOffset uint64
@@ -1315,6 +1379,28 @@ const (
 	GPUEventReadback
 	GPUEventPassTimings
 	GPUEventFrameComplete
+	GPUEventTextureSource
+)
+
+// GPUAdapterInfo identifies the active GPU adapter where the platform exposes it.
+// Fields not reported by the backend remain empty, except API, which every backend sets.
+type GPUAdapterInfo struct {
+	// API is the graphics API the device runs on: one of the GPUAPI constants.
+	API          string
+	Vendor       string
+	Architecture string
+	Description  string
+}
+
+// The graphics APIs a GPUAdapterInfo names, which gpu.GraphicsAPI's constants repeat.
+const (
+	GPUAPISoftware   = "software"
+	GPUAPIMetal      = "metal"
+	GPUAPIDirect3D11 = "direct3d11"
+	GPUAPIOpenGL     = "opengl"
+	GPUAPIOpenGLES   = "opengles"
+	GPUAPIWebGPU     = "webgpu"
+	GPUAPIWebGL2     = "webgl2"
 )
 
 // GPUEvent is the payload carried in Event.Data for EventGPU.
@@ -1328,6 +1414,7 @@ type GPUEvent struct {
 	FramesInFlight    int
 	Limits            GPULimits
 	Features          GPUFeatures
+	Adapter           GPUAdapterInfo
 	LostReason        GPUDeviceLostReason
 	ErrorCode         GPUErrorCode
 	Message           string
@@ -1337,4 +1424,43 @@ type GPUEvent struct {
 	FrameIndex        uint64
 	FrameSlot         int
 	FenceID           uint64
+	RequestID         uint64
+	TextureID         GPUID
+	MipLevels         uint32
+	ImageError        string
+}
+
+// GPUTextureSourceResult holds the decoded pixels returned by a GPUImageLoader.
+type GPUTextureSourceResult struct {
+	Width  uint32
+	Height uint32
+	Pixels []byte
+}
+
+// GPUImageLoader loads and decodes an ImageSource into tightly-packed 4-byte pixels in the requested format and alpha mode for GPUSoftwareDevice. The second return value is ImageNetwork or ImageDecode when err is a fetch or decode failure.
+type GPUImageLoader interface {
+	LoadGPUTextureImage(src ImageSource, format GPUTextureFormat, alpha GPUAlphaMode) (GPUTextureSourceResult, string, error)
+}
+
+// GPUSoftwareImageLoader is optionally set by a host test or backend package to decode images for GPUSoftwareDevice without linking image codecs or HTTP clients into minimal apps.
+var GPUSoftwareImageLoader any
+
+// GPUHeadlessHost is set by the host's backend when the program links it, as NSGo apps and nsgotest do (internal/platform/apple, windows or linux), to a value implementing GPUHeadlessMaker; it stays nil elsewhere. gpu.NewHardwareRenderer type-asserts it and calls the method, so, as with the feature enablers (features.go), a program that never makes a renderer links none of the device's code.
+var GPUHeadlessHost any
+
+// GPUHeadlessMaker makes a hardware GPU device of no view whose surface is width by height pixels of cfg's depth and sample count, reporting its events through emit, from any goroutine.
+type GPUHeadlessMaker interface {
+	NewGPUHeadless(cfg GPUViewConfig, width, height int, emit func(*GPUEvent)) (GPUHeadless, error)
+}
+
+// GPUHeadless is a hardware GPU device of no view, which gpu.HardwareRenderer draws with: Metal on macOS and iOS, Direct3D 11 on Windows, OpenGL on Linux. Its surface is a texture of the size it was made with. It reports what GPUEvent a view would, readbacks and errors among them, through the emit function it was made with, from any goroutine.
+type GPUHeadless interface {
+	// Ready is the device's GPUEventDeviceReady: its generation, surface format, limits and features.
+	Ready() *GPUEvent
+	// Submit queues frame, from one goroutine at a time.
+	Submit(frame GPUFrame)
+	// Wait blocks until the GPU has finished every frame submitted before it and their events have been emitted.
+	Wait()
+	// Release waits for the frames submitted and lets every resource go.
+	Release()
 }

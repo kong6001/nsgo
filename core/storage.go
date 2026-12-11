@@ -2,10 +2,11 @@ package core
 
 import (
 	"fmt"
-	"log"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // StorageQuota is the most an app may keep, in UTF-8 bytes of its keys and
@@ -118,7 +119,7 @@ func (s *Store) load() {
 	entries, err := s.backend.Load()
 	if err != nil {
 		s.loadErr = err
-		log.Printf("nsgo: the app's storage could not be read: %v", err)
+		logging.Errorf("nsgo: the app's storage could not be read: %v", err)
 		return
 	}
 	for k, v := range entries {
@@ -364,7 +365,7 @@ type storageKey struct{}
 // theirs, the app's own Storage neither lists nor clears them, and they
 // hold at most quota bytes, 0 for no quota of their own; they count
 // against the app store's quota too. A host app gives code it did not
-// write a partition of its own this way (tsx.View).
+// write a partition of its own this way, as a sandbox host does.
 func (cx *Scope) ProvideStorage(name string, quota int) {
 	o := cx.current()
 	if o.values == nil {

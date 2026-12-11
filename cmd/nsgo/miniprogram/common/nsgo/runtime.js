@@ -147,6 +147,51 @@ function globalCrypto() {
   return typeof crypto !== 'undefined' ? crypto : undefined
 }
 
+/** The text of a host's failure: its errMsg, an Error's message, or the value itself. */
+function errorText(err) {
+  return String((err && (err.errMsg || err.message)) || err)
+}
+
+/**
+ * The resource subpackages nsgo.yaml's miniprogram.subpackages or minigame.subpackages lays out (config.subpackages, config.assets: the subpackage each moved resource is in, by its path under resources/): where an asset: path's file is (prefixed with prefix, '/' in mini programs for component templates), and each subpackage loaded once whoever asks, from preload before Go starts or from Go's first read of one of its files. A load that fails is forgotten, so the next read tries again.
+ */
+function resourcePackages(host, subpackages = [], assets = {}, prefix = '') {
+  const byName = {}
+  for (const s of subpackages) byName[s.name] = s
+  const loads = {}
+  const loaded = new Set()
+  const folder = (path) => {
+    const s = byName[assets[path]]
+    return s ? s.root + 'resources/' : 'resources/'
+  }
+  const load = (name, onProgress) => {
+    if (!loads[name]) {
+      loads[name] = host.loadSubpackage(name, onProgress).then(
+        () => {
+          loaded.add(name)
+        },
+        (err) => {
+          delete loads[name]
+          throw err
+        },
+      )
+    }
+    return loads[name]
+  }
+  return {
+    load,
+    /** The package path of an asset: path's file. */
+    path: (path) => prefix + folder(path) + path,
+    /** The folders to read an asset: path from, with and without a leading slash, as hosts differ. */
+    roots: (path) => ['/' + folder(path), folder(path)],
+    /** The subpackage to load before an asset: path can be read, or null. */
+    pending: (path) => {
+      const name = assets[path]
+      return name && byName[name] && !loaded.has(name) ? name : null
+    },
+  }
+}
+
 /** The global object name names, as mini programs run no code they
  * build, Function('return this') included. */
 function loader(name) {
@@ -160,6 +205,102 @@ function loader(name) {
       return typeof TTWebAssembly !== 'undefined' ? TTWebAssembly : undefined
   }
   return typeof WebAssembly !== 'undefined' ? WebAssembly : undefined
+}
+
+function splitImports(baseImports, primary) {
+  const nsgo = { mem: primary.exports.mem, tbl: primary.exports.__nsgo_tbl }
+  for (const k of Object.keys(primary.exports)) {
+    if (k.startsWith('__nsgo_')) nsgo[k.slice(7)] = primary.exports[k]
+  }
+  return Object.assign({}, baseImports, { __nsgo: nsgo })
+}
+
+function applyDataBlob(memory, buf) {
+  const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
+  const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength)
+  if (view.byteLength < 8 || view.getUint32(0, true) !== 0x4447534e) {
+    throw new Error('nsgo: invalid split data chunk')
+  }
+  const count = view.getUint32(4, true)
+  const dst = new Uint8Array(memory.buffer)
+  let pos = 8
+  for (let i = 0; i < count; i++) {
+    const off = view.getUint32(pos, true)
+    const len = view.getUint32(pos + 4, true)
+    pos += 8
+    dst.set(u8.subarray(pos, pos + len), off)
+    pos += len
+  }
+}
+
+function readPackageBytes(host, filePath) {
+  if (typeof host.readFile === 'function') return host.readFile(filePath)
+  const fsm = host.api && typeof host.api.getFileSystemManager === 'function' ? host.api.getFileSystemManager() : null
+  if (!fsm || typeof fsm.readFile !== 'function') {
+    return Promise.reject(new Error('nsgo: host has no FileSystemManager.readFile for split data chunk ' + filePath))
+  }
+  const alt = filePath.startsWith('/') ? filePath.slice(1) : '/' + filePath
+  const tryRead = (p) =>
+    new Promise((resolve, reject) => {
+      fsm.readFile({
+        filePath: p,
+        success: (res) => resolve(res && res.data ? res.data : res),
+        fail: reject,
+      })
+    })
+  return tryRead(filePath).catch(() => tryRead(alt))
+}
+
+/**
+ * Applies externalized NSGD data chunks, instantiates boot .wasm.br chunks into
+ * primary's shared memory/table, and returns { ready(name), load(name) } for
+ * on-demand lazy chunks. Shared by mini programs and mini games.
+ */
+function initSplitChunks(chunks, host, packages, baseImports, primary) {
+  if (!chunks) return Promise.resolve(null)
+  const applyData = () => {
+    const list = chunks.data || []
+    if (list.length === 0) return Promise.resolve()
+    return Promise.all(list.map((d) => readPackageBytes(host, d.file))).then((blobs) => {
+      for (const blob of blobs) applyDataBlob(primary.exports.mem, blob)
+    })
+  }
+  const lazy = chunks.lazy || {}
+  const lazyNames = Object.keys(lazy)
+  const boot = chunks.boot || []
+  const hasSecondary = boot.length > 0 || lazyNames.length > 0
+  return applyData().then(() => {
+    if (!hasSecondary) return null
+    const secImports = splitImports(baseImports, primary)
+    return Promise.all(boot.map((b) => host.instantiate(b.wasm, secImports))).then(() => {
+      if (lazyNames.length === 0) return null
+      const loaded = new Set()
+      const inflight = {}
+      return {
+        ready: (name) => !lazy[name] || loaded.has(name),
+        load: (name) => {
+          const entry = lazy[name]
+          if (!entry || loaded.has(name)) return Promise.resolve()
+          if (!inflight[name]) {
+            inflight[name] = packages
+              .load(entry.subpackage)
+              .then(() => host.instantiate(entry.wasm, secImports))
+              .then(
+                () => {
+                  loaded.add(name)
+                  delete inflight[name]
+                },
+                (err) => {
+                  delete inflight[name]
+                  throw err
+                },
+              )
+          }
+          return inflight[name]
+        },
+      }
+    })
+  })
 }
 
 /** Instantiates the module at path, in the code package, with the first
@@ -337,13 +478,23 @@ function start(page, host = mpHost()) {
   }
   let ready
   const started = new Promise((resolve) => (ready = resolve))
+  const packages = resourcePackages(host, config.subpackages, config.assets, '/')
   const speaker = createSpeaker(config.platform, host.api, {
     pluginName: config.speechPlugin,
     requirePlugin: host.requirePlugin,
   })
+  let chunkLoader = null
   const bridge = {
     // Set by Go: event(name, id, ...).
     event: null,
+    chunkReady: (name) => (chunkLoader ? chunkLoader.ready(name) : true),
+    loadChunk(name, done) {
+      if (!chunkLoader) return done(null)
+      chunkLoader.load(name).then(
+        () => done(null),
+        (err) => done(errorText(err)),
+      )
+    },
     // The platform's APIs, as WeChat's (api.js).
     api: host.api,
     canSignIn: signin.available(config.platform, host.api),
@@ -365,6 +516,19 @@ function start(page, host = mpHost()) {
     // Whether canvas views draw on canvas nodes their components hand over (canvases.js) rather than as pictures.
     canvasNodes: config.platform === 'wechat' && typeof host.api.createSelectorQuery === 'function',
     canvasNode: (id) => canvases.node(id),
+    /** The package path an asset: path's file is at: its subpackage's resources/ folder, else the main package's, with a leading slash for component templates. */
+    assetPath: (path) => packages.path(path),
+    /** The folders the asset reader reads an asset: path from. */
+    assetRoots: (path) => packages.roots(path),
+    /** The subpackage an asset: path is in that is not loaded yet, or null when it can be read now. */
+    assetSubpackage: (path) => packages.pending(path),
+    /** Loads subpackage name, once whoever asks; done(null) once it is loaded, or done with the reason it did not load. */
+    loadSubpackage(name, done) {
+      packages.load(name).then(
+        () => done(null),
+        (err) => done(errorText(err)),
+      )
+    },
     ready: () => ready(),
     device: () => host.device(),
     measure: (font, text, lang) => host.measure(font, text, lang),
@@ -396,17 +560,22 @@ function start(page, host = mpHost()) {
   goExec(g, TextEncoder, TextDecoder, g.performance, g.crypto, { Instance: Object })
   const go = new g.Go()
   go.env = Object.assign({}, config.env, { NSGO_WASM: 'nsgoWasm' })
+  const preload = [config.subpackage].concat((config.subpackages || []).filter((s) => s.preload).map((s) => s.name))
   return random
     .seed(generator, host.random, host)
     .then((s) => {
       seeding = s
       bridge.secureRandom = s.secure
     })
-    .then(() => host.loadSubpackage(config.subpackage))
+    .then(() => Promise.all(preload.map((name) => packages.load(name))))
     .then(() => host.instantiate(config.wasm, go.importObject))
     .then((result) => {
-      go.run(result.instance || result).catch((err) => console.error('nsgo: the app stopped', err))
-      return started
+      const instance = result.instance || result
+      return initSplitChunks(config.wasmChunks, host, packages, go.importObject, instance).then((loader) => {
+        chunkLoader = loader
+        go.run(instance).catch((err) => console.error('nsgo: the app stopped', err))
+        return started
+      })
     })
     .then(() => {
       const send = (...args) => {
@@ -453,4 +622,4 @@ function pageShares() {
   return hostAPIs.pageShares(config.platform)
 }
 
-module.exports = { start, pageShares, device, deviceModelOf, networkOf, followNetwork, osOf, instantiate, utf8Encode, utf8Decode, goGlobal, TextEncoder, TextDecoder }
+module.exports = { start, pageShares, device, deviceModelOf, networkOf, followNetwork, osOf, instantiate, errorText, resourcePackages, splitImports, applyDataBlob, initSplitChunks, utf8Encode, utf8Decode, goGlobal, TextEncoder, TextDecoder }

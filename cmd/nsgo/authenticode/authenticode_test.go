@@ -14,21 +14,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
 
-// testKey makes a self-signed code signing certificate and its key, as a
-// project's own certificate is.
-func testKey(t *testing.T) *Key {
-	t.Helper()
+func generateTestKey() (*Key, error) {
 	private, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	now := time.Now()
 	tmpl := &x509.Certificate{
@@ -42,35 +40,79 @@ func testKey(t *testing.T) *Key {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &private.PublicKey, private)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	return &Key{Private: private, Cert: cert}
+	return &Key{Private: private, Cert: cert}, nil
 }
 
-// testImage is a Windows executable for signing, built as the tool builds
-// an app's.
-func testImage(t *testing.T) []byte {
+var (
+	cachedKeyA  = sync.OnceValues(generateTestKey)
+	cachedKeyB  = sync.OnceValues(generateTestKey)
+	cachedImage = sync.OnceValues(func() ([]byte, error) {
+		dir, err := os.MkdirTemp("", "nsgo-authenticode-test-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(dir)
+		source := filepath.Join(dir, "main.go")
+		if err := os.WriteFile(source, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+			return nil, err
+		}
+		out := filepath.Join(dir, "app.exe")
+		cmd := exec.Command("go", "build", "-o", out, source)
+		cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
+		if msg, err := cmd.CombinedOutput(); err != nil {
+			return nil, &skipBuildErr{msg: string(msg), err: err}
+		}
+		return os.ReadFile(out)
+	})
+)
+
+type skipBuildErr struct {
+	msg string
+	err error
+}
+
+func (e *skipBuildErr) Error() string { return e.err.Error() + "\n" + e.msg }
+
+// testKey returns a copy of a cached self-signed code signing certificate and
+// its key, as a project's own certificate is.
+func testKey(t *testing.T) *Key {
 	t.Helper()
-	dir := t.TempDir()
-	source := filepath.Join(dir, "main.go")
-	if err := os.WriteFile(source, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(dir, "app.exe")
-	cmd := exec.Command("go", "build", "-o", out, source)
-	cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
-	if msg, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("no Go build for Windows: %v\n%s", err, msg)
-	}
-	data, err := os.ReadFile(out)
+	k, err := cachedKeyA()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return data
+	cp := *k
+	return &cp
+}
+
+func otherTestKey(t *testing.T) *Key {
+	t.Helper()
+	k, err := cachedKeyB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := *k
+	return &cp
+}
+
+// testImage is a Windows executable for signing, built once and cloned per
+// test as the tool builds an app's.
+func testImage(t *testing.T) []byte {
+	t.Helper()
+	data, err := cachedImage()
+	if err != nil {
+		if se, ok := errors.AsType[*skipBuildErr](err); ok {
+			t.Skipf("no Go build for Windows: %v\n%s", se.err, se.msg)
+		}
+		t.Fatal(err)
+	}
+	return bytes.Clone(data)
 }
 
 func TestSignAppendsASignature(t *testing.T) {
@@ -217,7 +259,7 @@ func TestSignRefusesOtherFiles(t *testing.T) {
 
 func TestSignRefusesAnotherKey(t *testing.T) {
 	key := testKey(t)
-	other := testKey(t)
+	other := otherTestKey(t)
 	key.Cert = other.Cert
 	if _, err := Sign(testImage(t), key, nil); err == nil {
 		t.Error("a certificate that is not the key's signs")
@@ -257,5 +299,23 @@ func TestSignVerifiesWithOsslsigncode(t *testing.T) {
 	}
 	if !bytes.Contains(out, []byte("Signature verification: ok")) {
 		t.Errorf("osslsigncode verify:\n%s", out)
+	}
+}
+
+// TestParsePERefusesHeadersEndingInTheOptionalHeader checks that an image
+// whose SizeOfHeaders leaves out the certificate table entry is refused
+// rather than read past its headers.
+func TestParsePERefusesHeadersEndingInTheOptionalHeader(t *testing.T) {
+	data := make([]byte, 0x138)
+	copy(data, "MZ")
+	binary.LittleEndian.PutUint32(data[0x3c:], 0x40)
+	copy(data[0x40:], "PE\x00\x00")
+	binary.LittleEndian.PutUint16(data[0x46:], 0)    // NumberOfSections
+	binary.LittleEndian.PutUint16(data[0x54:], 0xE0) // SizeOfOptionalHeader
+	optional := 0x58
+	binary.LittleEndian.PutUint16(data[optional:], 0x10b)
+	binary.LittleEndian.PutUint32(data[optional+60:], 0x10) // SizeOfHeaders
+	if _, err := parsePE(data); err == nil {
+		t.Fatal("parsePE accepted headers that end before the certificate table entry")
 	}
 }

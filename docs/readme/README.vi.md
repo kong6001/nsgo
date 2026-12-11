@@ -60,7 +60,6 @@
 - **Component.** `base` cung cấp các component không style, từ nút bấm đến `DataTable` một triệu dòng, biểu đồ, sơ đồ luồng, trình soạn thảo mã, trình soạn thảo văn bản định dạng và terminal, còn `ui` mang lại cho chúng giao diện của NSGo.
 - **Dịch vụ nền tảng.** Điều hướng, thông báo, quyền, bộ chọn, chia sẻ, phản hồi xúc giác, mua hàng trong ứng dụng, widget và Live Activities, cùng trên desktop là cửa sổ, panel, menu, biểu tượng khay hệ thống và phím tắt toàn cục.
 - **Bản địa hóa.** Danh mục thông điệp YAML với số nhiều, số và ngày tháng theo CLDR, cùng bố cục từ phải sang trái.
-- **Ứng dụng TSX.** Viết ứng dụng bằng TSX như NSH, với cập nhật nóng giữ nguyên trạng thái, và phát hành chúng dưới dạng gói đã ký, chạy trong sandbox để một ứng dụng Go chạy.
 - **Kiểm thử hành động như người dùng.** `nsgotest` nhấn, gõ và đọc những gì trên màn hình, ở chế độ headless hoặc trên từng nền tảng với đầu vào gốc và ảnh chụp màn hình.
 - **Công cụ `nsgo`.** Tạo ứng dụng, chạy với hot reload và DevTools, rồi đóng gói cho các kho ứng dụng, Flathub và tải trực tiếp kèm cập nhật.
 - **Nhỏ gọn và nhanh.** Một ứng dụng đếm số chỉ khoảng 8 MB trên desktop và khởi động nhanh hơn NSH, MyGo và GPUI trong các benchmark của NSGo.
@@ -77,19 +76,20 @@
 | Windows | Direct2D và DirectWrite | Chạy được |
 | Linux | GTK 4, Pango và Cairo | Chạy được |
 | Web | Phần tử DOM, từ WebAssembly | Chạy được |
-| HarmonyOS | ArkUI | Xem trước |
+| HarmonyOS | ArkUI | Thử nghiệm |
 | Mini program WeChat, QQ, Alipay và Douyin | View của từng nền tảng | Thử nghiệm, trong giới hạn 2 MB của chúng |
+| Mini game WeChat và Douyin | Canvas mà Go vẽ các view lên | Thử nghiệm |
 
 Ứng dụng cũng có thể nhúng vào các ứng dụng iOS, Android, desktop Go và web có sẵn. [ARCHITECTURE.md](../../ARCHITECTURE.md#platforms) mô tả cách mỗi nền tảng đích tiếp cận hệ thống của nó.
 
 ## Bắt đầu
 
-Với [Go](https://go.dev/dl/) 1.27.4 trở lên, cùng Xcode cho iOS, tvOS và watchOS, hãy cài `nsgo` ([cách khác](../../docs/public/en/getting-started.md#install-nsgo)), rồi tạo một ứng dụng và chạy nó với hot reload:
+Với [Go](https://go.dev/dl/) 1.27.5 trở lên, cùng Xcode cho iOS, tvOS và watchOS, hãy cài `nsgo` ([cách khác](../../docs/public/en/getting-started.md#install-nsgo)), rồi tạo một ứng dụng và chạy nó với hot reload:
 
 ```sh
 brew install nsgo-dev/tap/nsgo
 curl -fsSL https://nsgo.dev/install.sh | sh # hoặc, không dùng Homebrew, trên macOS và Linux
-nsgo init -module example.com/hello hello   # thêm -template tsx để tạo ứng dụng TSX
+nsgo init -module example.com/hello hello
 cd hello
 nsgo dev    # thêm -target web, ios_simulator, tvos_simulator, watchos_simulator, android hoặc miniprogram_wechat để chạy ở nơi khác
 nsgo doctor # máy này build và chạy được những nền tảng đích nào, và các nền tảng còn lại thiếu gì
@@ -137,7 +137,7 @@ NSGo còn ở giai đoạn đầu và API chưa ổn định. [Releases](https:/
 
 ## Tài liệu
 
-[Tài liệu](https://nsgo.dev/vi/docs/) bao gồm component và trạng thái, bố cục, style, điều hướng, tài liệu tham khảo component, ứng dụng TSX, bản địa hóa, kiểm thử, nhúng, build và phát hành; [bản demo trực tuyến](https://nsgo.dev/gallery/) chạy gallery ngay trong trình duyệt.
+[Tài liệu](https://nsgo.dev/vi/docs/) bao gồm component và trạng thái, bố cục, style, điều hướng, tài liệu tham khảo component, bản địa hóa, kiểm thử, nhúng, build và phát hành; [bản demo trực tuyến](https://nsgo.dev/gallery/) chạy gallery ngay trong trình duyệt.
 
 Các coding agent học NSGo từ skill của nó, `bunx skills add nsgo-dev/nsgo`, và đọc tài liệu dạng Markdown từ [llms.txt](https://nsgo.dev/llms.txt).
 
@@ -145,6 +145,12 @@ Các coding agent học NSGo từ skill của nó, `bunx skills add nsgo-dev/nsg
 
 ```sh
 nsgo init platformer2d mygame
+```
+
+Để viết ứng dụng bằng TSX, [NSGo TSX](https://github.com/nsgo-dev/nsgo-tsx) viết chúng như NSH, với cập nhật nóng giữ nguyên trạng thái, và phát hành dưới dạng gói đã ký, chạy trong sandbox để một ứng dụng Go chạy. Hãy bắt đầu từ template của nó:
+
+```sh
+nsgo init -template github.com/nsgo-dev/nsgo-tsx#tsx myapp
 ```
 
 ## Phát triển
@@ -165,14 +171,12 @@ Câu hỏi, ý tưởng và những gì bạn xây dựng với NSGo đều đư
   <a href="https://t.me/nsgo_dev"><img src="../../docs/assets/telegram-qr.png" alt="Mã QR của nhóm Telegram @nsgo_dev" width="200"></a>
 </p>
 
-## Nhà tài trợ
-
-[Depot](https://depot.dev) tài trợ CI cho NSGo: các runner của Depot build và kiểm thử NSGo trên Linux, macOS và Windows.
+## Lịch sử Star
 
 <p align="center">
-  <a href="https://depot.dev"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../website/src/assets/sponsors/depot-dark.svg">
-    <img src="../../website/src/assets/sponsors/depot-light.svg" alt="Depot" height="40">
+  <a href="https://www.starhistory.link/nsgo-dev/nsgo"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=default&theme=blue">
+    <img src="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=light&theme=blue" alt="Biểu đồ lịch sử Star" width="100%">
   </picture></a>
 </p>
 

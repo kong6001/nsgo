@@ -412,6 +412,12 @@ func (w *window) pickImages(r driver.PickRequest, id uint32) {
 // pickFiles shows GtkFileDialog for the files r offers and answers with
 // their paths.
 func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickFiles != nil {
+		t.options.PickFiles(r, func(files []driver.File) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
 	dialog := gtkFileDialogNew()
 	if dialog == 0 {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: "no file dialog"})
@@ -452,6 +458,12 @@ func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
 // pickDirectories shows GtkFileDialog for folders and answers with
 // their paths.
 func (w *window) pickDirectories(r driver.DirectoriesRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickDirectories != nil {
+		t.options.PickDirectories(r, func(dirs []driver.Directory) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		})
+		return
+	}
 	dialog := gtkFileDialogNew()
 	if dialog == 0 {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: "no file dialog"})
@@ -776,6 +788,11 @@ func (w *window) setFrame(f driver.WindowFrame) {
 	}
 	gtkWindowSetDefaultSize(w.win, width, height)
 	if f.Move {
+		if w.kind == driver.SurfacePanel {
+			w.panelFramed = true
+			w.panelOrigin = driver.Point{X: f.X, Y: f.Y}
+			w.anchorBounds, w.panelSide, w.panelAlign = driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter
+		}
 		w.setFramePosition(driver.Point{X: f.X, Y: f.Y})
 	}
 }

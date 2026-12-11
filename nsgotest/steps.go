@@ -637,8 +637,9 @@ func (a *App) tabTo(selector string, v *View) {
 	a.t.Fatalf("nsgotest: %q could not take the keyboard focus\n%s", selector, a.Dump())
 }
 
-// Type types text at the end of the field selector names (the match or
-// the first field in it), as a keyboard does: the field takes the focus,
+// Type types text over the selection of the field selector names (the
+// match or the first field in it), at the end unless the app selected
+// elsewhere, as a keyboard does: the field takes the focus,
 // then each character is a key (KeyPress) and an edit (ChangeText); a
 // line break in a single-line field is the return key, as Submit. A
 // character past MaxLength is dropped.
@@ -694,7 +695,8 @@ func (a *App) Submit(selector string) {
 
 // KeyPress types key in the field selector names, as a key the user
 // presses: its text, "Backspace" or "Enter". It reports the key, then
-// edits the end of the text as the key would; Enter is the return key.
+// edits the text at the selection as the key would; Enter is the return
+// key.
 func (a *App) KeyPress(selector, key string) {
 	a.t.Helper()
 	v := a.inputStep(selector, "keyPress")
@@ -713,19 +715,42 @@ func (a *App) typeKey(v *View, key string) {
 	case "Enter":
 		a.returnKey(v)
 	case "Backspace":
+		// The field deletes what was before the caret as the key went
+		// down: nothing at its start, whatever the key's handler did.
+		text := v.Text
+		left, right := v.selected()
+		if left == right && left > 0 {
+			_, size := utf8.DecodeLastRuneInString(text[:left])
+			left -= size
+		}
 		a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: key})
-		if r := []rune(v.Text); len(r) > 0 {
-			a.edit(v, string(r[:len(r)-1]))
+		if left != right {
+			a.editTo(v, text[:left]+text[right:], driver.UTF16Len(text[:left]))
 		}
 	default:
 		a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: key})
-		if add, ok := driver.LimitEdit(v.Text, 0, key, v.Input.MaxLength); ok && add != "" {
-			a.edit(v, v.Text+add)
-		}
+		a.insert(v, key)
 	}
 }
 
-// key types c at the end of field v: a key, then the edit, within
+// selected is field v's selection, as byte offsets in its text.
+func (v *View) selected() (left, right int) {
+	n := driver.UTF16Len(v.Text)
+	start := min(max(v.Selection.Start, 0), n)
+	end := min(max(v.Selection.End, start), n)
+	return driver.UTF16Offset(v.Text, start), driver.UTF16Offset(v.Text, end)
+}
+
+// insert replaces field v's selection with text, within MaxLength, and
+// leaves the caret after it.
+func (a *App) insert(v *View, text string) {
+	left, right := v.selected()
+	if add, ok := driver.LimitEdit(v.Text, driver.UTF16Len(v.Text[left:right]), text, v.Input.MaxLength); ok && add != "" {
+		a.editTo(v, v.Text[:left]+add+v.Text[right:], driver.UTF16Len(v.Text[:left]+add))
+	}
+}
+
+// key types c over the selection of field v: a key, then the edit, within
 // MaxLength.
 func (a *App) key(v *View, c rune) {
 	name := string(c)
@@ -733,17 +758,7 @@ func (a *App) key(v *View, c rune) {
 		name = "Enter"
 	}
 	a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: name})
-	if max := v.Input.MaxLength; max > 0 && driver.UTF16Len(v.Text)+utf16Len(c) > max {
-		return
-	}
-	a.edit(v, v.Text+string(c))
-}
-
-func utf16Len(c rune) int {
-	if c >= 0x10000 {
-		return 2
-	}
-	return 1
+	a.insert(v, string(c))
 }
 
 // returnKey is Return in field v, as its SubmitBehavior resolves.
@@ -765,12 +780,16 @@ func (a *App) returnKey(v *View) {
 
 // edit sets field v's text as a user's edit, the caret at its end.
 func (a *App) edit(v *View, text string) {
+	a.editTo(v, text, driver.UTF16Len(text))
+}
+
+// editTo is edit with the caret at caret, in UTF-16 units.
+func (a *App) editTo(v *View, text string, caret int) {
 	a.edits[v.ID]++
 	v.Text = text
 	a.syncInputContent(v)
 	a.dispatch(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: text, Count: a.edits[v.ID]})
-	end := driver.UTF16Len(text)
-	a.moveSelection(v, driver.TextRange{Start: end, End: end})
+	a.moveSelection(v, driver.TextRange{Start: caret, End: caret})
 	if v.Events.Has(driver.EventCaretMove) && !a.noCaretMoves {
 		at, size := v.caret()
 		a.dispatch(driver.Event{Kind: driver.EventCaretMove, ID: v.ID, Point: at, Size: size})
@@ -797,7 +816,7 @@ func (v *View) caret() (driver.Point, driver.Size) {
 
 // Paste pastes into the field selector names as the user would: the
 // field hears it with OnPaste, then, unless its PasteBehavior is
-// PasteReport, the text goes in at its end.
+// PasteReport, the text replaces its selection.
 func (a *App) Paste(selector string, p driver.PasteEvent) {
 	a.t.Helper()
 	v := a.inputStep(selector, "paste")
@@ -809,7 +828,7 @@ func (a *App) Paste(selector string, p driver.PasteEvent) {
 		if !v.Input.Multiline {
 			text = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(text)
 		}
-		a.edit(v, driver.ClipUTF16(v.Text+text, v.Input.MaxLength))
+		a.insert(v, text)
 	}
 	a.done()
 }
@@ -900,7 +919,7 @@ func (a *App) Compose(selector, text string) {
 	if it := v.held; it != nil {
 		v.held = nil
 		if a.edits[v.ID] <= it.Count {
-			v.Text = it.Value
+			v.setValue(it.Value)
 			a.syncInputContent(v)
 		}
 	}
@@ -920,6 +939,76 @@ func (a *App) Commit(selector, text string) {
 	}
 	a.Type(selector, text)
 	a.Compose(selector, "")
+}
+
+// TextCommand sends a platform text-editing command (such as a macOS Cocoa
+// NSResponder selector like "deleteWordBackward:" or "moveToBeginningOfLine:")
+// to the input selector names, matching Input.OnTextCommand when no input
+// method composition is active.
+func (a *App) TextCommand(selector, command string) {
+	a.t.Helper()
+	a.step("textCommand(%s, %q)", selector, command)
+	v := a.Find(selector)
+	if v.Kind != KindInput {
+		a.t.Fatalf("nsgotest: %s: %s is not a text input", a.stepName, selector)
+	}
+	if !v.Input.ReportTextCommands || v.Composing != "" {
+		a.done()
+		return
+	}
+	a.dispatch(driver.Event{Kind: driver.EventTextCommand, ID: v.ID, Text: command})
+	a.done()
+}
+
+// DragCaret drags the caret of the input selector names with a keyboard's
+// caret control, as iOS's trackpad on a held space bar does: it begins,
+// moves through each offset from where it began, in points, and ends,
+// matching Input.OnCaretDrag when no input method composition is active.
+func (a *App) DragCaret(selector string, offsets ...core.Point) {
+	a.t.Helper()
+	a.step("dragCaret(%s, %v)", selector, offsets)
+	v := a.Find(selector)
+	if v.Kind != KindInput {
+		a.t.Fatalf("nsgotest: %s: %s is not a text input", a.stepName, selector)
+	}
+	if !v.Input.ReportCaretDrag || v.Composing != "" {
+		a.done()
+		return
+	}
+	at := core.Point{}
+	a.dispatch(driver.Event{Kind: driver.EventCaretDrag, ID: v.ID, Phase: driver.GestureBegan})
+	for _, at = range offsets {
+		a.dispatch(driver.Event{Kind: driver.EventCaretDrag, ID: v.ID, Phase: driver.GestureChanged, Point: at})
+	}
+	a.dispatch(driver.Event{Kind: driver.EventCaretDrag, ID: v.ID, Phase: driver.GestureEnded, Point: at})
+	a.done()
+}
+
+// macTextCommands maps the standard Cocoa Emacs key chords to the
+// NSResponder selectors AppKit's StandardKeyBinding.dict dispatches on macOS,
+// which iOS reports the same from a hardware keyboard.
+var macTextCommands = map[string][]string{
+	"ctrl+a":       {"moveToBeginningOfParagraph:"},
+	"ctrl+e":       {"moveToEndOfParagraph:"},
+	"ctrl+f":       {"moveForward:"},
+	"ctrl+b":       {"moveBackward:"},
+	"ctrl+n":       {"moveDown:"},
+	"ctrl+p":       {"moveUp:"},
+	"ctrl+k":       {"deleteToEndOfParagraph:"},
+	"ctrl+y":       {"yank:"},
+	"ctrl+d":       {"deleteForward:"},
+	"ctrl+h":       {"deleteBackward:"},
+	"ctrl+t":       {"transpose:"},
+	"ctrl+o":       {"insertNewlineIgnoringFieldEditor:", "moveBackward:"},
+	"ctrl+v":       {"pageDown:"},
+	"ctrl+l":       {"centerSelectionInVisibleArea:"},
+	"ctrl+j":       {"insertNewlineIgnoringFieldEditor:"},
+	"ctrl+shift+a": {"moveToBeginningOfParagraphAndModifySelection:"},
+	"ctrl+shift+e": {"moveToEndOfParagraphAndModifySelection:"},
+	"ctrl+shift+f": {"moveForwardAndModifySelection:"},
+	"ctrl+shift+b": {"moveBackwardAndModifySelection:"},
+	"ctrl+shift+n": {"moveDownAndModifySelection:"},
+	"ctrl+shift+p": {"moveUpAndModifySelection:"},
 }
 
 // KeyCommand describes a titled keyboard binding.
@@ -948,9 +1037,9 @@ func (a *App) Key(key string) {
 		a.done()
 		return
 	}
-	parts := strings.Split(driver.NormalizeKey(key), "+")
+	mods, name := driver.SplitKeyStroke(driver.NormalizeKey(key))
 	a.press(key, "")
-	a.release(a.keyName(parts[len(parts)-1]), a.keyModifiers(parts[:len(parts)-1]))
+	a.release(a.keyName(name), a.keyModifiers(mods))
 	a.done()
 }
 
@@ -1051,7 +1140,7 @@ func (a *App) physicalKeyName(code string) string {
 // oneKey fails the step for a chord, which KeyDown and KeyUp do not take.
 func (a *App) oneKey(key string) {
 	a.t.Helper()
-	if strings.Contains(driver.NormalizeKey(key), "+") {
+	if mods, _ := driver.SplitKeyStroke(key); len(mods) != 0 {
 		a.t.Fatalf("nsgotest: %s: KeyDown and KeyUp take one key, not the chord %q; hold each key", a.stepName, key)
 	}
 }
@@ -1068,14 +1157,14 @@ func (a *App) press(key, code string) {
 		return
 	}
 	names := a.keyNames(k)
-	parts := strings.Split(k, "+")
+	keyMods, keyName := driver.SplitKeyStroke(k)
 	identity := code
 	if identity == "" {
-		name = a.keyName(parts[len(parts)-1])
+		name = a.keyName(keyName)
 		identity = name
 	}
 	_, repeat := a.held[identity]
-	if a.keyDown(k, name, code, identity, repeat) {
+	if a.keyDown(keyMods, name, code, identity, repeat) {
 		a.keyMatcher.Reset()
 		return
 	}
@@ -1092,10 +1181,9 @@ func (a *App) press(key, code string) {
 		}
 	}
 	if a.env != nil && a.env.FocusesViews() {
-		name := parts[len(parts)-1]
 		// The keymap had the key first, including modified activations. Windows sends keys held with Alt as system keys, which go to the window menu rather than the focused view.
-		mods := a.keyModifiers(parts[:len(parts)-1])
-		if (name == "enter" || name == "space") && !(mods.Alt && a.env.OS == driver.OSWindows) {
+		mods := a.keyModifiers(keyMods)
+		if (keyName == "enter" || keyName == "space") && !(mods.Alt && a.env.OS == driver.OSWindows) {
 			// Return or Space press the pressable the keyboard focus is on, sending the down, up and press events it handles and taking the key even when it handles only a long press, as the platforms do.
 			for _, v := range a.shown() {
 				if v.Focused && v.Kind != KindInput && a.canFocus(v) && v.Events.Pressable() {
@@ -1109,13 +1197,18 @@ func (a *App) press(key, code string) {
 	}
 	// The focused field takes the keys that edit it, a character shifted
 	// as the US layout shifts it.
-	name, shift := k, false
-	if rest, ok := strings.CutPrefix(k, "shift+"); ok {
-		name, shift = rest, true
-	}
+	shift := len(keyMods) == 1 && keyMods[0] == "shift"
 	for _, v := range a.views {
 		if !v.Focused || v.Kind != KindInput || v.Input.Readonly || v.Input.Disabled {
 			continue
+		}
+		if v.Composing == "" && a.env != nil && (a.env.OS == driver.OSMacOS || a.env.OS == driver.OSIOS) && v.Input.ReportTextCommands {
+			if cmds := macTextCommands[k]; len(cmds) > 0 {
+				for _, cmd := range cmds {
+					a.dispatch(driver.Event{Kind: driver.EventTextCommand, ID: v.ID, Text: cmd})
+				}
+				return
+			}
 		}
 		if slices.Contains(names, "mod+a") {
 			if _, taken := a.menuShortcut(names); taken {
@@ -1141,16 +1234,17 @@ func (a *App) press(key, code string) {
 			a.editField(v, role)
 			return
 		}
-		if strings.Contains(name, "+") {
+		if len(keyMods) != 0 && !shift {
 			continue
 		}
-		typed := key[len(key)-len(name):]
+		raw := strings.TrimRight(key, " ")
+		typed := raw[len(raw)-len(keyName):]
 		switch {
-		case name == "enter" && !shift:
+		case keyName == "enter" && !shift:
 			typed = "Enter"
-		case name == "backspace" && !shift:
+		case keyName == "backspace" && !shift:
 			typed = "Backspace"
-		case name == "space":
+		case keyName == "space":
 			typed = " "
 		case utf8.RuneCountInString(typed) != 1:
 			continue
@@ -1275,7 +1369,7 @@ func (a *App) editSelectionArea(role driver.MenuRole) bool {
 			return false
 		}
 		if a.selectedItem != nil {
-			a.applyClipboard(&driver.MountItem{Kind: driver.ItemSetClipboardItems, Data: []driver.ClipboardItem{*a.selectedItem}})
+			a.applyClipboard(&driver.MountItem{Kind: driver.ItemSetClipboardItems, Payload: []driver.ClipboardItem{*a.selectedItem}})
 		} else {
 			a.applyClipboard(&driver.MountItem{Kind: driver.ItemSetClipboard, Value: a.selectedText})
 		}
@@ -1351,8 +1445,8 @@ type heldKey struct {
 	reported   bool
 }
 
-// keyDown offers key k, normalized, to the focused view that hears keys go down (View.OnKeyDown), as the platforms do before the keymap, and reports whether it consumed the key. A modifier alone ("shift", "mod") is reported with its own modifier held and never consumed. With no such view, the surface that asks for every key hears it with no view, unless a field or web view has the focus. A key not held yet is held from here, with where its up goes; repeat is whether it was held already, which neither changes.
-func (a *App) keyDown(k, name, code, identity string, repeat bool) bool {
+// keyDown offers a key to the focused view that hears keys go down (View.OnKeyDown), as the platforms do before the keymap, and reports whether it consumed the key. A modifier alone ("shift", "mod") is reported with its own modifier held and never consumed. With no such view, the surface that asks for every key hears it with no view, unless a field or web view has the focus. A key not held yet is held from here, with where its up goes; repeat is whether it was held already, which neither changes.
+func (a *App) keyDown(held []string, name, code, identity string, repeat bool) bool {
 	var focused *View
 	editing := false
 	for _, v := range a.shown() {
@@ -1365,8 +1459,6 @@ func (a *App) keyDown(k, name, code, identity string, repeat bool) bool {
 			focused = v
 		}
 	}
-	parts := strings.Split(k, "+")
-	held := parts[:len(parts)-1]
 	modifier := modifierKey(name)
 	if modifier {
 		held = append(held, name)
@@ -1412,8 +1504,8 @@ func (a *App) release(identity string, extra driver.Modifiers) {
 
 // withHeld returns key with the modifiers KeyDown holds before it, its own aside.
 func (a *App) withHeld(key string) string {
-	parts := strings.Split(driver.NormalizeKey(key), "+")
-	own := a.keyName(parts[len(parts)-1])
+	_, name := driver.SplitKeyStroke(driver.NormalizeKey(key))
+	own := a.keyName(name)
 	held := a.heldModifiers()
 	var mods []string
 	for _, m := range []struct {
@@ -1519,8 +1611,7 @@ func (a *App) keyNames(k string) []string {
 	if a.env != nil && (a.env.OS == driver.OSMacOS || a.env.OS == driver.OSIOS) {
 		cmd = "meta"
 	}
-	parts := strings.Split(k, "+")
-	mods, name := parts[:len(parts)-1], parts[len(parts)-1]
+	mods, name := driver.SplitKeyStroke(k)
 	swap := func(from, to string) string {
 		out := []string{}
 		for _, m := range mods {

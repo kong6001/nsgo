@@ -163,6 +163,16 @@ final class Protocol {
                 return true;
             case EXT_DATA_SYNC:
                 return true;
+            case EXT_NOW_PLAYING:
+                return true;
+            case EXT_AGE_SIGNALS:
+                return true;
+            case EXT_ATTEST:
+                return true;
+            case EXT_TRIM_MEMORY:
+                return true;
+            case EXT_AUDIO_OBSERVE:
+                return true;
             default:
                 return false;
         }
@@ -249,6 +259,10 @@ final class Protocol {
     static final int CAP_FETCH_NO_REDIRECT = 64;
     /** The fourth capability byte's bit for a runtime that reads EXT_DATA_SYNC and runs DataSyncService (capDataSync in protocol.go); Go sends EXT_DATA_SYNC only to a runtime that sets it. */
     static final int CAP_DATA_SYNC = 128;
+    /** The fifth capability byte's bit for a runtime that reads a web view's subresource policy after its headers and refuses what it does not allow (capWebSubresources in protocol.go); Go sends a policy only to a runtime that sets it. */
+    static final int CAP_WEB_SUBRESOURCES = 2;
+    /** The fifth capability byte's bit for a runtime that reads WEB_SNAPSHOT and answers it with CAPTURE_REPLY (capWebSnapshot in protocol.go); Go sends the command only to a runtime that sets it. */
+    static final int CAP_WEB_SNAPSHOT = 1;
     /** A full native tree follows: surface ID and its attachment generation (ViewAttachment). */
     static final int EXT_SURFACE_RESET = 11;
     /** Answers a PHYSICAL_KEY down that asked: surface, request and whether the focused view consumed it (HardwareKeys). */
@@ -259,6 +273,39 @@ final class Protocol {
     static final int EXT_CLOUD_STORAGE = 14;
     /** Process-wide dataSync foreground service command: JSON (DataSyncService), answered by DATA_SYNC_REPORT. */
     static final int EXT_DATA_SYNC = 15;
+    /** Publishes or clears Now Playing metadata, artwork and supported commands (NowPlaying, nowplaying.go). */
+    static final int EXT_NOW_PLAYING = 16;
+    /** Requests the user's age signals through Play's Age Signals reflection hook (AgeSignals), answered by AGE_SIGNALS_REPLY. */
+    static final int EXT_AGE_SIGNALS = 17;
+    /** A JSON command for package attest to the Play Integrity hook (Attestation), answered by ATTEST_REPORT. */
+    static final int EXT_ATTEST = 18;
+    /** Drops unkept entries from the runtime's canvas image cache after memory pressure handlers return. */
+    static final int EXT_TRIM_MEMORY = 19;
+    /** Starts observing audio route changes, interruptions and other-app music state on a surface (audio.go, Audio.observe). */
+    static final int EXT_AUDIO_OBSERVE = 20;
+    /** The environment's fifth capability byte's bit for a runtime that reads EXT_NOW_PLAYING and publishes through a MediaSession (capNowPlaying in protocol.go). */
+    static final int CAP_NOW_PLAYING = 4;
+    /** The environment's fifth capability byte's bit for a runtime that reads EXT_AGE_SIGNALS with Play's Age Signals SDK present (capAgeSignals in protocol.go). */
+    static final int CAP_AGE_SIGNALS = 8;
+    /** The environment's fifth capability byte's bit for a runtime with Play Integrity on the classpath and android.play_integrity_project configured (capAttest in protocol.go). */
+    static final int CAP_ATTEST = 16;
+    /** The environment's fifth capability byte's bit for a runtime that reads EXT_TRIM_MEMORY (capTrimMemory in protocol.go). */
+    static final int CAP_TRIM_MEMORY = 32;
+    /** The environment's fifth capability byte's bit for a device with an attached, unhidden physical QWERTY keyboard (capHardwareKeyboard in protocol.go). */
+    static final int CAP_HARDWARE_KEYBOARD = 64;
+    /** The environment's fifth capability byte's bit for a runtime that reads EXT_AUDIO_OBSERVE and reports audio events (capAudioEvents in protocol.go). */
+    static final int CAP_AUDIO_EVENTS = 128;
+    /** The environment's sixth capability byte's bits for a runtime that uploads NSGC ETC2/ASTC compressed canvas textures natively on GLES 3.0 (capCompressedETC2, capCompressedASTC in protocol.go). */
+    static final int CAP_COMPRESSED_ETC2 = 1;
+    static final int CAP_COMPRESSED_ASTC = 2;
+    /** The environment's sixth capability byte's bit for a device whose screen supports wide color gamut (capWideColor in protocol.go). */
+    static final int CAP_WIDE_COLOR = 4;
+    /** The environment's sixth capability byte's bit for a runtime that reads ViewProps.ScrollTarget and hands drags on Group to the target scroll view (capScrollTarget in protocol.go). */
+    static final int CAP_SCROLL_TARGET = 8;
+    /** The environment's accessibility preferences byte, after interface orientation (a11y* in protocol.go). */
+    static final int A11Y_CAPTIONS = 1;
+    static final int A11Y_MONO_AUDIO = 2;
+    static final int A11Y_SWITCH_CONTROL = 4;
     static final int CAP_PLAY_UPDATES = 128;
     /** The environment's third capability byte's bit for a device that plays timed vibration patterns (capHapticPatterns in protocol.go). */
     static final int CAP_HAPTIC_PATTERNS = 16;
@@ -362,6 +409,50 @@ final class Protocol {
     static final int CLOUD_STORAGE_REPORT = 32;
     /** What DataSyncService reports for mobile.StartDataSync: JSON (DataSyncService). */
     static final int DATA_SYNC_REPORT = 43;
+    /** A media command from NowPlaying's MediaSession: revision, MediaCommandKind byte and seek position in ms. */
+    static final int NOW_PLAYING_COMMAND = 44;
+    /** Answers EXT_AGE_SIGNALS with JSON (AgeSignals, agesignals.go). */
+    static final int AGE_SIGNALS_REPLY = 45;
+    /** What the Play Integrity hook reports for package attest: JSON (driver.ReportAttest). */
+    static final int ATTEST_REPORT = 46;
+    /** System memory pressure from ComponentCallbacks2.onTrimMemory or onLowMemory: one MemoryPressure byte. */
+    static final int MEMORY_PRESSURE = 47;
+
+    // MemoryPressure levels, matching driver.MemoryPressure.
+    static final int MEMORY_PRESSURE_WARNING = 1;
+    static final int MEMORY_PRESSURE_CRITICAL = 2;
+
+    /** Maps android.content.ComponentCallbacks2.TRIM_MEMORY_* levels to MEMORY_PRESSURE_* (0 when below warning). */
+    static int memoryPressureOfTrim(int level) {
+        switch (level) {
+            case 15: // TRIM_MEMORY_RUNNING_CRITICAL
+            case 80: // TRIM_MEMORY_COMPLETE
+                return MEMORY_PRESSURE_CRITICAL;
+            case 10: // TRIM_MEMORY_RUNNING_LOW
+            case 20: // TRIM_MEMORY_UI_HIDDEN
+            case 40: // TRIM_MEMORY_BACKGROUND
+            case 60: // TRIM_MEMORY_MODERATE
+                return MEMORY_PRESSURE_WARNING;
+            default:
+                return 0;
+        }
+    }
+
+    // What EXT_NOW_PLAYING asks, as nowplaying.go has them.
+    static final int NOW_PLAYING_CLEAR = 0;
+    static final int NOW_PLAYING_PUBLISH = 1;
+    static final int NOW_PLAYING_ARTWORK = 2;
+
+    // Media command kinds, as driver.MediaCommandKind.
+    static final int MEDIA_PLAY = 1;
+    static final int MEDIA_PAUSE = 2;
+    static final int MEDIA_TOGGLE_PLAY_PAUSE = 3;
+    static final int MEDIA_STOP = 4;
+    static final int MEDIA_NEXT = 5;
+    static final int MEDIA_PREVIOUS = 6;
+    static final int MEDIA_SEEK = 7;
+    static final int MEDIA_SKIP_FORWARD = 8;
+    static final int MEDIA_SKIP_BACKWARD = 9;
 
     // TEXT_REQUEST carries a request ID and one of these operations.
     static final int TEXT_PREPARE = 1;
@@ -554,6 +645,36 @@ final class Protocol {
     static final int ORIENTATION_LANDSCAPE_RIGHT = 8;
     static final int ORIENTATION_LANDSCAPE = 12;
 
+    /**
+     * Maps Android's Display.getRotation() (0/1/2/3 for 0°/90°/180°/270°) and
+     * whether the current configuration is portrait to NSGo's Orientation bit
+     * (matching UIKit's UIInterfaceOrientation).
+     */
+    static int interfaceOrientation(int rotation, boolean portrait) {
+        if (portrait) {
+            switch (rotation) {
+                case 0: // Surface.ROTATION_0
+                case 3: // Surface.ROTATION_270
+                    return ORIENTATION_PORTRAIT;
+                case 2: // Surface.ROTATION_180
+                case 1: // Surface.ROTATION_90
+                    return ORIENTATION_PORTRAIT_UPSIDE_DOWN;
+                default:
+                    return 0;
+            }
+        }
+        switch (rotation) {
+            case 0: // Surface.ROTATION_0
+            case 1: // Surface.ROTATION_90
+                return ORIENTATION_LANDSCAPE_RIGHT;
+            case 2: // Surface.ROTATION_180
+            case 3: // Surface.ROTATION_270
+                return ORIENTATION_LANDSCAPE_LEFT;
+            default:
+                return 0;
+        }
+    }
+
     static final int ITEM_KEEP_IMAGE = 112;
     static final int ITEM_RELEASE_IMAGE = 113;
     static final int ITEM_REQUEST_REVIEW = 115;
@@ -617,86 +738,88 @@ final class Protocol {
     static final int KIND_SHADER = 11;
     static final int KIND_GPU = 12;
 
-    // Event kinds, as in core/events.go. An event mask holds 1 << kind.
+    // View-subscribable event kinds, as in internal/driver/events.go. An event mask holds 1L << kind (1..63).
     static final int EVENT_PRESS = 1;
     static final int EVENT_PRESS_DOWN = 2;
     static final int EVENT_PRESS_UP = 3;
     static final int EVENT_LONG_PRESS = 4;
     static final int EVENT_HOVER_IN = 5;
     static final int EVENT_HOVER_OUT = 6;
-    static final int EVENT_FOCUS = 7;
-    static final int EVENT_BLUR = 8;
-    static final int EVENT_CHANGE_TEXT = 9;
-    static final int EVENT_SUBMIT_EDITING = 10;
-    static final int EVENT_SCROLL = 11;
-    /** A video paused by the system or its native controls; index is the reason. */
-    static final int EVENT_VIDEO_PAUSE = 42;
-    static final int EVENT_LOAD_START = 12;
-    static final int EVENT_PROGRESS = 13;
-    static final int EVENT_LOAD = 14;
-    static final int EVENT_ERROR = 15;
-    static final int EVENT_LOAD_END = 16;
-    static final int EVENT_PRESS_OUTSIDE = 17;
-    static final int EVENT_BACK = 18;
-    static final int EVENT_ALERT = 19;
-    static final int EVENT_CLIPBOARD = 20;
+    static final int EVENT_HOVER_MOVE = 7;
+    static final int EVENT_FOCUS = 9;
+    static final int EVENT_BLUR = 10;
+    static final int EVENT_KEY_DOWN = 11;
+    static final int EVENT_CHANGE_TEXT = 12;
+    static final int EVENT_SUBMIT_EDITING = 13;
+    static final int EVENT_SCROLL = 14;
+    static final int EVENT_LOAD_START = 15;
+    static final int EVENT_PROGRESS = 16;
+    static final int EVENT_LOAD = 17;
+    static final int EVENT_ERROR = 18;
+    static final int EVENT_LOAD_END = 19;
+    static final int EVENT_PRESS_OUTSIDE = 20;
     static final int EVENT_CONTEXT_MENU = 21;
-    static final int EVENT_KEY = 22;
-    static final int EVENT_PAN = 23;
-    static final int EVENT_PINCH = 24;
-    static final int EVENT_ROTATION = 25;
-    static final int EVENT_MENU = 26;
-    static final int EVENT_MESSAGE = 27;
-    static final int EVENT_NAVIGATION_STATE_CHANGE = 28;
-    static final int EVENT_END = 29;
-    static final int EVENT_BUFFER = 30;
-    static final int EVENT_FILE_DRAG_ENTER = 31;
-    static final int EVENT_FILE_DRAG_LEAVE = 32;
-    static final int EVENT_FILE_DROP = 33;
-    static final int EVENT_NATIVE = 34;
-    static final int EVENT_NATIVE_SIZE = 35;
-    static final int EVENT_ANIMATION = 36;
-    static final int EVENT_SCROLL_DRAG_START = 37;
-    static final int EVENT_SCROLL_DRAG_END = 38;
-    static final int EVENT_MOMENTUM_START = 39;
-    static final int EVENT_MOMENTUM_END = 40;
-    static final int EVENT_REFRESH = 41;
-    static final int EVENT_SELECTION_CHANGE = 43;
-    static final int EVENT_KEY_PRESS = 44;
-    static final int EVENT_COMPOSITION_CHANGE = 45;
-    static final int EVENT_ACCESSIBILITY_ACTION = 46;
-    static final int EVENT_HOVER_MOVE = 49;
-    static final int EVENT_DOWNLOAD = 50;
-    static final int EVENT_TOUCH = 51;
-    static final int EVENT_CARET_MOVE = 52;
-    static final int EVENT_PASTE = 53;
-    static final int EVENT_SCREEN_HEADER = 54;
-    static final int EVENT_OPEN_URL = 55;
-    static final int EVENT_PICK = 56;
+    static final int EVENT_PAN = 22;
+    static final int EVENT_PINCH = 23;
+    static final int EVENT_ROTATION = 24;
+    static final int EVENT_MESSAGE = 25;
+    static final int EVENT_NAVIGATION_STATE_CHANGE = 26;
+    static final int EVENT_END = 27;
+    static final int EVENT_BUFFER = 28;
+    /** A video paused by the system or its native controls; index is the reason. */
+    static final int EVENT_VIDEO_PAUSE = 29;
     /** A video previously paused by the system or its native controls started again. */
-    static final int EVENT_VIDEO_PLAY = 57;
-    static final int EVENT_BACK_STARTED = 58;
-    static final int EVENT_BACK_CANCELLED = 59;
-    static final int EVENT_SCROLL_END = 60;
-    static final int EVENT_WHEEL = 61;
-    static final int EVENT_FILES = 62;
-    static final int EVENT_MODAL_SHOWN = 63;
-    static final int EVENT_MODAL_DISMISSED = 64;
-    static final int EVENT_SCREEN_INSETS = 65;
-    static final int EVENT_SPEECH = 73;
-    static final int EVENT_INPUT_MODALITY = 75;
-    static final int EVENT_NOTIFICATION = 76;
-    static final int EVENT_NOTIFICATION_PRESS = 77;
-    static final int EVENT_BIOMETRIC = 78;
-    static final int EVENT_OVERLAY_PERMISSION = 80;
-    static final int EVENT_PERMISSION = 82;
-    static final int EVENT_OPEN_LINKS = 87;
-    static final int EVENT_AUTH_SESSION = 86;
-    static final int EVENT_SPEAK = 90;
+    static final int EVENT_VIDEO_PLAY = 30;
+    static final int EVENT_FILE_DRAG_ENTER = 32;
+    static final int EVENT_FILE_DRAG_LEAVE = 33;
+    static final int EVENT_FILE_DROP = 34;
+    static final int EVENT_NATIVE = 36;
+    static final int EVENT_NATIVE_SIZE = 37;
+    static final int EVENT_SCROLL_DRAG_START = 38;
+    static final int EVENT_SCROLL_DRAG_END = 39;
+    static final int EVENT_MOMENTUM_START = 40;
+    static final int EVENT_MOMENTUM_END = 41;
+    static final int EVENT_SCROLL_END = 42;
+    static final int EVENT_REFRESH = 43;
+    static final int EVENT_SELECTION_CHANGE = 44;
+    static final int EVENT_KEY_PRESS = 45;
+    static final int EVENT_COMPOSITION_CHANGE = 46;
+    static final int EVENT_ACCESSIBILITY_ACTION = 47;
+    static final int EVENT_DOWNLOAD = 48;
+    static final int EVENT_TOUCH = 49;
+    static final int EVENT_CARET_MOVE = 50;
+    static final int EVENT_PASTE = 51;
+    static final int EVENT_WHEEL = 52;
 
-    static final int EVENT_SAVE_PREFLIGHT = 99;
-    static final int EVENT_SHARED = 102;
-    static final int EVENT_EDIT_ACTION = 106;
+    // Non-mask event kinds (>= 64), as in internal/driver/events.go.
+    static final int EVENT_BACK = 64;
+    static final int EVENT_BACK_STARTED = 65;
+    static final int EVENT_BACK_CANCELLED = 66;
+    static final int EVENT_ALERT = 67;
+    static final int EVENT_CLIPBOARD = 68;
+    static final int EVENT_KEY = 69;
+    static final int EVENT_MENU = 70;
+    static final int EVENT_ANIMATION = 71;
+    static final int EVENT_MODAL_SHOWN = 75;
+    static final int EVENT_MODAL_DISMISSED = 76;
+    static final int EVENT_SCREEN_HEADER = 77;
+    static final int EVENT_SCREEN_INSETS = 78;
+    static final int EVENT_OPEN_URL = 79;
+    static final int EVENT_PICK = 80;
+    static final int EVENT_FILES = 82;
+    static final int EVENT_SPEECH = 90;
+    static final int EVENT_INPUT_MODALITY = 92;
+    static final int EVENT_NOTIFICATION = 93;
+    static final int EVENT_NOTIFICATION_PRESS = 94;
+    static final int EVENT_BIOMETRIC = 95;
+    static final int EVENT_OVERLAY_PERMISSION = 97;
+    static final int EVENT_PERMISSION = 99;
+    static final int EVENT_AUTH_SESSION = 103;
+    static final int EVENT_OPEN_LINKS = 104;
+    static final int EVENT_SPEAK = 107;
+    static final int EVENT_SAVE_PREFLIGHT = 116;
+    static final int EVENT_SHARED = 119;
+    static final int EVENT_EDIT_ACTION = 123;
 
     // Reasons carried in EVENT_VIDEO_PAUSE's index, as core.VideoPauseReason.
     static final int VIDEO_PAUSE_INTERRUPTION = 0;
@@ -748,6 +871,10 @@ final class Protocol {
     static final int WEB_INJECT_JAVASCRIPT = 6;
     // WebSendInput (7) never reaches Android, which has no trusted input.
     static final int WEB_LOAD = 8;
+    /** Renders the page: the value, then the request's count and its flags (bit 0 the whole document), answered with CAPTURE_REPLY. Go sends it only to a runtime that sets CAP_WEB_SNAPSHOT. */
+    static final int WEB_SNAPSHOT = 9;
+    /** How a WEB_SNAPSHOT that Android cannot render answers, as driver.NoWebSnapshot, which Go reports unavailable. */
+    static final String NO_WEB_SNAPSHOT = "this platform cannot render a web view's page";
 
     // Gesture phases, as in core/gesture.go.
     static final int GESTURE_BEGAN = 1;

@@ -16,18 +16,15 @@ type TestPin struct {
 	value testhost.EnvironmentPin
 }
 
-// Set replaces any startup overrides with a full environment pin.
-func (p *TestPin) Set(env *driver.Environment) {
-	p.set(testhost.EnvironmentPin{Full: env})
-}
-
-func (p *TestPin) set(value testhost.EnvironmentPin) {
+// Set replaces the test's environment overrides.
+func (p *TestPin) Set(value testhost.EnvironmentPin) {
 	p.mu.Lock()
 	p.value = value
 	p.mu.Unlock()
 }
 
-func (p *TestPin) apply(env driver.Environment) driver.Environment {
+// Apply overlays the test's current overrides on the platform's environment.
+func (p *TestPin) Apply(env driver.Environment) driver.Environment {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return testhost.Pin(env, p.value)
@@ -39,12 +36,13 @@ func (p *TestPin) apply(env driver.Environment) driver.Environment {
 func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 	o.CheckCommits = t.CheckCommits
 	o.Updater = driver.UpdaterState{Managed: driver.UpdateManaged(t.Updater.Managed), Store: t.Updater.Store, NativePreferences: t.Updater.NativePreferences,
-		AutomaticChecks: t.Updater.AutomaticChecks, AutomaticDownloads: t.Updater.AutomaticDownloads, Available: t.Updater.Available, Notes: t.Updater.Notes, LastCheck: t.Updater.LastCheck}
+		AutomaticChecks: t.Updater.AutomaticChecks, AutomaticDownloads: t.Updater.AutomaticDownloads, Channel: t.Updater.Channel, Available: t.Updater.Available, Notes: t.Updater.Notes,
+		LastCheck: t.Updater.LastCheck, CheckInterval: t.Updater.CheckInterval}
 	if t.Size.Width > 0 && t.Size.Height > 0 {
 		// A geometry measured at the surface's size is not the test's.
 		o.Size, o.Geometry = t.Size, driver.Geometry{}
 	}
-	o.Observe, o.Event = t.Observe, t.Event
+	o.Observe, o.Event, o.FrameRate = t.Observe, t.Event, t.FrameRate
 	o.TakePhoto, o.ScanCode = t.TakePhoto, t.ScanCode
 	o.Answer = t.Answer
 	o.DiskSpace = &t.DiskSpace
@@ -55,9 +53,9 @@ func (o *Options) UseTest(t testhost.Options, pin *TestPin) {
 		o.Clock = t.Clock
 	}
 	o.TransitionEnds = t.TransitionEnds
-	pin.set(t.Environment)
+	pin.Set(t.Environment)
 	o.Pin = func(env driver.Environment) driver.Environment {
-		env = pin.apply(env)
+		env = pin.Apply(env)
 		env.ClipboardItems = true
 		return env
 	}

@@ -29,6 +29,9 @@ type Drawing struct {
 	// Sprites holds the sprite records drawn by DrawAtlas ops, referenced
 	// by DrawOp.SpriteStart and DrawOp.SpriteLen.
 	Sprites []AtlasSprite
+	// Vertices holds the triangle vertices drawn by DrawVertices ops,
+	// referenced by DrawOp.VertexStart and DrawOp.VertexLen.
+	Vertices []CanvasVertex
 	// Slots bind arguments of Ops to animated nodes: the platform plays
 	// the ops with the nodes' values in their place, and plays them again
 	// when one changes, with no work on the engine.
@@ -46,10 +49,9 @@ type Drawing struct {
 	Resolution float32
 	Upscale    ImageSampling
 
-	text     TextEngine // measures text; nil approximates it
-	measured map[textKey]TextMetrics
-	marks    map[FontKey]float32 // widthMark's width, by font
-	track    *drawTrack
+	text    TextEngine        // measures text; nil approximates it
+	metrics *TextMetricsCache // cached TextMetrics and mark widths; lazily created or shared
+	track   *drawTrack
 	// pathAside is set while the current path is only the track's,
 	// after a FillPath, StrokePath or ClipPath (restorePath).
 	pathAside bool
@@ -57,7 +59,8 @@ type Drawing struct {
 	// chained Bind leaves the preceding op untouched.
 	noBind bool
 
-	sampling ImageSampling
+	sampling   ImageSampling
+	colorSpace ImageColorSpace
 	// shader shades the images drawn (SetShader).
 	shader        *Shader
 	shaded        bool
@@ -76,10 +79,16 @@ type Drawing struct {
 // alignment of texts ask it.
 func NewDrawing(text TextEngine) *Drawing { return &Drawing{text: text} }
 
+// NewDrawingWithMetrics returns an empty drawing that measures text with text
+// and shares metrics for caching TextMetrics across recordings.
+func NewDrawingWithMetrics(text TextEngine, metrics *TextMetricsCache) *Drawing {
+	return &Drawing{text: text, metrics: metrics}
+}
+
 // NewPooledDrawing returns an empty drawing with a reuse lease so core can
 // reset and reuse its buffers across frames once platforms have released it.
-func NewPooledDrawing(text TextEngine) *Drawing {
-	return &Drawing{text: text, lease: new(atomic.Int32)}
+func NewPooledDrawing(text TextEngine, metrics *TextMetricsCache) *Drawing {
+	return &Drawing{text: text, metrics: metrics, lease: new(atomic.Int32)}
 }
 
 // Retain marks d as in use by a platform until a matching Release call.
@@ -99,6 +108,43 @@ func (d *Drawing) Release() {
 // InUse reports whether any platform still holds a retain on d.
 func (d *Drawing) InUse() bool {
 	return d != nil && d.lease != nil && d.lease.Load() > 0
+}
+
+// SnapshotDrawing returns a read-only recording that does not keep a pool
+// lease. While d and previous are retained, their shared buffers can reuse
+// the corresponding owned slices of snapshot, the snapshot of previous.
+// Resources referenced by the recording (pixel frames, etc.) are already
+// immutable after handoff; the pool only reuses the recording slices.
+func SnapshotDrawing(d, previous, snapshot *Drawing) *Drawing {
+	if d == previous {
+		return snapshot
+	}
+	if d.lease == nil {
+		return d
+	}
+	if previous == nil {
+		previous, snapshot = &Drawing{}, &Drawing{}
+	}
+	return &Drawing{
+		Ops:        drawingSnapshotSlice(d.Ops, previous.Ops, snapshot.Ops),
+		Images:     drawingSnapshotSlice(d.Images, previous.Images, snapshot.Images),
+		Sprites:    drawingSnapshotSlice(d.Sprites, previous.Sprites, snapshot.Sprites),
+		Vertices:   drawingSnapshotSlice(d.Vertices, previous.Vertices, snapshot.Vertices),
+		Slots:      drawingSnapshotSlice(d.Slots, previous.Slots, snapshot.Slots),
+		Nodes:      drawingSnapshotSlice(d.Nodes, previous.Nodes, snapshot.Nodes),
+		ViewPaints: drawingSnapshotSlice(d.ViewPaints, previous.ViewPaints, snapshot.ViewPaints),
+		Resolution: d.Resolution,
+		Upscale:    d.Upscale,
+		text:       d.text,
+		shaded:     d.shaded,
+	}
+}
+
+func drawingSnapshotSlice[T any](src, previous, snapshot []T) []T {
+	if len(src) > 0 && len(src) == len(previous) && &src[0] == &previous[0] {
+		return snapshot
+	}
+	return slices.Clone(src)
 }
 
 // RetainBatchDrawings retains every canvas drawing carried by b.
@@ -126,15 +172,16 @@ func ReleaseBatchDrawings(b *MountBatch) {
 }
 
 // Reset clears d's recorded operations and state while retaining the capacity
-// of its slices (Ops, Images, Sprites, Slots, Nodes, ViewPaints, and internal
-// stacks) so subsequent frames record without heap allocations. A drawing
-// handed to a platform must not be reset while the platform still reads it.
+// of its slices (Ops, Images, Sprites, Vertices, Slots, Nodes, ViewPaints, and
+// internal stacks) so subsequent frames record without heap allocations. A
+// drawing handed to a platform must not be reset while the platform still reads it.
 func (d *Drawing) Reset() {
 	clear(d.Ops)
 	d.Ops = d.Ops[:0]
 	clear(d.Images)
 	d.Images = d.Images[:0]
 	d.Sprites = d.Sprites[:0]
+	d.Vertices = d.Vertices[:0]
 	d.Slots = d.Slots[:0]
 	clear(d.Nodes)
 	d.Nodes = d.Nodes[:0]
@@ -142,14 +189,13 @@ func (d *Drawing) Reset() {
 	d.ViewPaints = d.ViewPaints[:0]
 	d.Resolution = 0
 	d.Upscale = 0
-	clear(d.measured)
-	clear(d.marks)
 	if d.track != nil {
 		d.track.reset()
 	}
 	d.pathAside = false
 	d.noBind = false
 	d.sampling = ImageSamplingSmooth
+	d.colorSpace = ImageColorSpaceSRGB
 	d.shader = nil
 	d.shaded = false
 	d.textRendering = TextRenderingAuto
@@ -161,6 +207,7 @@ func (d *Drawing) Reset() {
 // Restore, rather than recording it as an op.
 type savedDrawing struct {
 	sampling      ImageSampling
+	colorSpace    ImageColorSpace
 	shader        *Shader
 	textRendering TextRendering
 }
@@ -178,6 +225,18 @@ func (d *Drawing) Image(op *DrawOp) *ImageSource {
 	return img
 }
 
+// ImageColorSpace returns the effective color space for op: op.ColorSpace when
+// non-zero, otherwise the referenced ImageSource's ColorSpace.
+func (d *Drawing) ImageColorSpace(op *DrawOp) ImageColorSpace {
+	if op != nil && op.ColorSpace != ImageColorSpaceSRGB {
+		return op.ColorSpace
+	}
+	if src := d.Image(op); src != nil {
+		return src.ColorSpace
+	}
+	return ImageColorSpaceSRGB
+}
+
 // AtlasSprites returns the sprite list recorded for a DrawAtlas op, or nil
 // when op has none.
 func (d *Drawing) AtlasSprites(op *DrawOp) AtlasSprites {
@@ -186,10 +245,24 @@ func (d *Drawing) AtlasSprites(op *DrawOp) AtlasSprites {
 	}
 	start := int(op.SpriteStart)
 	end := start + int(op.SpriteLen)
-	if start < 0 || end > len(d.Sprites) {
+	if start < 0 || end < start || end > len(d.Sprites) {
 		return nil
 	}
 	return AtlasSprites(d.Sprites[start:end])
+}
+
+// MeshVertices returns the triangle vertex list recorded for a DrawVertices
+// op, or nil when op has none.
+func (d *Drawing) MeshVertices(op *DrawOp) []CanvasVertex {
+	if d == nil || op == nil || op.VertexLen <= 0 {
+		return nil
+	}
+	start := int(op.VertexStart)
+	end := start + int(op.VertexLen)
+	if start < 0 || end < start || end > len(d.Vertices) {
+		return nil
+	}
+	return d.Vertices[start:end]
 }
 
 // addImage appends img to d.Images and returns its 1-based index, sharing
@@ -199,6 +272,7 @@ func (d *Drawing) addImage(img ImageSource) int32 {
 	if img.Empty() {
 		return 0
 	}
+	canvasImagesHook.CompareAndSwap(nil, &enableCanvasImagesFn)
 	if n := len(d.Images); n > 0 && sameDrawingImage(d.Images[n-1], img) {
 		return int32(n)
 	}
@@ -209,7 +283,8 @@ func (d *Drawing) addImage(img ImageSource) int32 {
 func sameDrawingImage(a, b ImageSource) bool {
 	if a.URI != b.URI || a.Size != b.Size || a.Scales != b.Scales ||
 		len(a.Data) != len(b.Data) || (len(a.Data) > 0 && &a.Data[0] != &b.Data[0]) ||
-		a.Pixels != b.Pixels || a.Offscreen != b.Offscreen || a.Version != b.Version {
+		a.Pixels != b.Pixels || a.Offscreen != b.Offscreen || a.Version != b.Version ||
+		a.ColorSpace != b.ColorSpace {
 		return false
 	}
 	if len(a.Variants) == 0 && len(b.Variants) == 0 {
@@ -319,7 +394,8 @@ const (
 	// them, so players skip these.
 	DrawTextAlign
 	DrawTextBaseline
-	// DrawVertices draws Image through Mesh, with its bounds in X, Y, W, H.
+	// DrawVertices draws Image through Drawing.Vertices[VertexStart:VertexStart+VertexLen],
+	// with its bounds in X, Y, W, H.
 	DrawVertices
 	// DrawAtlas draws a list of sprites from Image, in Atlas's order.
 	DrawAtlas
@@ -353,7 +429,12 @@ type DrawOp struct {
 	// ImageIndex is a 1-based index into Drawing.Images (0 means no image).
 	ImageIndex int32
 	Sampling   ImageSampling
-	Mesh       *CanvasMesh
+	// ColorSpace overrides the source's ColorSpace for image ops when non-zero
+	// (Drawing.SetColorSpace). The zero value defers to ImageSource.ColorSpace.
+	ColorSpace ImageColorSpace
+	// VertexStart and VertexLen select a DrawVertices op's vertices in Drawing.Vertices.
+	VertexStart int32
+	VertexLen   int32
 	// SpriteStart and SpriteLen select a DrawAtlas op's sprites in Drawing.Sprites.
 	SpriteStart int32
 	SpriteLen   int32
@@ -922,6 +1003,7 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 	}
 	if o.ImageIndex > 0 {
 		o.Sampling = d.sampling
+		o.ColorSpace = d.colorSpace
 		if d.shader != nil {
 			o.Shader = ShaderPaint{d.shader}
 		}
@@ -935,7 +1017,7 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 }
 
 func (d *Drawing) Save() *Drawing {
-	d.saved = append(d.saved, savedDrawing{d.sampling, d.shader, d.textRendering})
+	d.saved = append(d.saved, savedDrawing{d.sampling, d.colorSpace, d.shader, d.textRendering})
 	return d.op(DrawOp{Kind: DrawSave})
 }
 
@@ -944,7 +1026,7 @@ func (d *Drawing) Restore() *Drawing {
 		s := d.saved[n-1]
 		d.saved[n-1] = savedDrawing{}
 		d.saved = d.saved[:n-1]
-		d.sampling, d.shader, d.textRendering = s.sampling, s.shader, s.textRendering
+		d.sampling, d.colorSpace, d.shader, d.textRendering = s.sampling, s.colorSpace, s.shader, s.textRendering
 	}
 	return d.op(DrawOp{Kind: DrawRestore})
 }
@@ -956,6 +1038,15 @@ func (d *Drawing) SetImageSmoothing(enabled bool) *Drawing {
 	if !enabled {
 		d.sampling = ImageSamplingNearest
 	}
+	return d
+}
+
+// SetColorSpace selects the color space for subsequent image draws. When
+// ImageColorSpaceSRGB (the zero value), each draw uses its ImageSource.ColorSpace;
+// a non-zero value overrides the source's color space. Save and Restore keep
+// this setting.
+func (d *Drawing) SetColorSpace(cs ImageColorSpace) *Drawing {
+	d.colorSpace = cs
 	return d
 }
 
@@ -1254,7 +1345,10 @@ func (d *Drawing) SetLineDashOffset(offset float32) *Drawing {
 	return d.op(DrawOp{Kind: DrawLineDashOffset, W: offset})
 }
 
-// SetAlpha multiplies everything drawn after it by alpha.
+// SetAlpha sets the global alpha applied to later drawing until the next
+// SetAlpha or Restore, as the web's globalAlpha: calling it again replaces
+// the current alpha rather than multiplying it. Alpha starts at 1, and Save
+// and Restore keep this setting.
 func (d *Drawing) SetAlpha(alpha float32) *Drawing { return d.op(DrawOp{Kind: DrawAlpha, A: alpha}) }
 
 // SetComposite sets how later drawing mixes with the canvas.
@@ -1333,13 +1427,7 @@ func (d *Drawing) drawText(kind DrawKind, text string, x, y float32, font Font) 
 }
 
 func drawFont(font Font) Font {
-	if font.Size == 0 {
-		font.Size = DefaultFontSize
-	}
-	if font.Weight == 0 {
-		font.Weight = FontWeightNormal
-	}
-	font.Variant &^= FontVariantNormal
+	font = metricsFont(font)
 	if len(font.Axes) > 0 {
 		font.Axes = maps.Clone(font.Axes)
 	} else {
@@ -1353,10 +1441,105 @@ func drawFont(font Font) Font {
 	return font
 }
 
+func metricsFont(font Font) Font {
+	if font.Size == 0 {
+		font.Size = DefaultFontSize
+	}
+	if font.Weight == 0 {
+		font.Weight = FontWeightNormal
+	}
+	font.Variant &^= FontVariantNormal
+	return font
+}
+
 // textKey is a text measured in a font.
 type textKey struct {
 	text string
 	font FontKey
+}
+
+// textMetricsCacheLimit is how many entries one generation of
+// TextMetricsCache holds before rotating older entries out.
+const textMetricsCacheLimit = 1024
+
+// TextMetricsCache caches Drawing.TextMetrics results and trailing-space mark
+// widths across frames for one text engine. Two bounded generations keep
+// repeated HUD labels hot without unbounded growth when dynamic text changes
+// every frame. Callers reset it when available fonts change.
+type TextMetricsCache struct {
+	now, old map[textKey]TextMetrics
+	marks    map[FontKey]float32 // widthMark's width, by font
+	attr     AttributedText      // reused scratch for firstLine
+}
+
+// Reset drops cached measurements while keeping map capacity.
+func (c *TextMetricsCache) Reset() {
+	if c == nil {
+		return
+	}
+	clear(c.now)
+	clear(c.old)
+	clear(c.marks)
+}
+
+func (c *TextMetricsCache) get(key textKey) (TextMetrics, bool) {
+	if c == nil {
+		return TextMetrics{}, false
+	}
+	if m, ok := c.now[key]; ok {
+		return m, true
+	}
+	if m, ok := c.old[key]; ok {
+		c.put(key, m)
+		return m, true
+	}
+	return TextMetrics{}, false
+}
+
+func (c *TextMetricsCache) put(key textKey, m TextMetrics) {
+	if c.now == nil {
+		c.now = make(map[textKey]TextMetrics)
+	}
+	if len(c.now) >= textMetricsCacheLimit {
+		if c.old == nil {
+			c.old = make(map[textKey]TextMetrics)
+		}
+		c.old, c.now = c.now, c.old
+		clear(c.now)
+	}
+	c.now[key] = m
+}
+
+func (c *TextMetricsCache) clearAttr() {
+	if c != nil {
+		c.attr = AttributedText{}
+	}
+}
+
+// Measure measures text in font with engine, using c when non-nil.
+func (c *TextMetricsCache) Measure(engine TextEngine, text string, font Font) TextMetrics {
+	font = metricsFont(font)
+	fk := FontKeyOf(font)
+	key := textKey{text, fk}
+	if m, ok := c.get(key); ok {
+		return m
+	}
+	var m TextMetrics
+	if engine != nil {
+		// An empty line still has the font's extent.
+		line := c.firstLine(engine, cmp.Or(text, " "), font)
+		m.Ascent, m.Descent, m.LineHeight = float32(line.Ascender), float32(line.Descender),
+			float32(line.Bounds.Size.Height)
+		m.Width = c.advanceLine(engine, text, font, fk, line)
+	} else {
+		size := float32(font.Size)
+		m = TextMetrics{Width: 0.6 * size * float32(utf8.RuneCountInString(text)), Ascent: 0.8 * size,
+			Descent: 0.2 * size, LineHeight: 1.2 * size}
+	}
+	if c != nil {
+		c.put(key, m)
+	}
+	return m
 }
 
 // MeasureText returns the advance width of text in font, its trailing
@@ -1370,26 +1553,10 @@ func (d *Drawing) MeasureText(text string, font Font) float32 {
 // character 0.6 of the font size wide, an ascent of 0.8 and a descent of
 // 0.2 of it.
 func (d *Drawing) TextMetrics(text string, font Font) TextMetrics {
-	font = drawFont(font)
-	key := textKey{text, FontKeyOf(font)}
-	if m, ok := d.measured[key]; ok {
-		return m
+	if d.metrics == nil {
+		d.metrics = &TextMetricsCache{}
 	}
-	size := float32(font.Size)
-	m := TextMetrics{Width: 0.6 * size * float32(len([]rune(text))), Ascent: 0.8 * size, Descent: 0.2 * size,
-		LineHeight: 1.2 * size}
-	if d.text != nil {
-		// An empty line still has the font's extent.
-		line := d.firstLine(cmp.Or(text, " "), font)
-		m.Ascent, m.Descent, m.LineHeight = float32(line.Ascender), float32(line.Descender),
-			float32(line.Bounds.Size.Height)
-		m.Width = d.advanceLine(text, font, line)
-	}
-	if d.measured == nil {
-		d.measured = map[textKey]TextMetrics{}
-	}
-	d.measured[key] = m
-	return m
+	return d.metrics.Measure(d.text, text, font)
 }
 
 // widthMark closes a text ending in white space while it is measured.
@@ -1404,7 +1571,7 @@ const widthMark = "x"
 // Engines lay a line out without the white space at its end, which hangs past
 // the line as in CSS, so a text ending in it is measured with a mark after it,
 // less the mark.
-func (d *Drawing) advanceLine(text string, font Font, line TextLine) float32 {
+func (c *TextMetricsCache) advanceLine(engine TextEngine, text string, font Font, fk FontKey, line TextLine) float32 {
 	if text == "" {
 		return 0
 	}
@@ -1412,23 +1579,28 @@ func (d *Drawing) advanceLine(text string, font Font, line TextLine) float32 {
 	if !unicode.IsSpace(last) || lineBreak(last) {
 		return float32(line.Bounds.Size.Width)
 	}
-	w := float32(d.firstLine(text+widthMark, font).Bounds.Size.Width) - d.markWidth(font)
+	w := float32(c.firstLine(engine, text+widthMark, font).Bounds.Size.Width) - c.markWidth(engine, font, fk)
 	return max(w, 0)
 }
 
 // markWidth returns how wide widthMark is in font. Every text ending in white
-// space needs it, and it does not change while the drawing lives, so it is
-// measured once per font rather than once per such text.
-func (d *Drawing) markWidth(font Font) float32 {
-	fk := FontKeyOf(font)
-	if w, ok := d.marks[fk]; ok {
-		return w
+// space needs it, and it does not change until fonts do, so it is measured
+// once per font rather than once per such text.
+func (c *TextMetricsCache) markWidth(engine TextEngine, font Font, fk FontKey) float32 {
+	if c != nil {
+		if w, ok := c.marks[fk]; ok {
+			return w
+		}
 	}
-	w := float32(d.firstLine(widthMark, font).Bounds.Size.Width)
-	if d.marks == nil {
-		d.marks = map[FontKey]float32{}
+	w := float32(c.firstLine(engine, widthMark, font).Bounds.Size.Width)
+	if c != nil {
+		if c.marks == nil {
+			c.marks = map[FontKey]float32{}
+		} else if len(c.marks) >= textMetricsCacheLimit {
+			clear(c.marks)
+		}
+		c.marks[fk] = w
 	}
-	d.marks[fk] = w
 	return w
 }
 
@@ -1444,9 +1616,16 @@ func lineBreak(r rune) bool {
 // firstLine lays text out unwrapped in font and returns its first line;
 // an engine that reports no lines gives its measured size, the em box's
 // split of the font size and no width past the box.
-func (d *Drawing) firstLine(text string, font Font) TextLine {
-	p := d.text.Prepare(&AttributedText{Text: text, Style: TextStyle{Font: font, Color: RGB(0x000000),
-		Align: TextAlignStart}})
+func (c *TextMetricsCache) firstLine(engine TextEngine, text string, font Font) TextLine {
+	var attr *AttributedText
+	if c != nil {
+		attr = &c.attr
+		defer c.clearAttr()
+	} else {
+		attr = &AttributedText{}
+	}
+	*attr = AttributedText{Text: text, Style: TextStyle{Font: font, Color: RGB(0x000000), Align: TextAlignStart}}
+	p := engine.Prepare(attr)
 	defer p.Release()
 	fit := p.Measure(Auto)
 	l := p.Layout(fit)
@@ -1526,8 +1705,8 @@ func (d *Drawing) DrawSVGIn(svg *SVG, x, y, w, h float32) *Drawing {
 	hasPath := len(t.pathOps) > 0
 	color := t.st.fill
 	before := len(d.Ops)
-	svg.drawAt(d, x, y, w, h, color)
-	if len(svg.ops) > 0 || svg.aspectSlice {
+	svg.drawAtHooked(d, x, y, w, h, color)
+	if svg.modifiesPath() {
 		d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
 	}
 	d.noBind = len(d.Ops) == before
@@ -1679,7 +1858,7 @@ func (d *Drawing) Painted(p *PaintStyle, current Color) *Drawing {
 	if len(d.ViewPaints) == 0 {
 		return d
 	}
-	out := &Drawing{Ops: slices.Clone(d.Ops), Images: d.Images, Sprites: d.Sprites,
+	out := &Drawing{Ops: slices.Clone(d.Ops), Images: d.Images, Sprites: d.Sprites, Vertices: d.Vertices,
 		Slots: d.Slots, Nodes: d.Nodes, ViewPaints: d.ViewPaints,
 		Resolution: d.Resolution, Upscale: d.Upscale, text: d.text, shaded: d.shaded, lease: d.lease}
 	for _, v := range d.ViewPaints {

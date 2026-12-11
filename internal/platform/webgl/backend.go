@@ -4,7 +4,9 @@ package webgl
 
 import (
 	"fmt"
+	"math"
 	"syscall/js"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
@@ -15,6 +17,7 @@ type gl2Buffer struct {
 	target uint32
 	size   uint64
 	desc   driver.GPUBufferDesc
+	shadow []byte // CPU mirror kept for UsageIndirect buffers so WebGL 2 can emulate DrawIndirect/DrawIndexedIndirect
 }
 
 type gl2Texture struct {
@@ -98,6 +101,20 @@ type gl2BoundIB struct {
 	offset uint64
 }
 
+const gl2MaxPendingTimingFrames = 16
+
+type gl2TimingPass struct {
+	label     string
+	passIndex int
+	queryID   driver.GPUID
+	query     js.Value
+}
+
+type gl2TimingFrame struct {
+	generation uint32
+	passes     []gl2TimingPass
+}
+
 // Backend runs a KindGPU view's frames on a WebGL 2 context. It draws a frame's swapchain passes into Options.Target, the context's own drawing buffer when that is null, and reports to the view through the controller and emit.
 type Backend struct {
 	ctrl *Controller
@@ -107,23 +124,38 @@ type Backend struct {
 	target js.Value
 	shared bool
 
-	width, height int
-	hasDepth      bool
-	hasStencil    bool
-	anisoExt      js.Value
-	maxAniso      float64
+	width, height   int
+	hasDepth        bool
+	hasStencil      bool
+	anisoExt        js.Value
+	maxAniso        float64
+	compETC         bool
+	compASTC        bool
+	compS3TC        bool
+	compS3TCSRGB    bool
+	compBPTC        bool
+	timerExt        js.Value
+	hasTimerQueries bool
+	timeElapsedEnum int
+	gpuDisjointEnum int
+	pendingTimings  []gl2TimingFrame
+	timingPollTimer js.Value
+	timingPollFunc  js.Func
+	hasTimingPollFn bool
 
 	passFBO           js.Value
 	passFBOColorCount int
 	readFBO           js.Value
 	drawFBO           js.Value
 
-	buffers    map[driver.GPUID]*gl2Buffer
-	textures   map[driver.GPUID]*gl2Texture
-	samplers   map[driver.GPUID]*gl2Sampler
-	layouts    map[driver.GPUID]*driver.GPUBindGroupLayoutDesc
-	bindGroups map[driver.GPUID]*gl2BindGroup
-	pipelines  map[driver.GPUID]*gl2Pipeline
+	buffers      map[driver.GPUID]*gl2Buffer
+	textures     map[driver.GPUID]*gl2Texture
+	samplers     map[driver.GPUID]*gl2Sampler
+	layouts      map[driver.GPUID]*driver.GPUBindGroupLayoutDesc
+	bindGroups   map[driver.GPUID]*gl2BindGroup
+	pipelines    map[driver.GPUID]*gl2Pipeline
+	pendingFuncs map[*js.Func]struct{}
+	resolveAsset func(string) string
 
 	destroyed bool
 }
@@ -134,6 +166,8 @@ type Options struct {
 	Target js.Value
 	// Shared says other code draws with the context too, as a mini game's screen: Destroy then leaves the context alive.
 	Shared bool
+	// ResolveAssetURL turns an "asset:" path (after the scheme) into the URL fetch reads.
+	ResolveAssetURL func(path string) string
 }
 
 // ContextAttributes are the attributes a view configured with cfg asks getContext("webgl2") for.
@@ -155,21 +189,23 @@ func New(gl js.Value, ctrl *Controller, emit func(*driver.GPUEvent), opts Option
 		target = js.Null()
 	}
 	b := &Backend{
-		ctrl:       ctrl,
-		emit:       emit,
-		gl:         gl,
-		target:     target,
-		shared:     opts.Shared,
-		width:      max(ctrl.Width, 1),
-		height:     max(ctrl.Height, 1),
-		hasDepth:   ctrl.Config.DepthFormat.IsDepth(),
-		hasStencil: ctrl.Config.DepthFormat == driver.GPUFormatDepth24PlusStencil8,
-		buffers:    map[driver.GPUID]*gl2Buffer{},
-		textures:   map[driver.GPUID]*gl2Texture{},
-		samplers:   map[driver.GPUID]*gl2Sampler{},
-		layouts:    map[driver.GPUID]*driver.GPUBindGroupLayoutDesc{},
-		bindGroups: map[driver.GPUID]*gl2BindGroup{},
-		pipelines:  map[driver.GPUID]*gl2Pipeline{},
+		ctrl:         ctrl,
+		emit:         emit,
+		gl:           gl,
+		target:       target,
+		shared:       opts.Shared,
+		width:        max(ctrl.Width, 1),
+		height:       max(ctrl.Height, 1),
+		hasDepth:     ctrl.Config.DepthFormat.IsDepth(),
+		hasStencil:   ctrl.Config.DepthFormat == driver.GPUFormatDepth24PlusStencil8,
+		buffers:      map[driver.GPUID]*gl2Buffer{},
+		textures:     map[driver.GPUID]*gl2Texture{},
+		samplers:     map[driver.GPUID]*gl2Sampler{},
+		layouts:      map[driver.GPUID]*driver.GPUBindGroupLayoutDesc{},
+		bindGroups:   map[driver.GPUID]*gl2BindGroup{},
+		pipelines:    map[driver.GPUID]*gl2Pipeline{},
+		pendingFuncs: map[*js.Func]struct{}{},
+		resolveAsset: opts.ResolveAssetURL,
 	}
 	b.probeExtensions()
 	return b
@@ -177,7 +213,7 @@ func New(gl js.Value, ctrl *Controller, emit func(*driver.GPUEvent), opts Option
 
 // MarkReady makes the view ready on the backend's context, returning the event that says so, nil once the view is destroyed.
 func (b *Backend) MarkReady() *driver.GPUEvent {
-	return b.ctrl.MarkReady(BackendWebGL2, driver.GPUFormatRGBA8Unorm, b.readLimits(), b.features())
+	return b.ctrl.MarkReady(BackendWebGL2, driver.GPUFormatRGBA8Unorm, b.readLimits(), b.features(), b.readAdapterInfo())
 }
 
 // ContextLost forgets the objects of a lost context and returns the event that the view lost its device, nil when that was said already.
@@ -185,6 +221,10 @@ func (b *Backend) ContextLost() *driver.GPUEvent {
 	if b.destroyed {
 		return nil
 	}
+	b.cancelTimingPoll()
+	b.pendingTimings = nil
+	b.hasTimerQueries = false
+	b.timerExt = js.Undefined()
 	b.clearGLObjectMaps()
 	return b.ctrl.MarkLost(driver.GPULostReset, "WebGL 2 context lost")
 }
@@ -224,6 +264,29 @@ func (b *Backend) probeExtensions() {
 	} else {
 		b.maxAniso = 1
 	}
+	b.timerExt = b.gl.Call("getExtension", "EXT_disjoint_timer_query_webgl2")
+	b.hasTimerQueries = false
+	if b.timerExt.Truthy() &&
+		b.gl.Get("createQuery").Type() == js.TypeFunction &&
+		b.gl.Get("beginQuery").Type() == js.TypeFunction &&
+		b.gl.Get("endQuery").Type() == js.TypeFunction &&
+		b.gl.Get("getQueryParameter").Type() == js.TypeFunction &&
+		b.gl.Get("deleteQuery").Type() == js.TypeFunction {
+		b.timeElapsedEnum = int(glTimeElapsedEXT)
+		if v := b.timerExt.Get("TIME_ELAPSED_EXT"); v.Type() == js.TypeNumber {
+			b.timeElapsedEnum = v.Int()
+		}
+		b.gpuDisjointEnum = int(glGPUDisjointEXT)
+		if v := b.timerExt.Get("GPU_DISJOINT_EXT"); v.Type() == js.TypeNumber {
+			b.gpuDisjointEnum = v.Int()
+		}
+		b.hasTimerQueries = true
+	}
+	b.compETC = b.gl.Call("getExtension", "WEBGL_compressed_texture_etc").Truthy()
+	b.compASTC = b.gl.Call("getExtension", "WEBGL_compressed_texture_astc").Truthy()
+	b.compS3TC = b.gl.Call("getExtension", "WEBGL_compressed_texture_s3tc").Truthy()
+	b.compS3TCSRGB = b.gl.Call("getExtension", "WEBGL_compressed_texture_s3tc_srgb").Truthy()
+	b.compBPTC = b.gl.Call("getExtension", "EXT_texture_compression_bptc").Truthy()
 }
 
 func (b *Backend) readLimits() driver.GPULimits {
@@ -249,14 +312,73 @@ func (b *Backend) readLimits() driver.GPULimits {
 }
 
 func (b *Backend) features() driver.GPUFeatures {
-	return driver.GPUFeatures{
-		StorageBuffers: false,
-		Compute:        false,
-		MSAA4x:         true,
-		Depth32Float:   true,
-		Anisotropy:     b.anisoExt.Truthy(),
-		Texture3D:      true,
+	bcAll := b.compS3TC && b.compS3TCSRGB && b.compBPTC
+	f := driver.GPUFeatures{
+		StorageBuffers:         false,
+		Compute:                false,
+		MSAA4x:                 true,
+		Depth32Float:           true,
+		Anisotropy:             b.anisoExt.Truthy(),
+		TimestampQueries:       b.hasTimerQueries,
+		Texture3D:              true,
+		TextureCompressionBC:   bcAll,
+		TextureCompressionETC2: b.compETC,
+		TextureCompressionASTC: b.compASTC,
 	}
+	// If only a subset of BC extensions is present (for instance S3TC without BPTC), enumerate the exact supported compressed formats.
+	if !bcAll && (b.compS3TC || b.compS3TCSRGB || b.compBPTC) {
+		var formats []driver.GPUTextureFormat
+		if b.compS3TC {
+			formats = append(formats, driver.GPUFormatBC1RGBAUnorm, driver.GPUFormatBC3RGBAUnorm)
+		}
+		if b.compS3TCSRGB {
+			formats = append(formats, driver.GPUFormatBC1RGBAUnormSRGB, driver.GPUFormatBC3RGBAUnormSRGB)
+		}
+		if b.compBPTC {
+			formats = append(formats, driver.GPUFormatBC7RGBAUnorm, driver.GPUFormatBC7RGBAUnormSRGB)
+		}
+		if b.compETC {
+			formats = append(formats,
+				driver.GPUFormatETC2RGB8Unorm, driver.GPUFormatETC2RGB8UnormSRGB,
+				driver.GPUFormatETC2RGBA8Unorm, driver.GPUFormatETC2RGBA8UnormSRGB,
+			)
+		}
+		if b.compASTC {
+			formats = append(formats, driver.GPUFormatASTC4x4Unorm, driver.GPUFormatASTC4x4UnormSRGB)
+		}
+		f.CompressedFormats = formats
+	}
+	return f
+}
+
+func (b *Backend) readAdapterInfo() driver.GPUAdapterInfo {
+	const (
+		glVendor   = 0x1F00
+		glRenderer = 0x1F01
+	)
+	var info driver.GPUAdapterInfo
+	strParam := func(param int) string {
+		v := b.gl.Call("getParameter", param)
+		if v.Type() == js.TypeString {
+			return v.String()
+		}
+		return ""
+	}
+	if ext := b.gl.Call("getExtension", "WEBGL_debug_renderer_info"); ext.Truthy() {
+		if p := ext.Get("UNMASKED_VENDOR_WEBGL"); p.Type() == js.TypeNumber {
+			info.Vendor = strParam(p.Int())
+		}
+		if p := ext.Get("UNMASKED_RENDERER_WEBGL"); p.Type() == js.TypeNumber {
+			info.Description = strParam(p.Int())
+		}
+	}
+	if info.Vendor == "" {
+		info.Vendor = strParam(glVendor)
+	}
+	if info.Description == "" {
+		info.Description = strParam(glRenderer)
+	}
+	return info
 }
 
 // Resize sizes the swapchain the backend draws, in pixels.
@@ -292,11 +414,12 @@ func (b *Backend) ensureDrawFBO() js.Value {
 	return b.drawFBO
 }
 
-// Submit runs frame: its resource operations, copies, passes and readbacks.
+// Submit runs frame: its resource operations, copies and passes in recorded encoder order, and readbacks.
 func (b *Backend) Submit(frame driver.GPUFrame) {
 	if b.destroyed || !b.gl.Truthy() {
 		return
 	}
+	b.pollTimings()
 	var readbacks []driver.GPUResourceOp
 	for _, op := range frame.Ops {
 		if op.Kind == driver.GPUOpReadTexture {
@@ -305,14 +428,151 @@ func (b *Backend) Submit(frame driver.GPUFrame) {
 		}
 		b.execOp(op)
 	}
-	for _, cp := range frame.Copies {
-		b.execCopy(cp)
+	var timedPasses []gl2TimingPass
+	if b.hasTimerQueries && len(b.pendingTimings) == 0 {
+		for _, pass := range frame.Passes {
+			if pass.TimingLabel != "" || pass.TimestampQueryID != 0 {
+				// Clear sticky disjoint bit before recording a fresh timed batch.
+				b.gl.Call("getParameter", b.gpuDisjointEnum)
+				break
+			}
+		}
 	}
-	for _, pass := range frame.Passes {
+	copyIdx := 0
+	for passIdx, pass := range frame.Passes {
+		for ; copyIdx < len(frame.Copies) && frame.Copies[copyIdx].PassIndex <= passIdx; copyIdx++ {
+			b.execCopy(frame.Copies[copyIdx])
+		}
+		var q js.Value
+		if b.hasTimerQueries && (pass.TimingLabel != "" || pass.TimestampQueryID != 0) {
+			q = b.gl.Call("createQuery")
+			if q.Truthy() {
+				b.gl.Call("beginQuery", b.timeElapsedEnum, q)
+			}
+		}
 		b.execPass(pass)
+		if q.Truthy() {
+			b.gl.Call("endQuery", b.timeElapsedEnum)
+			timedPasses = append(timedPasses, gl2TimingPass{
+				label:     pass.TimingLabel,
+				passIndex: passIdx,
+				queryID:   pass.TimestampQueryID,
+				query:     q,
+			})
+		}
+	}
+	if len(timedPasses) > 0 {
+		tf := gl2TimingFrame{generation: b.ctrl.Generation, passes: timedPasses}
+		if len(b.pendingTimings) >= gl2MaxPendingTimingFrames {
+			for _, p := range b.pendingTimings[0].passes {
+				if p.query.Truthy() {
+					b.gl.Call("deleteQuery", p.query)
+				}
+			}
+			copy(b.pendingTimings, b.pendingTimings[1:])
+			b.pendingTimings[len(b.pendingTimings)-1] = tf
+		} else {
+			b.pendingTimings = append(b.pendingTimings, tf)
+		}
+		b.scheduleTimingPoll()
+	}
+	for ; copyIdx < len(frame.Copies); copyIdx++ {
+		b.execCopy(frame.Copies[copyIdx])
 	}
 	for _, rb := range readbacks {
 		b.execReadTexture(rb)
+	}
+}
+
+func (b *Backend) cancelTimingPoll() {
+	if b.timingPollTimer.Truthy() {
+		if clearFn := js.Global().Get("clearTimeout"); clearFn.Type() == js.TypeFunction {
+			js.Global().Call("clearTimeout", b.timingPollTimer)
+		}
+		b.timingPollTimer = js.Undefined()
+	}
+}
+
+func (b *Backend) scheduleTimingPoll() {
+	if b.destroyed || len(b.pendingTimings) == 0 || b.timingPollTimer.Truthy() {
+		return
+	}
+	if setFn := js.Global().Get("setTimeout"); setFn.Type() != js.TypeFunction {
+		return
+	}
+	if !b.hasTimingPollFn {
+		b.timingPollFunc = js.FuncOf(func(js.Value, []js.Value) any {
+			b.timingPollTimer = js.Undefined()
+			b.pollTimings()
+			if len(b.pendingTimings) > 0 {
+				b.scheduleTimingPoll()
+			}
+			return nil
+		})
+		b.hasTimingPollFn = true
+	}
+	b.timingPollTimer = js.Global().Call("setTimeout", b.timingPollFunc, 16)
+}
+
+func (b *Backend) pollTimings() {
+	if b.destroyed || !b.gl.Truthy() || !b.hasTimerQueries || len(b.pendingTimings) == 0 {
+		return
+	}
+	consumed := 0
+	var disjoint bool
+	for _, tf := range b.pendingTimings {
+		ready := true
+		for _, p := range tf.passes {
+			if !b.gl.Call("getQueryParameter", p.query, int(glQueryResultAvailable)).Bool() {
+				ready = false
+				break
+			}
+		}
+		if !ready {
+			break
+		}
+		if b.gl.Call("getParameter", b.gpuDisjointEnum).Bool() {
+			disjoint = true
+		}
+		var batch []driver.GPUPassTiming
+		if !disjoint {
+			batch = make([]driver.GPUPassTiming, 0, len(tf.passes))
+		}
+		for _, p := range tf.passes {
+			if !disjoint {
+				raw := b.gl.Call("getQueryParameter", p.query, int(glQueryResult)).Float()
+				var dur time.Duration
+				if raw > 0 {
+					if raw >= float64(math.MaxInt64) {
+						dur = time.Duration(math.MaxInt64)
+					} else {
+						dur = time.Duration(int64(raw))
+					}
+				}
+				batch = append(batch, driver.GPUPassTiming{
+					Label:     p.label,
+					PassIndex: p.passIndex,
+					QueryID:   p.queryID,
+					Duration:  dur,
+				})
+			}
+			b.gl.Call("deleteQuery", p.query)
+		}
+		consumed++
+		if len(batch) > 0 {
+			b.report(&driver.GPUEvent{
+				Kind:        driver.GPUEventPassTimings,
+				Generation:  tf.generation,
+				PassTimings: batch,
+			})
+		}
+	}
+	if consumed > 0 {
+		copy(b.pendingTimings, b.pendingTimings[consumed:])
+		b.pendingTimings = b.pendingTimings[:len(b.pendingTimings)-consumed]
+	}
+	if len(b.pendingTimings) == 0 {
+		b.cancelTimingPoll()
 	}
 }
 
@@ -344,12 +604,20 @@ func (b *Backend) execOp(op driver.GPUResourceOp) {
 			gl.Call("bufferData", int(target), int(desc.Size), int(usage))
 		}
 		gl.Call("bindBuffer", int(target), js.Null())
-		b.buffers[op.ID] = &gl2Buffer{glBuf: glBuf, target: target, size: desc.Size, desc: desc}
+		var shadow []byte
+		if desc.Usage&driver.GPUBufferIndirect != 0 {
+			shadow = make([]byte, desc.Size)
+			copy(shadow, desc.Data)
+		}
+		b.buffers[op.ID] = &gl2Buffer{glBuf: glBuf, target: target, size: desc.Size, desc: desc, shadow: shadow}
 
 	case driver.GPUOpWriteBuffer:
 		buf, ok := b.buffers[op.ID]
 		if !ok || len(op.Data) == 0 {
 			return
+		}
+		if buf.shadow != nil && op.Offset < uint64(len(buf.shadow)) {
+			copy(buf.shadow[op.Offset:], op.Data)
 		}
 		arr := js.Global().Get("Uint8Array").New(len(op.Data))
 		js.CopyBytesToJS(arr, op.Data)
@@ -411,12 +679,66 @@ func (b *Backend) execOp(op driver.GPUResourceOp) {
 			return
 		}
 		src := op.Data[off:]
+		mipW := MipDim(tex.desc.Width, op.TextureDst.MipLevel)
+		mipH := MipDim(tex.desc.Height, op.TextureDst.MipLevel)
+		if tex.info.IsCompressed {
+			bw, bh := tex.desc.Format.BlockSize()
+			bpb := tex.desc.Format.BytesPerBlock()
+			if bw == 0 || bh == 0 || bpb == 0 {
+				return
+			}
+			w := mipW - min(op.TextureDst.OriginX, mipW)
+			h := mipH - min(op.TextureDst.OriginY, mipH)
+			if op.DataLayout.RowsPerImage > 0 && op.DataLayout.RowsPerImage*bh < h {
+				h = op.DataLayout.RowsPerImage * bh
+			}
+			blocksX := (w + bw - 1) / bw
+			bpr := op.DataLayout.BytesPerRow
+			if bpr == 0 {
+				bpr = blocksX * bpb
+			} else if bpr < blocksX*bpb {
+				blocksX = bpr / bpb
+				w = min(blocksX*bw, w)
+			}
+			minRow := blocksX * bpb
+			if blocksX == 0 || uint64(len(src)) < uint64(minRow) {
+				return
+			}
+			maxBlocksY := (h + bh - 1) / bh
+			availBlocksY := min(uint32((uint64(len(src))-uint64(minRow))/uint64(bpr))+1, maxBlocksY)
+			if availBlocksY == 0 {
+				return
+			}
+			h = min(availBlocksY*bh, h)
+			packed, err := driver.PackCompressedBlocks(tex.desc.Format, w, h, driver.GPUDataLayout{BytesPerRow: bpr}, src)
+			if err != nil || len(packed) == 0 {
+				return
+			}
+			arr := js.Global().Get("Uint8Array").New(len(packed))
+			js.CopyBytesToJS(arr, packed)
+			gl.Call("bindTexture", int(tex.target), tex.glTex)
+			switch tex.desc.Dimension {
+			case driver.GPUDimCube:
+				face := glTextureCubeMapPosX + op.TextureDst.ArrayLayer
+				gl.Call("compressedTexSubImage2D", int(face), int(op.TextureDst.MipLevel),
+					int(op.TextureDst.OriginX), int(op.TextureDst.OriginY), int(w), int(h),
+					int(tex.info.InternalFormat), arr)
+			case driver.GPUDim2DArray:
+				gl.Call("compressedTexSubImage3D", int(glTexture2DArray), int(op.TextureDst.MipLevel),
+					int(op.TextureDst.OriginX), int(op.TextureDst.OriginY), int(op.TextureDst.ArrayLayer),
+					int(w), int(h), 1, int(tex.info.InternalFormat), arr)
+			default:
+				gl.Call("compressedTexSubImage2D", int(glTexture2D), int(op.TextureDst.MipLevel),
+					int(op.TextureDst.OriginX), int(op.TextureDst.OriginY), int(w), int(h),
+					int(tex.info.InternalFormat), arr)
+			}
+			gl.Call("bindTexture", int(tex.target), js.Null())
+			return
+		}
 		bpp := tex.info.BytesPerPixel
 		if bpp == 0 {
 			bpp = 4
 		}
-		mipW := MipDim(tex.desc.Width, op.TextureDst.MipLevel)
-		mipH := MipDim(tex.desc.Height, op.TextureDst.MipLevel)
 		bpr := op.DataLayout.BytesPerRow
 		if bpr == 0 {
 			bpr = mipW * bpp
@@ -492,6 +814,9 @@ func (b *Backend) execOp(op driver.GPUResourceOp) {
 		}
 		gl.Call("pixelStorei", int(glUnpackRowLength), 0)
 		gl.Call("bindTexture", int(tex.target), js.Null())
+
+	case driver.GPUOpCreateTextureFromSource:
+		b.execCreateTextureFromSource(op)
 
 	case driver.GPUOpDestroyTexture:
 		if tex, ok := b.textures[op.ID]; ok {
@@ -667,6 +992,15 @@ func (b *Backend) execCopy(cp driver.GPUCopyOp) {
 		gl.Call("bindBuffer", int(glCopyReadBuffer), src.glBuf)
 		gl.Call("bindBuffer", int(glCopyWriteBuffer), dst.glBuf)
 		gl.Call("copyBufferSubData", int(glCopyReadBuffer), int(glCopyWriteBuffer), int(cp.SrcOffset), int(cp.DstOffset), int(cp.Size))
+		if dst.shadow != nil && cp.Size > 0 && cp.DstOffset <= uint64(len(dst.shadow)) && cp.Size <= uint64(len(dst.shadow))-cp.DstOffset {
+			if src.shadow != nil && cp.SrcOffset <= uint64(len(src.shadow)) && cp.Size <= uint64(len(src.shadow))-cp.SrcOffset {
+				copy(dst.shadow[cp.DstOffset:cp.DstOffset+cp.Size], src.shadow[cp.SrcOffset:cp.SrcOffset+cp.Size])
+			} else {
+				tmp := js.Global().Get("Uint8Array").New(int(cp.Size))
+				gl.Call("getBufferSubData", int(glCopyReadBuffer), int(cp.SrcOffset), tmp)
+				js.CopyBytesToGo(dst.shadow[cp.DstOffset:cp.DstOffset+cp.Size], tmp)
+			}
+		}
 		gl.Call("bindBuffer", int(glCopyReadBuffer), js.Null())
 		gl.Call("bindBuffer", int(glCopyWriteBuffer), js.Null())
 
@@ -724,6 +1058,7 @@ func (b *Backend) execCopy(cp driver.GPUCopyOp) {
 		}
 		rfbo := b.ensureReadFBO()
 		dfbo := b.ensureDrawFBO()
+		gl.Call("disable", int(glScissorTest))
 		gl.Call("bindFramebuffer", int(glReadFramebuffer), rfbo)
 		gl.Call("bindFramebuffer", int(glDrawFramebuffer), dfbo)
 		layers := max(cp.Layers, 1)
@@ -948,6 +1283,42 @@ func (b *Backend) execPass(pass driver.GPUPass) {
 			idxType, elemBytes := glIndexType(boundIB.format)
 			byteOff := boundIB.offset + uint64(c.U2)*elemBytes
 			gl.Call("drawElementsInstanced", int(mode), int(c.U0), int(idxType), int(byteOff), int(c.U1))
+
+		case driver.GPUCmdDrawIndirect:
+			if activePipe == nil {
+				continue
+			}
+			buf, ok := b.buffers[c.ID]
+			if !ok {
+				continue
+			}
+			vertCount, instCount, firstVert, firstInst, ok := decodeDrawIndirectArgs(buf.shadow, c.Offset)
+			if !ok || vertCount == 0 || instCount == 0 {
+				continue
+			}
+			b.bindDrawState(activePipe, boundGroups, boundVBs, boundIB, false, 0, firstInst)
+			mode := glPrimitiveMode(activePipe.desc.Primitive.Topology)
+			gl.Call("drawArraysInstanced", int(mode), int(firstVert), int(vertCount), int(instCount))
+
+		case driver.GPUCmdDrawIndexedIndirect:
+			if activePipe == nil {
+				continue
+			}
+			buf, ok := b.buffers[c.ID]
+			if !ok {
+				continue
+			}
+			idxCount, instCount, firstIdx, baseVert, firstInst, ok := decodeDrawIndexedIndirectArgs(buf.shadow, c.Offset)
+			if !ok || idxCount == 0 || instCount == 0 {
+				continue
+			}
+			if !b.bindDrawState(activePipe, boundGroups, boundVBs, boundIB, true, baseVert, firstInst) {
+				continue
+			}
+			mode := glPrimitiveMode(activePipe.desc.Primitive.Topology)
+			idxType, elemBytes := glIndexType(boundIB.format)
+			byteOff := boundIB.offset + uint64(firstIdx)*elemBytes
+			gl.Call("drawElementsInstanced", int(mode), int(idxCount), int(idxType), int(byteOff), int(instCount))
 		}
 	}
 
@@ -1260,8 +1631,25 @@ func (b *Backend) Destroy() {
 		return
 	}
 	b.destroyed = true
+	b.cancelTimingPoll()
+	if b.hasTimingPollFn {
+		b.timingPollFunc.Release()
+		b.hasTimingPollFn = false
+	}
+	for fn := range b.pendingFuncs {
+		fn.Release()
+	}
+	clear(b.pendingFuncs)
 	if b.gl.Truthy() {
 		gl := b.gl
+		for _, tf := range b.pendingTimings {
+			for _, p := range tf.passes {
+				if p.query.Truthy() {
+					gl.Call("deleteQuery", p.query)
+				}
+			}
+		}
+		b.pendingTimings = nil
 		for id, buf := range b.buffers {
 			gl.Call("deleteBuffer", buf.glBuf)
 			delete(b.buffers, id)

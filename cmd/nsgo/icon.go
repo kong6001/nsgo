@@ -7,6 +7,7 @@ import (
 	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/build"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/apk"
@@ -169,10 +171,12 @@ func readIcon(path string) (image.Image, error) {
 	return img, nil
 }
 
+var bestPNGEncoder = png.Encoder{CompressionLevel: png.BestCompression}
+
 // scaledPNG encodes img scaled to size×size pixels.
 func scaledPNG(img image.Image, size int) []byte {
 	var out bytes.Buffer
-	png.Encode(&out, scaled(img, size))
+	bestPNGEncoder.Encode(&out, scaled(img, size))
 	return out.Bytes()
 }
 
@@ -312,6 +316,9 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 		if err != nil {
 			return "", err
 		}
+		if img != nil {
+			img = fullBleedIcon(img)
+		}
 	}
 	if img == nil && p.LaunchScreen == nil {
 		if len(inputs) == 0 {
@@ -341,6 +348,70 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 	}
 	inputs = append(inputs, catalog)
 	return compileAssets(ctx, inputs, name, app, sdk, minimum, sys.idioms)
+}
+
+// fullBleedIcon is img as iOS wants an app icon: opaque and filling its square. iOS rounds an icon itself and draws transparent pixels black, so the shared PNG, often a desktop tile inset on transparent corners as macOS's grid draws it, would show inside a black frame. A tile is cropped to fill the square, and its rounded corners take the color along its edge, which iOS's own mask then cuts away; artwork on a transparent background, with no tile, is laid on white. An opaque image is returned as it is.
+func fullBleedIcon(img image.Image) image.Image {
+	b := img.Bounds()
+	art := image.Rectangle{}
+	opaque := true
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a != 0xffff {
+				opaque = false
+			}
+			if a != 0 {
+				art = art.Union(image.Rect(x, y, x+1, y+1))
+			}
+		}
+	}
+	if opaque {
+		return img
+	}
+	var back color.Color = color.White
+	if d := art.Dx() - art.Dy(); !art.Empty() && d*d*2500 <= art.Dx()*art.Dx() && edgeMostlyOpaque(img, art) {
+		// A square tile inside a transparent margin: its edge is opaque but for the rounded corners.
+		back = edgeColor(subImage(img, art))
+	} else {
+		art = b
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, art.Dx(), art.Dy()))
+	draw.Draw(dst, dst.Bounds(), image.NewUniform(back), image.Point{}, draw.Src)
+	draw.Draw(dst, dst.Bounds(), img, art.Min, draw.Over)
+	return dst
+}
+
+// edgeMostlyOpaque reports whether most pixels along r's edge in img are opaque, as a rounded tile's are.
+func edgeMostlyOpaque(img image.Image, r image.Rectangle) bool {
+	var on, all int
+	check := func(x, y int) {
+		all++
+		if _, _, _, a := img.At(x, y).RGBA(); a == 0xffff {
+			on++
+		}
+	}
+	for x := r.Min.X; x < r.Max.X; x++ {
+		check(x, r.Min.Y)
+		check(x, r.Max.Y-1)
+	}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		check(r.Min.X, y)
+		check(r.Max.X-1, y)
+	}
+	return on*2 > all
+}
+
+// subImage is the part r of img.
+func subImage(img image.Image, r image.Rectangle) image.Image {
+	if s, ok := img.(interface {
+		SubImage(image.Rectangle) image.Image
+	}); ok {
+		return s.SubImage(r)
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
+	draw.Draw(dst, dst.Bounds(), img, r.Min, draw.Src)
+	return dst
 }
 
 // writeTVOSIcon compiles the app's icon into an Apple TV bundle: the
@@ -509,7 +580,7 @@ func tvImage(icon image.Image, back color.Color, w, h int) []byte {
 		draw.Draw(dst, image.Rectangle{Min: at, Max: at.Add(image.Pt(size, size))}, scaled(icon, size), image.Point{}, draw.Over)
 	}
 	var out bytes.Buffer
-	png.Encode(&out, dst)
+	bestPNGEncoder.Encode(&out, dst)
 	return out.Bytes()
 }
 
@@ -534,7 +605,7 @@ func tvFit(icon image.Image, back color.Color, w, h int) []byte {
 		draw.Draw(dst, image.Rectangle{Min: at, Max: at.Add(image.Pt(iw, ih))}, scaledTo(icon, iw, ih), image.Point{}, draw.Over)
 	}
 	var out bytes.Buffer
-	png.Encode(&out, dst)
+	bestPNGEncoder.Encode(&out, dst)
 	return out.Bytes()
 }
 
@@ -604,8 +675,74 @@ func actoolSupportsIconComposer(version string) (bool, error) {
 	return parsed[0] >= 26, nil
 }
 
+var actoolVersionCache sync.Map // string -> string
+
+type actoolDiskCache struct {
+	Key     string `json:"k"`
+	Version string `json:"v"`
+}
+
+func xcodeVersionKey() string {
+	devDir := os.Getenv("DEVELOPER_DIR")
+	pathEnv := os.Getenv("PATH")
+	var b strings.Builder
+	b.WriteString(devDir)
+	b.WriteByte(0)
+	b.WriteString(pathEnv)
+	// Include Xcode's version.plist stat when using the default Developer dir or explicit DEVELOPER_DIR.
+	roots := []string{}
+	if devDir != "" {
+		roots = append(roots, filepath.Dir(devDir))
+	} else {
+		roots = append(roots, "/Applications/Xcode.app/Contents")
+		if link, err := os.Readlink("/var/db/xcode_select_link"); err == nil {
+			b.WriteByte(0)
+			b.WriteString(link)
+			roots = append(roots, filepath.Dir(link))
+		}
+	}
+	for _, root := range roots {
+		if fi, err := os.Stat(filepath.Join(root, "version.plist")); err == nil {
+			fmt.Fprintf(&b, "\x00%s:%d:%d", root, fi.Size(), fi.ModTime().UnixNano())
+			break
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:16])
+}
+
 // actoolVersion returns what actool --version prints, the plist naming its Xcode's version.
 func actoolVersion(ctx context.Context) (string, error) {
+	if !hasCustomRunner(ctx) {
+		key := xcodeVersionKey()
+		if v, ok := actoolVersionCache.Load(key); ok {
+			return v.(string), nil
+		}
+		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+			cachePath := filepath.Join(cacheDir, "nsgo", "actool-version.json")
+			if raw, err := os.ReadFile(cachePath); err == nil {
+				var c actoolDiskCache
+				if json.Unmarshal(raw, &c) == nil && c.Key == key && c.Version != "" {
+					actoolVersionCache.Store(key, c.Version)
+					return c.Version, nil
+				}
+			}
+		}
+		version, err := output(ctx, "xcrun", "actool", "--version")
+		if err != nil {
+			return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)
+		}
+		actoolVersionCache.Store(key, version)
+		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+			dir := filepath.Join(cacheDir, "nsgo")
+			if os.MkdirAll(dir, 0o755) == nil {
+				if raw, err := json.Marshal(actoolDiskCache{Key: key, Version: version}); err == nil {
+					_ = os.WriteFile(filepath.Join(dir, "actool-version.json"), raw, 0o644)
+				}
+			}
+		}
+		return version, nil
+	}
 	version, err := output(ctx, "xcrun", "actool", "--version")
 	if err != nil {
 		return "", fmt.Errorf("the asset catalog needs Xcode's actool: %w", err)

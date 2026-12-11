@@ -6,14 +6,90 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
+
+// withCOMProbe ensures the calling OS thread has a COM apartment for WinRT or
+// Media Foundation capability probes without disturbing the UI thread's
+// OleInitialize apartment.
+func withCOMProbe(fn func()) {
+	hr, _, _ := coInitializeEx.Call(0, coinitMultithreaded)
+	if hr == 0 || hr == 1 {
+		defer coUninitialize.Call()
+	}
+	fn()
+}
+
+var (
+	winProbed       atomic.Uint32
+	winCamMu        sync.Mutex
+	winCamKnown     bool
+	winCamAvailable bool
+)
+
+func cachedCameraAvailable() bool {
+	winCamMu.Lock()
+	if winCamKnown {
+		v := winCamAvailable
+		winCamMu.Unlock()
+		return v
+	}
+	winCamMu.Unlock()
+	v := scanCameraAvailable()
+	winCamMu.Lock()
+	winCamAvailable = v
+	winCamKnown = true
+	winCamMu.Unlock()
+	return v
+}
+
+type winEnvProbe struct{}
+
+func (winEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environment) {
+	if group&driver.EnvLazyCamera != 0 {
+		cam := cachedCameraAvailable()
+		env.Camera = cam
+		env.ScanCode = cam
+		winProbed.Or(uint32(driver.EnvLazyCamera))
+	}
+	if group&driver.EnvLazySpeech != 0 {
+		env.Speech = speechAvailable()
+		env.Speak = speakAvailable()
+		winProbed.Or(uint32(driver.EnvLazySpeech))
+	}
+	if group&driver.EnvLazyAudio != 0 {
+		ok := audioAvailable()
+		env.Audio = ok
+		env.AudioPlaybackControls = ok
+		winProbed.Or(uint32(driver.EnvLazyAudio))
+	}
+	if group&driver.EnvLazyMedia != 0 {
+		env.NowPlaying = smtcAvailable()
+		winProbed.Or(uint32(driver.EnvLazyMedia))
+	}
+	if group&driver.EnvLazyDiscovery != 0 {
+		env.DiscoverServices = dnsAvailable()
+		winProbed.Or(uint32(driver.EnvLazyDiscovery))
+	}
+	if group&driver.EnvLazyGPU != 0 {
+		env.GPU = d3dCompile.Find() == nil
+		winProbed.Or(uint32(driver.EnvLazyGPU))
+	}
+	if group&driver.EnvLazyDevice != 0 {
+		env.DeviceName, env.DeviceModel = deviceIdentity()
+		env.HardwareConcurrency = runtime.NumCPU()
+		env.DeviceMemoryGB = physicalMemoryGB()
+		winProbed.Or(uint32(driver.EnvLazyDevice))
+	}
+}
 
 // displayPlacement is a monitor as monitorLayout lays it out: origin is its top left in points.
 type displayPlacement struct {
@@ -31,6 +107,7 @@ var (
 	systemParametersInfoW    = user32.NewProc("SystemParametersInfoW")
 	getUserDefaultLocaleName = kernel32.NewProc("GetUserDefaultLocaleName")
 	getLocaleInfoEx          = kernel32.NewProc("GetLocaleInfoEx")
+	globalMemoryStatusEx     = kernel32.NewProc("GlobalMemoryStatusEx")
 	dwmSetWindowAttribute    = dwmapi.NewProc("DwmSetWindowAttribute")
 	enumDisplayMonitors      = user32.NewProc("EnumDisplayMonitors")
 	getDpiForMonitor         = shcore.NewProc("GetDpiForMonitor")
@@ -44,6 +121,8 @@ const (
 	spiGetScreenReader        = 0x0046
 	spiGetHighContrast        = 0x0042
 	spiGetClientAreaAnimation = 0x1042
+	spiGetWheelScrollLines    = 0x0068
+	spiGetWheelScrollChars    = 0x006C
 	localeIReadingLayout      = 0x0070
 	localeIFirstDayOfWeek     = 0x100C // 0 Monday to 6 Sunday
 	localeSTimeFormat         = 0x1003
@@ -70,22 +149,96 @@ type highContrast struct {
 	DefaultScheme *uint16
 }
 
-// environment reads what Windows says about where the app runs, with
-// what the hidden title bar's window controls cover. There is no
-// software keyboard, so its inset stays 0.
+// environment reads what Windows says about where the app runs, resolving all
+// capabilities eagerly (used directly by unit tests).
 func (w *window) environment() driver.Environment {
+	return w.buildEnvironment(false)
+}
+
+// environmentLazy reads what Windows says about where the app runs while
+// deferring expensive COM, WinRT, Media Foundation, XAudio2, D3DCompile and
+// DNS-SD probes until the app first reads them.
+func (w *window) environmentLazy() driver.Environment {
+	return w.buildEnvironment(true)
+}
+
+func (w *window) buildEnvironment(lazy bool) driver.Environment {
+	readWheelSettings()
 	locale := userLocale()
-	deviceName, deviceModel := deviceIdentity()
 	displays, displayID := w.displays()
+	probed := driver.EnvLazy(winProbed.Load())
+	var lazyMask driver.EnvLazy
+
+	var deviceName, deviceModel string
+	var hardwareConcurrency int
+	var deviceMemoryGB float32
+	if lazy && probed&driver.EnvLazyDevice == 0 {
+		lazyMask |= driver.EnvLazyDevice
+	} else {
+		deviceName, deviceModel = deviceIdentity()
+		hardwareConcurrency = runtime.NumCPU()
+		deviceMemoryGB = physicalMemoryGB()
+	}
+
+	var speechOK, speakOK bool
+	if lazy && probed&driver.EnvLazySpeech == 0 {
+		lazyMask |= driver.EnvLazySpeech
+	} else {
+		speechOK = speechAvailable()
+		speakOK = speakAvailable()
+	}
+
+	var camOK bool
+	if lazy && probed&driver.EnvLazyCamera == 0 {
+		lazyMask |= driver.EnvLazyCamera
+	} else if lazy {
+		camOK = cachedCameraAvailable()
+	} else {
+		camOK = scanCameraAvailable()
+	}
+
+	var audioOK bool
+	if lazy && probed&driver.EnvLazyAudio == 0 {
+		lazyMask |= driver.EnvLazyAudio
+	} else {
+		audioOK = audioAvailable()
+	}
+
+	var nowPlayingOK bool
+	if lazy && probed&driver.EnvLazyMedia == 0 {
+		lazyMask |= driver.EnvLazyMedia
+	} else {
+		nowPlayingOK = smtcAvailable()
+	}
+
+	var gpuOK bool
+	if lazy && mainGfx != nil && probed&driver.EnvLazyGPU == 0 {
+		lazyMask |= driver.EnvLazyGPU
+	} else if lazy && mainGfx != nil {
+		gpuOK = d3dCompile.Find() == nil
+	} else {
+		gpuOK = gpuAvailable()
+	}
+
+	var dnsOK bool
+	if lazy && probed&driver.EnvLazyDiscovery == 0 {
+		lazyMask |= driver.EnvLazyDiscovery
+	} else {
+		dnsOK = dnsAvailable()
+	}
+
 	return driver.Environment{
 		LaunchedAtLogin:       w.opts.LaunchedAtLogin,
 		DeviceName:            deviceName,
 		DeviceModel:           deviceModel,
+		HardwareConcurrency:   hardwareConcurrency,
+		DeviceMemoryGB:        deviceMemoryGB,
 		Dark:                  regDWORD(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, "AppsUseLightTheme", 1) == 0,
 		FontScale:             float32(regDWORD(`Software\Microsoft\Accessibility`, "TextScaleFactor", 100)) / 100,
 		ReduceMotion:          !systemFlag(spiGetClientAreaAnimation, true),
 		IncreaseContrast:      highContrastEnabled(),
 		ScreenReader:          systemFlag(spiGetScreenReader, false),
+		MonoAudio:             regDWORD(`Software\Microsoft\Multimedia\Audio`, "AccessibilityMonoMixState", 0) != 0,
 		ScreenColor:           true,
 		RTL:                   rightToLeft(locale),
 		PixelRatio:            float32(w.scale),
@@ -97,31 +250,36 @@ func (w *window) environment() driver.Environment {
 		OS:                    driver.OSWindows,
 		HasWebView:            true,
 		CanSendInput:          true,
+		WebInputFeatures:      driver.WebInputFeaturesAll,
 		CanLockPointer:        true,
 		CanRenderDrawings:     true,
+		WideColor:             displayWideColor(displays, displayID),
 		OSVersion:             osVersion(),
 		Idiom:                 driver.IdiomDesktop,
 		TitleBar:              w.titleBarArea(),
 		WindowMaterial:        w.material,
 		Maximized:             w.zoomed() || w.maximizeFirst && !w.chrome.fullScreen,
 		FullScreen:            w.chrome.fullScreen,
+		CanFullScreen:         w.kind == driver.SurfaceWindow && !w.embedded && !(w.primary && w.opts.Hidden),
 		Minimized:             w.minimized(),
 		WindowFrame:           w.windowFrame(),
 		NativeWindow:          w.nativeWindow(),
 		CanDockPanels:         !w.embedded,
+		WindowCapabilities:    w.windowCapabilities(),
 		Lifecycle:             w.lifecycle(),
 		LowPowerMode:          lowPowerMode(),
 		Battery:               battery(),
-		Speech:                speechAvailable(),
-		Speak:                 speakAvailable(),
-		ScanCode:              scanCameraAvailable(),
-		Camera:                scanCameraAvailable(),
+		Speech:                speechOK,
+		Speak:                 speakOK,
+		ScanCode:              camOK,
+		Camera:                camOK,
 		Gamepads:              true,
-		Audio:                 audioAvailable(),
-		AudioPlaybackControls: audioAvailable(),
+		Audio:                 audioOK,
+		AudioPlaybackControls: audioOK,
+		NowPlaying:            nowPlayingOK,
 		FrontmostApp:          frontmostApp(),
-		GPU:                   gpuAvailable(),
-		DiscoverServices:      dnsAvailable(),
+		GPU:                   gpuOK,
+		DiscoverServices:      dnsOK,
 		ClipboardItems:        true,
 		ClipboardFiles:        true,
 
@@ -133,10 +291,17 @@ func (w *window) environment() driver.Environment {
 		// The foreground window says which app is in front to every app.
 		CanReadFrontmostApp: true,
 		CanReadIdleTime:     true,
+		CanWatchPointer:     true,
 		CustomCursor:        true,
+		HardwareKeyboard:    true,
 
 		// The toast notifier's schedule, with daily and weekly repeats chained while the app runs and rearmed on launch.
 		ScheduledNotifications: true,
+		// A toast's buttons and text inputs.
+		NotificationActions: true,
+		NotificationReply:   true,
+		// A toast's ms-winsoundevent sounds, and in an MSIX package its files.
+		NotificationSound: true,
 
 		// An embedding host owns its window, and the app's own surface and a tray icon's show in none, as on macOS.
 		CanQuickLook:      w.showsOwnWindow(),
@@ -145,6 +310,7 @@ func (w *window) environment() driver.Environment {
 
 		// A window or a panel opened transparent with DirectComposition draws nothing of its own until SetWindowTransparent frames the window (look.go).
 		WindowTransparent: w.transparent,
+		Lazy:              lazyMask,
 	}
 }
 
@@ -154,10 +320,41 @@ func deviceIdentity() (name, model string) {
 	return name, hardwareModel()
 }
 
-// hardwareModel is the firmware's product name, empty when the board maker left a placeholder there. It never changes while the app runs.
-var hardwareModel = sync.OnceValue(func() string {
-	return firmwareModel(regString(syscall.HKEY_LOCAL_MACHINE, 0, `HARDWARE\DESCRIPTION\System\BIOS`, "SystemProductName"))
+type memoryStatusEx struct {
+	Length               uint32
+	MemoryLoad           uint32
+	TotalPhys            uint64
+	AvailPhys            uint64
+	TotalPageFile        uint64
+	AvailPageFile        uint64
+	TotalVirtual         uint64
+	AvailVirtual         uint64
+	AvailExtendedVirtual uint64
+}
+
+var physicalMemoryGB = sync.OnceValue(func() float32 {
+	var st memoryStatusEx
+	st.Length = uint32(unsafe.Sizeof(st))
+	if r, _, _ := globalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&st))); r == 0 || st.TotalPhys == 0 {
+		return 0
+	}
+	return float32(float64(st.TotalPhys) / (1024 * 1024 * 1024))
 })
+
+// hardwareModel is the firmware's product name, empty when the board maker left a placeholder there. It never changes while the app runs.
+var (
+	hardwareModelOnce sync.Once
+	hardwareModelVal  string
+)
+
+func hardwareModel() string {
+	hardwareModelOnce.Do(func() {
+		hardwareModelVal = func() string {
+			return firmwareModel(regString(syscall.HKEY_LOCAL_MACHINE, 0, `HARDWARE\DESCRIPTION\System\BIOS`, "SystemProductName"))
+		}()
+	})
+	return hardwareModelVal
+}
 
 // firmwareModel trims a firmware string and drops the placeholders board makers leave in it, which name no model.
 func firmwareModel(s string) string {
@@ -343,15 +540,25 @@ func choosePlacement(placements []displayPlacement, f driver.WindowFrame) (displ
 // appActive is whether the app is the active one, as the last
 // WM_ACTIVATEAPP said, which Windows sends per thread; before the first,
 // whether the foreground window is the process's.
-var appActive = sync.OnceValue(func() *bool {
-	active := false
-	if fg, _, _ := getForegroundWindow.Call(); fg != 0 {
-		var pid uint32
-		getWindowThreadProcessID.Call(fg, uintptr(unsafe.Pointer(&pid)))
-		active = pid == uint32(syscall.Getpid())
-	}
-	return &active
-})
+var (
+	appActiveOnce sync.Once
+	appActiveVal  *bool
+)
+
+func appActive() *bool {
+	appActiveOnce.Do(func() {
+		appActiveVal = func() *bool {
+			active := false
+			if fg, _, _ := getForegroundWindow.Call(); fg != 0 {
+				var pid uint32
+				getWindowThreadProcessID.Call(fg, uintptr(unsafe.Pointer(&pid)))
+				active = pid == uint32(syscall.Getpid())
+			}
+			return &active
+		}()
+	})
+	return appActiveVal
+}
 
 // lifecycle is whether the app is in use: in the background while the window, an embedded view's root window, is minimized or hidden, active while the app is the active one. The app's own surface, the hidden root window nsgo.Run(App) runs on, takes the lifecycle of the windows and panels it opened, as on macOS and Linux: in the background only while none of them shows.
 func (w *window) lifecycle() driver.Lifecycle {
@@ -406,7 +613,7 @@ func (w *window) windowLifecycle() driver.Lifecycle {
 // updateEnvironment reads the environment again, after Windows broadcast
 // a settings change, and reports it when it changed.
 func (w *window) updateEnvironment() {
-	env := w.environment()
+	env := w.environmentLazy()
 	w.reportFrameWindow()
 	if env.Equal(w.env) {
 		return
@@ -489,6 +696,20 @@ func systemFlag(action uintptr, fallback bool) bool {
 	return on != 0
 }
 
+// readWheelSettings reads how far the user set a wheel's notch and tilt
+// to scroll, keeping the last reading where the system gives none.
+func readWheelSettings() {
+	for _, s := range []struct {
+		action uintptr
+		to     *atomic.Uint32
+	}{{spiGetWheelScrollLines, &wheelLines}, {spiGetWheelScrollChars, &wheelChars}} {
+		var n uint32
+		if r, _, _ := systemParametersInfoW.Call(s.action, 0, uintptr(unsafe.Pointer(&n)), 0); r != 0 {
+			s.to.Store(n)
+		}
+	}
+}
+
 // userLocale returns the user's locale as a BCP 47 tag, such as "en-US".
 func userLocale() string {
 	var buf [localeNameMaxLength]uint16
@@ -551,6 +772,36 @@ func (w *window) showsOwnWindow() bool {
 	return !w.embedded && !(w.primary && w.opts.Hidden) && w.kind != driver.SurfaceTrayIcon
 }
 
+// windowCapabilities reports what desktop windows and panels the app opens can do on this Windows session, known from startup even in the app's own hidden surface or a tray icon's; zero for a host-embedded view.
+func (w *window) windowCapabilities() driver.WindowCapabilities {
+	if w.embedded {
+		return driver.WindowCapabilities{}
+	}
+	return driver.WindowCapabilities{
+		Place:              true,
+		Level:              true,
+		Transparent:        compositionAvailable(),
+		ExcludeFromCapture: canExcludeFromCapturePlatform(),
+		SkipTaskbar:        true,
+		Workspaces:         false,
+		DockPanels:         true,
+	}
+}
+
+// desktopPointForPixel converts a virtual-desktop physical pixel coordinate
+// through the display that contains it into the point space shared by
+// Env.Displays, WindowFrame and cursorPoint.
+func desktopPointForPixel(x, y int32) (driver.Point, bool) {
+	bounds := rect{Left: x, Right: x + 1, Top: y, Bottom: y + 1}
+	monitor, _, _ := monitorFromRect.Call(uintptr(unsafe.Pointer(&bounds)), monitorDefaultNear)
+	for _, p := range monitorLayout() {
+		if p.monitor == monitor {
+			return p.point(x, y), true
+		}
+	}
+	return driver.Point{}, false
+}
+
 // cursorPoint converts the native cursor pixels through the display that
 // contains them, rather than through the app window's current DPI.
 func cursorPoint() (driver.Point, bool) {
@@ -558,14 +809,7 @@ func cursorPoint() (driver.Point, bool) {
 	if ok, _, _ := getCursorPos.Call(uintptr(unsafe.Pointer(&at))); ok == 0 {
 		return driver.Point{}, false
 	}
-	bounds := rect{Left: at.X, Right: at.X + 1, Top: at.Y, Bottom: at.Y + 1}
-	monitor, _, _ := monitorFromRect.Call(uintptr(unsafe.Pointer(&bounds)), monitorDefaultNear)
-	for _, p := range monitorLayout() {
-		if p.monitor == monitor {
-			return p.point(at.X, at.Y), true
-		}
-	}
-	return driver.Point{}, false
+	return desktopPointForPixel(at.X, at.Y)
 }
 
 // motionReduced uses a test's pinned preference for the renderer too; the system's environment is kept intact for future preference changes.

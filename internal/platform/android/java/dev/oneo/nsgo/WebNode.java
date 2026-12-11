@@ -12,6 +12,7 @@ import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -30,6 +31,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
@@ -219,6 +221,41 @@ final class WebNode {
         }
     }
 
+    /** The hosts and schemes of driver.WebConfig.Subresources, or null hosts for a view without the policy. */
+    private volatile String[] subresourceHosts, subresourceSchemes;
+
+    private static String[] split(String list) {
+        list = list.trim();
+        return list.isEmpty() ? new String[0] : list.split(" +");
+    }
+
+    /** Whether host matches one of patterns, as driver.AllowsHost says. */
+    private static boolean allowsHost(String[] patterns, String host) {
+        host = host == null ? "" : host.toLowerCase(Locale.ROOT);
+        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        for (String p : patterns) {
+            p = p.toLowerCase(Locale.ROOT);
+            if (p.endsWith(".")) p = p.substring(0, p.length() - 1);
+            if (p.equals("*") || p.equals(host) || p.startsWith("*.") && host.endsWith(p.substring(1))) return true;
+        }
+        return false;
+    }
+
+    /** Whether a page may load url as a subresource, as driver.WebSubresources.Allows says. */
+    boolean subresourceAllowed(String url) {
+        String[] hosts = subresourceHosts, schemes = subresourceSchemes;
+        if (hosts == null) return true;
+        android.net.Uri uri = android.net.Uri.parse(url);
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        switch (scheme) {
+            case "": return false;
+            case "http": case "https": case "ws": case "wss": return allowsHost(hosts, uri.getHost());
+            default:
+                for (String allowed : schemes) if (allowed.equals(scheme)) return true;
+                return false;
+        }
+    }
+
     /** Whether the page may go to url at the top level, as driver.WebConfig.Navigable says. */
     boolean navigable(String url) {
         if (!restricted) return true;
@@ -241,6 +278,13 @@ final class WebNode {
     }
 
     private final class Client extends WebViewClient {
+        /** Refuses, with a 403 and no body, a subresource driver.WebConfig.Subresources does not allow. WebView asks here on a thread of its own for every request but data: and blob: URLs and WebSockets, which it loads whatever the policy says. */
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView web, WebResourceRequest request) {
+            if (request.isForMainFrame() || subresourceAllowed(request.getUrl().toString())) return null;
+            return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", new HashMap<>(), new java.io.ByteArrayInputStream(new byte[0]));
+        }
+
         @Override
         public boolean shouldOverrideUrlLoading(WebView web, WebResourceRequest request) {
             // WebView does not ask here about the app's own loads (loadUrl, loadDataWithBaseURL), so every navigation here is the page's, a redirect of the app's included.
@@ -512,6 +556,14 @@ final class WebNode {
         for (int i = 0; i < headerCount; i++) {
             headers.put(Protocol.readString(in), Protocol.readString(in));
         }
+        if (Protocol.flag(flags, 7)) {
+            String[] subHosts = split(Protocol.readString(in)), subSchemes = split(Protocol.readString(in).toLowerCase(Locale.ROOT));
+            // Read as the native view is first made, as driver.WebConfig.Subresources says.
+            if (!configured) {
+                subresourceHosts = subHosts;
+                subresourceSchemes = subSchemes;
+            }
+        }
 
         boolean reload = !configured || !src.equals(this.src) || !html.equals(this.html)
                 || !baseURL.equals(this.baseURL) || !injected.equals(this.injected)
@@ -583,6 +635,19 @@ final class WebNode {
                 break;
             default:
         }
+    }
+
+    /** Renders the page's viewport, as the WebView draws it into a bitmap of its own size, whether or not the window shows it, and encodes it away from the UI thread. The whole document needs WebView.enableSlowWholeDocumentDraw, which slows every web view in the process and must come before the first is made, so it answers Protocol.NO_WEB_SNAPSHOT. */
+    void snapshot(boolean full, BiConsumer<byte[], String> done) {
+        if (full) {
+            done.accept(null, Protocol.NO_WEB_SNAPSHOT);
+            return;
+        }
+        if (destroyed || view.getWidth() <= 0 || view.getHeight() <= 0) {
+            done.accept(null, "android: the web view has no size");
+            return;
+        }
+        SurfaceCapture.drawScrolled(view, done);
     }
 
     /** Stops the page and frees the WebView. */

@@ -1,6 +1,7 @@
 package textview
 
 import (
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -100,6 +101,15 @@ const anyTag = "*"
 
 // ParseWith is Parse with options.
 func ParseWith(markdown string, o Options, extensions ...Extension) Document {
+	if len(markdown) > 2*incrementalStep && canIncremental(o, extensions) {
+		var inc incrementalParser
+		return inc.parse(markdown, o, extensions).document()
+	}
+	return parseWhole(markdown, o, extensions)
+}
+
+func parseWhole(markdown string, o Options, extensions []Extension) Document {
+	markdown = normalizeNewlines(markdown)
 	if o.Streaming {
 		markdown = RepairStreaming(markdown)
 	}
@@ -116,17 +126,25 @@ func ParseWith(markdown string, o Options, extensions ...Extension) Document {
 	if !o.NoMath {
 		markdown = rewriteTeX(markdown)
 	}
-	markdown = strings.ReplaceAll(markdown, "\r\n", "\n")
-	markdown = strings.ReplaceAll(markdown, "\r", "\n")
+	return parsePrepared(markdown, o, extensions, front)
+}
 
+func normalizeNewlines(s string) string {
+	if strings.IndexByte(s, '\r') < 0 {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func newMDParser(o Options, extensions []Extension) *mdParser {
 	containers := map[string]string{}
 	for _, e := range extensions {
 		if e.Container != "" {
 			containers[e.Container] = e.Name
 		}
 	}
-
-	p := &mdParser{
+	return &mdParser{
 		ext:        extensions,
 		opts:       o,
 		containers: containers,
@@ -135,35 +153,48 @@ func ParseWith(markdown string, o Options, extensions ...Extension) Document {
 		fnIndex:    map[string]int{},
 		slugs:      slugs{},
 	}
+}
+
+func parsePrepared(markdown string, o Options, extensions []Extension, front *Custom) Document {
+	p := newMDParser(o, extensions)
 	lines := splitLines(markdown)
-	rawBlocks := p.parseBlockLines(lines, true)
+	rawBlocks := p.parseBlockLines(lines)
 
 	var doc Document
 	doc.Blocks = p.renderBlocks(rawBlocks)
-	// Render referenced footnotes in order of first reference; footnotes may
-	// themselves reference additional footnotes.
-	for i := 0; i < len(p.fnOrder); i++ {
-		label := p.fnOrder[i]
-		fnLines := p.fnDefs[label]
-		fnBlocks := p.parseBlockLines(fnLines, false)
-		doc.Footnotes = append(doc.Footnotes, Footnote{
-			Label:    label,
-			Index:    i + 1,
-			Children: p.renderBlocks(fnBlocks),
-		})
-	}
+	doc.Footnotes = p.renderFootnotes()
 	if front != nil {
 		doc.Blocks = append([]Block{*front}, doc.Blocks...)
 	}
 	return doc
 }
 
-// frontmatter splits YAML front matter off the start of markdown: a ---
-// line, the YAML, and a --- or ... line.
-func frontmatter(markdown string) (yaml, rest string, ok bool) {
+func (p *mdParser) renderFootnotes() []Footnote {
+	var out []Footnote
+	// Render referenced footnotes in order of first reference; footnotes may
+	// themselves reference additional footnotes.
+	for i := 0; i < len(p.fnOrder); i++ {
+		label := p.fnOrder[i]
+		fnLines := p.fnDefs[label]
+		p.depth++
+		fnBlocks := p.parseBlockLines(fnLines)
+		p.depth--
+		out = append(out, Footnote{
+			Label:    label,
+			Index:    i + 1,
+			Children: p.renderBlocks(fnBlocks),
+		})
+	}
+	return out
+}
+
+// frontmatterClosed is frontmatter and also reports whether the closing
+// delimiter line ended with a newline (so appending cannot turn `---` into
+// `----`).
+func frontmatterClosed(markdown string) (yaml, rest string, closedLine, ok bool) {
 	first, body, found := strings.Cut(markdown, "\n")
 	if !found || strings.TrimRight(first, " \t\r") != "---" {
-		return "", markdown, false
+		return "", markdown, false, false
 	}
 	at := 0
 	for at <= len(body) {
@@ -171,16 +202,23 @@ func frontmatter(markdown string) (yaml, rest string, ok bool) {
 		if l := strings.TrimRight(line, " \t\r"); l == "---" || l == "..." {
 			yaml = strings.TrimSuffix(body[:at], "\n")
 			if !more {
-				return yaml, "", true
+				return yaml, "", false, true
 			}
-			return yaml, next, true
+			return yaml, next, true, true
 		}
 		if !more {
 			break
 		}
 		at += len(line) + 1
 	}
-	return "", markdown, false
+	return "", markdown, false, false
+}
+
+// frontmatter splits YAML front matter off the start of markdown: a ---
+// line, the YAML, and a --- or ... line.
+func frontmatter(markdown string) (yaml, rest string, ok bool) {
+	yaml, rest, _, ok = frontmatterClosed(markdown)
+	return yaml, rest, ok
 }
 
 // --- Internal Markdown AST ---
@@ -202,21 +240,28 @@ const (
 )
 
 type mdBlock struct {
-	kind     mdBlockKind
-	level    int
-	info     string
-	text     string
-	lines    []string
-	children []mdBlock
-	ordered  bool
-	start    int
-	loose    bool
-	items    []mdListItem
-	align    []ColumnAlign
-	head     []string
-	rows     [][]string
-	name     string
-	attrs    map[string]string
+	kind      mdBlockKind
+	startLine int
+	endLine   int
+	level     int
+	info      string
+	text      string
+	lines     []string
+	children  []mdBlock
+	ordered   bool
+	start     int
+	loose     bool
+	items     []mdListItem
+	align     []ColumnAlign
+	head      []string
+	rows      [][]string
+	name      string
+	attrs     map[string]string
+}
+
+type mdDefSpan struct {
+	startLine int
+	endLine   int
 }
 
 type mdListItem struct {
@@ -237,6 +282,13 @@ type mdParser struct {
 	fnIndex    map[string]int
 	fnOrder    []string
 	slugs      slugs
+
+	depth         int
+	hasDef        bool
+	nestedDef     bool
+	topDefs       []mdDefSpan
+	traceHeadings *[]string
+	traceNotes    *[]string
 }
 
 func splitLines(s string) []string {
@@ -304,7 +356,7 @@ func isBlankLine(line string) bool {
 
 // --- Block parser ---
 
-func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
+func (p *mdParser) parseBlockLines(lines []string) []mdBlock {
 	var out []mdBlock
 	i := 0
 	for i < len(lines) {
@@ -313,6 +365,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 			i++
 			continue
 		}
+		startLine := i
 		cols, off := leadingColumns(line)
 
 		// Indented code block (4+ columns).
@@ -334,7 +387,11 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 			for len(code) > 0 && code[len(code)-1] == "" {
 				code = code[:len(code)-1]
 			}
-			out = append(out, mdBlock{kind: mdKindIndentedCode, text: strings.Join(code, "\n")})
+			endLine := i
+			for endLine > startLine+1 && isBlankLine(lines[endLine-1]) {
+				endLine--
+			}
+			out = append(out, mdBlock{kind: mdKindIndentedCode, startLine: startLine, endLine: endLine, text: strings.Join(code, "\n")})
 			continue
 		}
 
@@ -344,9 +401,8 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 			var inner []string
 			depth := 0
 			for i < len(lines) {
-				if _, _, subColons, subOK := parseContainerOpen(lines[i], p.containers); subOK {
+				if _, _, _, subOK := parseContainerOpen(lines[i], p.containers); subOK {
 					depth++
-					_ = subColons
 					inner = append(inner, lines[i])
 					i++
 					continue
@@ -363,11 +419,16 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				inner = append(inner, lines[i])
 				i++
 			}
+			p.depth++
+			children := p.parseBlockLines(inner)
+			p.depth--
 			out = append(out, mdBlock{
-				kind:     mdKindContainer,
-				name:     name,
-				attrs:    attrs,
-				children: p.parseBlockLines(inner, false),
+				kind:      mdKindContainer,
+				startLine: startLine,
+				endLine:   i,
+				name:      name,
+				attrs:     attrs,
+				children:  children,
 			})
 			continue
 		}
@@ -385,7 +446,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 					body = append(body, stripColumns(lines[i], indent))
 					i++
 				}
-				out = append(out, mdBlock{kind: mdKindMath, text: strings.Join(body, "\n")})
+				out = append(out, mdBlock{kind: mdKindMath, startLine: startLine, endLine: i, text: strings.Join(body, "\n")})
 				continue
 			}
 		}
@@ -430,6 +491,12 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				break
 			}
 			p.fnDefs[label] = fnLines
+			p.hasDef = true
+			if p.depth > 0 {
+				p.nestedDef = true
+			} else {
+				p.topDefs = append(p.topDefs, mdDefSpan{startLine: startLine, endLine: i})
+			}
 			continue
 		}
 
@@ -440,12 +507,18 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				p.linkDefs[norm] = def
 			}
 			i += consumed
+			p.hasDef = true
+			if p.depth > 0 {
+				p.nestedDef = true
+			} else {
+				p.topDefs = append(p.topDefs, mdDefSpan{startLine: startLine, endLine: i})
+			}
 			continue
 		}
 
 		// ATX heading (# .. ######).
 		if level, text, ok := parseATXHeading(line[off:]); ok {
-			out = append(out, mdBlock{kind: mdKindHeading, level: level, text: text})
+			out = append(out, mdBlock{kind: mdKindHeading, startLine: startLine, endLine: i + 1, level: level, text: text})
 			i++
 			continue
 		}
@@ -462,13 +535,13 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				body = append(body, stripColumns(lines[i], cols))
 				i++
 			}
-			out = append(out, mdBlock{kind: mdKindFencedCode, info: info, text: strings.Join(body, "\n")})
+			out = append(out, mdBlock{kind: mdKindFencedCode, startLine: startLine, endLine: i, info: info, text: strings.Join(body, "\n")})
 			continue
 		}
 
 		// Thematic break (---, ***, ___).
 		if isThematicBreak(line[off:]) {
-			out = append(out, mdBlock{kind: mdKindRule})
+			out = append(out, mdBlock{kind: mdKindRule, startLine: startLine, endLine: i + 1})
 			i++
 			continue
 		}
@@ -500,20 +573,29 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 				}
 				break
 			}
-			out = append(out, mdBlock{kind: mdKindBlockquote, children: p.parseBlockLines(qLines, false)})
+			p.depth++
+			children := p.parseBlockLines(qLines)
+			p.depth--
+			out = append(out, mdBlock{kind: mdKindBlockquote, startLine: startLine, endLine: i, children: children})
 			continue
 		}
 
 		// List (unordered or ordered).
 		if marker, ok := parseListMarker(line, false); ok {
 			blk, next := p.parseList(lines, i, marker)
+			endLine := next
+			for endLine > startLine+1 && isBlankLine(lines[endLine-1]) {
+				endLine--
+			}
+			blk.startLine = startLine
+			blk.endLine = endLine
 			out = append(out, blk)
 			i = next
 			continue
 		}
 
 		// HTML block (types 1–7).
-		if htmlType := htmlBlockStart(line[off:], true); htmlType > 0 {
+		if htmlType := htmlBlockStart(line[off:], true, p.opts.MDX); htmlType > 0 {
 			var hLines []string
 			for i < len(lines) {
 				hLines = append(hLines, lines[i])
@@ -526,7 +608,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 					break
 				}
 			}
-			out = append(out, mdBlock{kind: mdKindHTML, text: strings.Join(hLines, "\n") + "\n"})
+			out = append(out, mdBlock{kind: mdKindHTML, startLine: startLine, endLine: i, text: strings.Join(hLines, "\n") + "\n"})
 			continue
 		}
 
@@ -554,7 +636,7 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 						rows = append(rows, cells)
 						i++
 					}
-					out = append(out, mdBlock{kind: mdKindTable, align: align, head: head, rows: rows})
+					out = append(out, mdBlock{kind: mdKindTable, startLine: startLine, endLine: i, align: align, head: head, rows: rows})
 					continue
 				}
 			}
@@ -590,12 +672,11 @@ func (p *mdParser) parseBlockLines(lines []string, topLevel bool) []mdBlock {
 			i++
 		}
 		if setextLevel > 0 {
-			out = append(out, mdBlock{kind: mdKindHeading, level: setextLevel, text: strings.TrimSpace(strings.Join(para, "\n"))})
+			out = append(out, mdBlock{kind: mdKindHeading, startLine: startLine, endLine: i, level: setextLevel, text: strings.TrimSpace(strings.Join(para, "\n"))})
 		} else {
-			out = append(out, mdBlock{kind: mdKindParagraph, lines: para})
+			out = append(out, mdBlock{kind: mdKindParagraph, startLine: startLine, endLine: i, lines: para})
 		}
 	}
-	_ = topLevel
 	return out
 }
 
@@ -634,7 +715,7 @@ func (p *mdParser) startsBlock(lines []string, i int, interrupting bool) bool {
 	if _, ok := parseListMarker(line, interrupting); ok {
 		return true
 	}
-	if htmlBlockStart(rest, !interrupting) > 0 {
+	if htmlBlockStart(rest, !interrupting, p.opts.MDX) > 0 {
 		return true
 	}
 	if _, _, ok := parseFootnoteDef(rest); ok {
@@ -891,7 +972,9 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 			}
 			break
 		}
-		children := p.parseBlockLines(itemLines, false)
+		p.depth++
+		children := p.parseBlockLines(itemLines)
+		p.depth--
 		if itemHadBlank && len(children) > 1 {
 			blk.loose = true
 		}
@@ -1005,7 +1088,7 @@ func isEscapedAt(s string, pos int) bool {
 
 // --- HTML block helpers (CommonMark §4.6 types 1–7) ---
 
-func htmlBlockStart(s string, allowType7 bool) int {
+func htmlBlockStart(s string, allowType7, jsx bool) int {
 	if !strings.HasPrefix(s, "<") {
 		return 0
 	}
@@ -1050,7 +1133,7 @@ func htmlBlockStart(s string, allowType7 bool) int {
 	}
 	// Type 7: complete open or close tag alone on a line (for custom/MDX tags).
 	if allowType7 {
-		if endTag, ok := scanInlineHTMLTag(s, 0); ok && strings.TrimSpace(s[endTag:]) == "" {
+		if endTag, ok := scanInlineHTMLTag(s, 0, jsx); ok && strings.TrimSpace(s[endTag:]) == "" {
 			return 7
 		}
 	}
@@ -1234,7 +1317,11 @@ func (p *mdParser) renderBlock(b mdBlock) Block {
 		return Paragraph{Content: p.parseInlineText(strings.Join(b.lines, "\n"))}
 	case mdKindHeading:
 		content := p.parseInlineText(b.text)
-		return Heading{Level: b.level, Content: content, Anchor: p.slugs.slug(PlainText(content))}
+		plain := PlainText(content)
+		if p.traceHeadings != nil {
+			*p.traceHeadings = append(*p.traceHeadings, plain)
+		}
+		return Heading{Level: b.level, Content: content, Anchor: p.slugs.slug(plain)}
 	case mdKindRule:
 		return Rule{}
 	case mdKindIndentedCode:
@@ -1477,7 +1564,7 @@ func (p *mdParser) tokenizeInlines(src string) []inlineToken {
 				bufStart = i
 				continue
 			}
-			if end, ok := scanInlineHTMLTag(src, i); ok {
+			if end, ok := scanInlineHTMLTag(src, i, p.opts.MDX); ok {
 				flush(i)
 				toks = append(toks, inlineToken{kind: tokRawHTML, text: src[i:end], start: i, end: end})
 				i = end
@@ -1816,6 +1903,9 @@ func (p *mdParser) parseFootnoteRef(src string, pos int) (FootnoteReference, int
 		idx = len(p.fnOrder)
 		p.fnIndex[label] = idx
 	}
+	if p.traceNotes != nil {
+		*p.traceNotes = append(*p.traceNotes, label)
+	}
 	return FootnoteReference{Label: label, Index: idx}, pos + 2 + close + 1, true
 }
 
@@ -2088,7 +2178,16 @@ func parseBareAutolink(src string, pos int) (url, label string, end int, ok bool
 	return u, raw, pos + len(raw), true
 }
 
-func scanInlineHTMLTag(src string, pos int) (int, bool) {
+// isTagNameByte reports whether c may continue a tag name: CommonMark's
+// letters, digits and hyphens, and with jsx also MDX's member (Foo.Bar)
+// and namespace (svg:rect) separators.
+func isTagNameByte(c byte, jsx bool) bool {
+	return isASCIILetter(c) || isDigit(c) || c == '-' || jsx && (c == '.' || c == ':')
+}
+
+// scanInlineHTMLTag scans the raw HTML at pos, returning where it ends.
+// jsx lets tag names hold MDX's . and :.
+func scanInlineHTMLTag(src string, pos int, jsx bool) (int, bool) {
 	if pos+2 >= len(src) || src[pos] != '<' {
 		return 0, false
 	}
@@ -2127,7 +2226,7 @@ func scanInlineHTMLTag(src string, pos int) (int, bool) {
 		if j >= len(s) || !isASCIILetter(s[j]) {
 			return 0, false
 		}
-		for j < len(s) && (isASCIILetter(s[j]) || isDigit(s[j]) || s[j] == '-' || s[j] == ':' || s[j] == '.') {
+		for j < len(s) && isTagNameByte(s[j], jsx) {
 			j++
 		}
 		for j < len(s) && isSpaceOrNewline(s[j]) {
@@ -2143,8 +2242,23 @@ func scanInlineHTMLTag(src string, pos int) (int, bool) {
 		return 0, false
 	}
 	j := 2
-	for j < len(s) && (isASCIILetter(s[j]) || isDigit(s[j]) || s[j] == '-' || s[j] == ':' || s[j] == '.') {
+	for j < len(s) && isTagNameByte(s[j], jsx) {
 		j++
+	}
+	if j >= len(s) {
+		return 0, false
+	}
+	if s[j] == '>' {
+		return pos + j + 1, true
+	}
+	if s[j] == '/' {
+		if j+1 < len(s) && s[j+1] == '>' {
+			return pos + j + 2, true
+		}
+		return 0, false
+	}
+	if !isSpaceOrNewline(s[j]) {
+		return 0, false
 	}
 	inSingle, inDouble := false, false
 	for j < len(s) {
@@ -2335,6 +2449,15 @@ func join(in []Inline) []Inline {
 
 // slugs makes headings' anchors unique in a document.
 type slugs map[string]int
+
+func (r slugs) clone() slugs {
+	if len(r) == 0 {
+		return slugs{}
+	}
+	out := make(slugs, len(r))
+	maps.Copy(out, r)
+	return out
+}
 
 // slug returns the next heading's slug as GitHub makes it: lower case,
 // spaces as hyphens, punctuation left out, a count after repeats.

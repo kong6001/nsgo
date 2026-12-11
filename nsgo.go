@@ -94,27 +94,40 @@ func Appearance(appearance core.Appearance) Option {
 	return func(o *options) { o.platform.Appearance = appearance }
 }
 
+// UseAuthoredFontSizes uses the app's font sizes as the baseline on iPhone.
+// The user's Dynamic Type setting still scales the text.
+func UseAuthoredFontSizes() Option {
+	return func(o *options) { o.platform.AuthoredFontSizes = true }
+}
+
+// PerformanceMonitor shows the performance monitor over the app from
+// launch, as starting with --nsgo-fps does. Targets without a performance
+// monitor (watchOS, mini programs, and TUI) ignore it.
+func PerformanceMonitor() Option {
+	return func(o *options) { o.platform.Monitor = true }
+}
+
 // WindowSize sizes the main window's content, in points: 480 by 640 by
 // default. desktop.OpenWindow's windows take it where they set no size.
 func WindowSize(width, height core.Points) Option {
 	return func(o *options) { o.platform.Width, o.platform.Height = width, height }
 }
 
-// InstanceKey scopes the single-instance lock on Windows and Linux. Runs with the same app ID and key hand their launches to one another; a different key has its own process and handoff channel. An empty key keeps the default one instance for the app ID. macOS and other targets ignore it.
+// InstanceKey scopes the single-instance lock on macOS, Windows and Linux. Runs with the same app ID and key hand their launches to one another; a different key has its own process and handoff channel. An empty key keeps the default one instance for the app ID. Other targets ignore it.
 func InstanceKey(key string) Option {
 	return func(o *options) { o.platform.InstanceKey = key }
 }
 
-// LaunchFiles replaces Run's command-line file scan on Windows and Linux.
-// By default the scan takes existing regular files (including local file
-// URLs) before the first "--" and delivers their absolute paths to
+// LaunchFiles replaces Run's command-line file scan on macOS, Windows and Linux.
+// By default the scan takes existing files and directories (including local
+// file URLs) before the first "--" and delivers their absolute paths to
 // desktop.OnOpenFiles. It does not interpret the app's flags or subcommands.
 //
-// When there are arguments to classify, parse gets a copy of the arguments after the engine removes its flags, excluding the executable name, "--" and everything after it. Local file URLs, as a Linux desktop entry passes them, are already paths; links among the arguments are included on Linux.
+// When there are arguments to classify, parse gets a copy of the arguments after the engine removes its flags, excluding the executable name, "--" and everything after it. Local file URLs, as a Linux desktop entry passes them, are already paths; links among the arguments are included on macOS and Linux.
 //
 // Return the filesystem paths to deliver, not URLs. Relative paths are resolved against the launching process's working directory.
 //
-// A nil parser disables command-line file delivery, including Open With and recent-file choices on Windows and Linux, and a parser returning nil opens no files for that launch. The launching process makes this choice even when it hands the result to a running instance.
+// A nil parser disables command-line file delivery, including Open With and recent-file choices on Windows and Linux (on macOS, Launch Services still delivers files via application:openURLs:), and a parser returning nil opens no files for that launch. The launching process makes this choice even when it hands the result to a running instance.
 //
 // Links are still read on both sides of "--". On Windows, a launch with
 // a link opens no files and never calls parse. Other platforms ignore this
@@ -144,6 +157,14 @@ func WindowMaximized() Option {
 // WindowTitleBar opens the main window with its title bar so on macOS, Windows and Linux, as desktop.WindowOptions.TitleBar and TitleBarHeight do: with core.TitleBarHidden the app fills the window up to its top edge from the first frame, and the system's title bar never shows first, as a game's or an immersive app's window wants. height is the app's bar's height, 0 to 200 points, in which the platform centers its window controls, 0 being the platform's; desktop.TitleBar reports the area the controls keep, and views with Desktop.WindowDrag move the window. desktop.SetTitleBar changes it later. Phones and the web ignore it.
 func WindowTitleBar(style core.TitleBarStyle, height core.Points) Option {
 	return func(o *options) { o.platform.TitleBar, o.platform.TitleBarHeight = style, height }
+}
+
+// WindowNativeInactiveAppearance lets AppKit draw the main window's Liquid
+// Glass and title bar in their native inactive state, as
+// desktop.WindowOptions.NativeInactiveAppearance does for other windows.
+// Only macOS 26 and later use this option.
+func WindowNativeInactiveAppearance() Option {
+	return func(o *options) { o.platform.NativeInactiveAppearance = true }
 }
 
 // WindowConstraints limits the main window's content size and what the

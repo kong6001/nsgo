@@ -2,6 +2,7 @@ package android
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
@@ -221,6 +222,10 @@ func opPayloadSize(op driver.GPUResourceOp) int {
 		}
 	case driver.GPUOpWriteBuffer, driver.GPUOpWriteTexture:
 		n += len(op.Data)
+	case driver.GPUOpCreateTextureFromSource:
+		if op.TextureSource != nil {
+			n += len(op.TextureSource.Source.Data) + len(op.TextureSource.Source.URI)
+		}
 	}
 	return n
 }
@@ -425,6 +430,23 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 		w.u32(op.ReadbackRegion.Y)
 		w.u32(op.ReadbackRegion.Width)
 		w.u32(op.ReadbackRegion.Height)
+	case driver.GPUOpCreateTextureFromSource:
+		var ts driver.GPUTextureSourceDesc
+		if op.TextureSource != nil {
+			ts = *op.TextureSource
+		}
+		assetPath := ""
+		if len(ts.Source.Data) == 0 && strings.HasPrefix(ts.Source.URI, "asset:") {
+			assetPath = strings.TrimLeft(ts.Source.URI[len("asset:"):], "/")
+		}
+		w.u64(ts.RequestID)
+		w.byte(byte(ts.Format))
+		w.u32(uint32(ts.Usage))
+		w.u32(ts.MipLevels)
+		w.flags(ts.GenerateMipmaps, ts.AlphaMode == driver.GPUAlphaStraight)
+		w.str(assetPath)
+		w.u32(uint32(len(ts.Source.Data)))
+		w.buf = append(w.buf, ts.Source.Data...)
 	default:
 		return fmt.Errorf("android gpu: unknown resource op %d", op.Kind)
 	}
@@ -433,6 +455,7 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 
 func writeGPUCopyOp(w *writer, cp *driver.GPUCopyOp) {
 	w.byte(byte(cp.Kind))
+	w.u32(uint32(max(cp.PassIndex, 0)))
 	w.u64(uint64(cp.SrcID))
 	w.u64(uint64(cp.DstID))
 	switch cp.Kind {
@@ -550,6 +573,9 @@ func writeGPUPass(w *writer, pass *driver.GPUPass) {
 			w.u32(c.U2)
 			w.u32(c.U3)
 			w.u32(uint32(c.I0))
+		case driver.GPUCmdDrawIndirect, driver.GPUCmdDrawIndexedIndirect:
+			w.u64(uint64(c.ID))
+			w.u64(c.Offset)
 		}
 	}
 }
@@ -564,6 +590,8 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 	}
 	switch ge.Kind {
 	case driver.GPUEventDeviceReady:
+		// GpuView.java renders with OpenGL ES.
+		ge.Adapter.API = driver.GPUAPIOpenGLES
 		ge.Width = int(r.u32())
 		ge.Height = int(r.u32())
 		ge.SurfaceFormat = driver.GPUTextureFormat(r.byte())
@@ -578,17 +606,27 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 		}
 		feats := r.byte()
 		ge.Features = driver.GPUFeatures{
-			StorageBuffers: feats&1 != 0,
-			Compute:        feats&2 != 0,
-			MSAA4x:         feats&4 != 0,
-			Depth32Float:   feats&8 != 0,
-			Anisotropy:     feats&16 != 0,
-			Texture3D:      feats&32 != 0,
+			StorageBuffers:         feats&1 != 0,
+			Compute:                feats&2 != 0,
+			MSAA4x:                 feats&4 != 0,
+			Depth32Float:           feats&8 != 0,
+			Anisotropy:             feats&16 != 0,
+			Texture3D:              feats&32 != 0,
+			TextureCompressionETC2: feats&64 != 0,
+			TextureCompressionASTC: feats&128 != 0,
 		}
 		if len(r.buf) >= 4 {
 			ge.Limits.MaxTextureDimension3D = r.u32()
 		} else if ge.Features.Texture3D {
 			ge.Limits.MaxTextureDimension3D = 256
+		}
+		if len(r.buf) > 0 {
+			ge.Adapter.Vendor = r.str()
+			ge.Adapter.Description = r.str()
+		}
+		if len(r.buf) >= 1 {
+			feats2 := r.byte()
+			ge.Features.TextureCompressionBC = feats2&1 != 0
 		}
 	case driver.GPUEventResize:
 		ge.Width = int(r.u32())
@@ -606,6 +644,15 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 		if len(pix) > 0 {
 			ge.Pixels = append([]byte(nil), pix...)
 		}
+	case driver.GPUEventTextureSource:
+		ge.RequestID = r.u64()
+		ge.TextureID = driver.GPUID(r.u64())
+		ge.Width = int(r.u32())
+		ge.Height = int(r.u32())
+		ge.MipLevels = r.u32()
+		ge.ErrorCode = driver.GPUErrorCode(r.byte())
+		ge.ImageError = r.str()
+		ge.Message = r.str()
 	}
 	return surfID, driver.Event{
 		Kind: driver.EventGPU,

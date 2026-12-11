@@ -14,21 +14,21 @@ func TestSoundVoicesHoldTheEnginesPlaybackLimit(t *testing.T) {
 	play := func(surface uint32, limit int, restricted bool) []uint32 {
 		playback++
 		b := &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemText}, {Kind: driver.ItemAudio, Count: 1,
-			Audio: &driver.AudioRequest{Command: driver.AudioPlay, Playback: playback, MaxPlaybacks: limit, Restricted: restricted}}}}
+			Payload: &driver.AudioRequest{Command: driver.AudioPlay, Playback: playback, MaxPlaybacks: limit, Restricted: restricted}}}}
 		out := s.limit(surface, b)
-		if len(b.Items) != 2 || b.Items[1].Audio.Command != driver.AudioPlay {
+		if len(b.Items) != 2 || b.Items[1].Audio().Command != driver.AudioPlay {
 			t.Fatal("limit changed the batch it was given")
 		}
 		last := out.Items[len(out.Items)-1]
-		if out.Items[0].Kind != driver.ItemText || last.Audio.Command != driver.AudioPlay || last.Audio.Playback != playback {
+		if out.Items[0].Kind != driver.ItemText || last.Audio().Command != driver.AudioPlay || last.Audio().Playback != playback {
 			t.Fatalf("limit reordered the batch: %+v", out.Items)
 		}
 		var stopped []uint32
 		for _, it := range out.Items[1 : len(out.Items)-1] {
-			if it.Kind != driver.ItemAudio || it.Count != 1 || it.Audio.Command != driver.AudioPlaybackStop {
+			if it.Kind != driver.ItemAudio || it.Count != 1 || it.Audio().Command != driver.AudioPlaybackStop {
 				t.Fatalf("limit added %+v", it)
 			}
-			stopped = append(stopped, it.Audio.Playback)
+			stopped = append(stopped, it.Audio().Playback)
 		}
 		if stopped == nil && out != b {
 			t.Fatal("a batch without stops was copied")
@@ -55,7 +55,7 @@ func TestSoundVoicesHoldTheEnginesPlaybackLimit(t *testing.T) {
 		t.Fatalf("a play after an end stopped %v", stopped)
 	}
 	// Restricted playbacks stay within the default cap among themselves.
-	s.limit(0, &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAudio, Count: 1, Audio: &driver.AudioRequest{Command: driver.AudioStop}}}})
+	s.limit(0, &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAudio, Count: 1, Payload: &driver.AudioRequest{Command: driver.AudioStop}}}})
 	for range driver.MaxSoundVoices {
 		play(0, 0, true)
 	}
@@ -69,5 +69,34 @@ func TestSoundVoicesHoldTheEnginesPlaybackLimit(t *testing.T) {
 	s.closeSurface(7)
 	if stopped := play(0, 1, false); stopped != nil {
 		t.Fatalf("a closed surface's playback was stopped: %v", stopped)
+	}
+}
+
+func TestSoundVoicesPreferEvictingPlayingOverPaused(t *testing.T) {
+	var s soundVoices
+	send := func(cmd driver.AudioCommand, playback uint32, limit int) *driver.MountBatch {
+		return s.limit(0, &driver.MountBatch{Items: []driver.MountItem{{
+			Kind: driver.ItemAudio, Count: 1,
+			Payload: &driver.AudioRequest{Command: cmd, Playback: playback, MaxPlaybacks: limit},
+		}}})
+	}
+	send(driver.AudioPlay, 1, 2)
+	send(driver.AudioPlaybackPause, 1, 0)
+	send(driver.AudioPlay, 2, 2)
+	// Playing a 3rd voice at limit 2 must evict playing voice 2, not paused voice 1.
+	out := send(driver.AudioPlay, 3, 2)
+	if len(out.Items) != 2 || out.Items[0].Audio().Command != driver.AudioPlaybackStop || out.Items[0].Audio().Playback != 2 {
+		t.Fatalf("expected playing voice 2 to be evicted before paused voice 1, got %+v", out.Items)
+	}
+	// Pause voice 3 so all voices are paused; a 4th play evicts oldest paused voice 1.
+	send(driver.AudioPlaybackPause, 3, 0)
+	out = send(driver.AudioPlay, 4, 2)
+	if len(out.Items) != 2 || out.Items[0].Audio().Command != driver.AudioPlaybackStop || out.Items[0].Audio().Playback != 1 {
+		t.Fatalf("expected oldest paused voice 1 to be evicted when all paused, got %+v", out.Items)
+	}
+	// Stopping a paused voice removes it from the pool.
+	send(driver.AudioPlaybackStop, 3, 0)
+	if out := send(driver.AudioPlay, 5, 2); len(out.Items) != 1 {
+		t.Fatalf("stopping paused voice 3 should have freed its slot, got %+v", out.Items)
 	}
 }

@@ -28,12 +28,13 @@ import (
 
 // selection is the surface's selection: an area's model over its texts.
 type selection struct {
-	area   *view
-	texts  []*view
-	frames []driver.Bounds // the texts' content boxes in the area
-	model  driver.SelectionModel
-	menu   objc.ID // the area's UIEditMenuInteraction, iOS 16 on
-	shown  bool    // the menu shows, as its delegate hears
+	area    *view
+	texts   []*view
+	frames  []driver.Bounds // the texts' content boxes in the area
+	model   driver.SelectionModel
+	applied apple.SelectionSync[*view, *apple.Layout]
+	menu    objc.ID // the area's UIEditMenuInteraction, iOS 16 on
+	shown   bool    // the menu shows, as its delegate hears
 	// shownAtTap is whether it showed as the tap's finger went down,
 	// which dismisses it.
 	shownAtTap bool
@@ -43,10 +44,12 @@ type selection struct {
 	handles  [2]objc.ID
 	grab     driver.Point
 	dragging driver.SelectionHandle
-	// told, toldText and toldRanges are the extent, the text and the per-text ranges the area last reported.
-	told       driver.Bounds
-	toldText   string
-	toldRanges []driver.SelectedRange
+	// told, toldText, toldRanges and toldGeometry are the extent, the
+	// text, the per-text ranges and the geometry the area last reported.
+	told         driver.Bounds
+	toldText     string
+	toldRanges   []driver.SelectedRange
+	toldGeometry driver.SelectionGeometry
 }
 
 // Len implements core.SelectionTexts.
@@ -69,6 +72,21 @@ func (s *selection) OffsetAt(i int, p driver.Point) int {
 	v, f := s.texts[i], s.frames[i]
 	at := apple.CGPoint{X: float64(p.X - f.Origin.X + v.box.Origin.X), Y: float64(p.Y - f.Origin.Y + v.box.Origin.Y)}
 	return v.layout.OffsetAt(at, boxRect(v.box))
+}
+
+// RangeRects implements driver.SelectionCharacters.
+func (s *selection) RangeRects(i, start, end int, out []driver.Bounds) []driver.Bounds {
+	return s.texts[i].layout.RangeRects(start, end, out)
+}
+
+// WordRange implements driver.WordBreaker using Apple's CFStringTokenizer.
+func (*selection) WordRange(text string, offset int) (int, int) {
+	return apple.WordRange(text, offset)
+}
+
+// NextWord implements driver.WordBreaker using Apple's CFStringTokenizer.
+func (*selection) NextWord(text string, offset int, dir int) int {
+	return apple.NextWord(text, offset, dir)
 }
 
 func boxRect(b driver.Bounds) apple.CGRect {
@@ -102,14 +120,18 @@ func (s *selection) list() {
 	walk(s.area.native)
 }
 
-// show has each text draw its part of the selection.
-func (s *selection) show(old []*view) {
-	for _, v := range old {
-		v.setSelected(0, 0)
-	}
-	for _, r := range s.model.Ranges(s) {
-		s.texts[r.Text].setSelected(r.Start, r.End)
-	}
+func (s *selection) sameApplied() bool {
+	return s.applied.Matches(&s.model, s, func(i int) (*view, *apple.Layout, driver.Bounds) {
+		return s.texts[i], s.texts[i].layout, s.frames[i]
+	})
+}
+
+// show updates only texts whose selected range changed and reports the
+// selection to the area when it changed.
+func (s *selection) show() {
+	s.applied.Apply(s.model.Ranges(s), s.model.Focus(s), func(i int) (*view, *apple.Layout, driver.Bounds) {
+		return s.texts[i], s.texts[i].layout, s.frames[i]
+	}, (*view).setSelected)
 	s.tell(s.model.Extent(s))
 	s.placeHandles()
 }
@@ -118,13 +140,18 @@ func (s *selection) show(old []*view) {
 func (s *selection) tell(b driver.Bounds) {
 	text := ""
 	var ranges []driver.SelectedRange
+	var geometry driver.SelectionGeometry
 	if b.Size.Height > 0 {
 		text = s.model.Text(s)
 		ranges = s.ranges()
+		geometry = apple.SelectionGeometry(s.area.native, ranges, s.model.Focus(s), func(id driver.NodeID) (objc.ID, *apple.Layout, driver.Bounds) {
+			v := s.area.surface.views[id]
+			return v.native, v.layout, v.box
+		})
 	}
-	if b != s.told || text != s.toldText || !slices.Equal(ranges, s.toldRanges) {
-		s.told, s.toldText, s.toldRanges = b, text, ranges
-		s.area.report(driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges})
+	if b != s.told || text != s.toldText || geometry != s.toldGeometry || !slices.Equal(ranges, s.toldRanges) {
+		s.told, s.toldText, s.toldRanges, s.toldGeometry = b, text, ranges, geometry
+		s.area.report(driver.Event{Kind: driver.EventSelectionChange, Point: b.Origin, Size: b.Size, Text: text, Ranges: ranges, SelectionGeometry: &geometry})
 	}
 }
 
@@ -259,10 +286,11 @@ func selectHandle(_ objc.ID, _ objc.SEL, r objc.ID) {
 		sl.grab = driver.Point{X: p.X - driver.Points(x), Y: p.Y - driver.Points(top+height/2)}
 		sl.hideMenu()
 	case stateChanged:
-		old := sl.texts
 		sl.list()
 		s0, e0, _ := sl.model.Bounds()
-		sl.model.MoveHandle(sl, sl.dragging, driver.Point{X: p.X - sl.grab.X, Y: p.Y - sl.grab.Y})
+		if !sl.model.MoveHandle(sl, sl.dragging, driver.Point{X: p.X - sl.grab.X, Y: p.Y - sl.grab.Y}) && sl.sameApplied() {
+			return
+		}
 		if s1, e1, ok := sl.model.Bounds(); ok {
 			swapped := sl.dragging == driver.HandleStart && s1 == e0 && e1 != e0 ||
 				sl.dragging == driver.HandleEnd && e1 == s0 && s1 != s0
@@ -276,7 +304,7 @@ func selectHandle(_ objc.ID, _ objc.SEL, r objc.ID) {
 				}
 			}
 		}
-		sl.show(old)
+		sl.show()
 	case stateEnded, stateCancelled:
 		if !sl.model.IsEmpty() {
 			sl.showMenu()
@@ -291,7 +319,7 @@ func (v *view) setSelected(start, end int) {
 	}
 	if v.selStart != start || v.selEnd != end {
 		v.selStart, v.selEnd = start, end
-		v.redraw()
+		v.updateSelectionLayer()
 	}
 }
 
@@ -328,6 +356,7 @@ func registerSelection() {
 			return onHandle(r.Send(selView)) && v != 0 && objc.Send[bool](v, sel("isKindOfClass:"), apple.Class("UIScrollView"))
 		}},
 		// The menu keeps clear of the selection (an input's edit menu, or a selection area's).
+		{Cmd: sel("editMenuInteraction:menuForConfiguration:suggestedActions:"), Fn: selectEditMenu},
 		{Cmd: sel("editMenuInteraction:targetRectForConfiguration:"), Fn: func(_ objc.ID, _ objc.SEL, m, _ objc.ID) apple.CGRect {
 			if in := inputOf(m.Send(selView)); in != nil && in.editMenu != 0 {
 				return in.editMenuRect
@@ -482,16 +511,16 @@ func selectLongPress(_ objc.ID, _ objc.SEL, r objc.ID) {
 			s.selecting = &selection{area: area}
 		}
 		sl := s.selecting
-		old := sl.texts
 		sl.list()
 		sl.model.SelectWordAt(sl, sl.point(r))
-		sl.show(old)
+		sl.show()
 	case stateChanged:
 		if sl := s.selecting; sl != nil {
-			old := sl.texts
 			sl.list()
-			sl.model.Drag(sl, sl.point(r))
-			sl.show(old)
+			if !sl.model.Drag(sl, sl.point(r)) && sl.sameApplied() {
+				return
+			}
+			sl.show()
 		}
 	case stateEnded:
 		if sl := s.selecting; sl != nil && !sl.model.IsEmpty() {
@@ -613,10 +642,11 @@ func (s *surface) refreshSelection() {
 		s.clearSelection()
 		return
 	}
-	old := sl.texts
 	sl.list()
-	sl.model.TextsChanged(sl)
-	sl.show(old)
+	if !sl.model.TextsChanged(sl) && sl.sameApplied() {
+		return
+	}
+	sl.show()
 }
 
 func (s *surface) clearSelection() {
@@ -624,9 +654,7 @@ func (s *surface) clearSelection() {
 	if sl == nil {
 		return
 	}
-	for _, v := range sl.texts {
-		v.setSelected(0, 0)
-	}
+	sl.applied.Clear((*view).setSelected)
 	sl.tell(driver.Bounds{})
 	for _, h := range sl.handles {
 		if h != 0 {
@@ -693,18 +721,21 @@ func controllerSelectAll(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if sl == nil {
 		return
 	}
-	old := sl.texts
 	sl.list()
-	sl.model.SelectAll(sl)
-	sl.show(old)
+	if sl.model.SelectAll(sl) || !sl.sameApplied() {
+		sl.show()
+	}
 	sl.showMenu()
 }
 
 // controllerCanPerform offers Copy and Select All while there is a
-// selection.
+// selection, and any custom SelectionActions registered on its area.
 func controllerCanPerform(self objc.ID, cmd objc.SEL, action objc.SEL, sender objc.ID) bool {
 	if action == sel("nsgoKeyCommand:") {
 		return controllerSurface(self).keyCommandID(sender) != 0
+	}
+	if action == sel("nsgoSelectionAction:") {
+		return controllerSurface(self).canPerformSelectionAction(sender)
 	}
 	if action == sel("copy:") || action == sel("selectAll:") {
 		sl := controllerSurface(self).selecting
@@ -713,10 +744,94 @@ func controllerCanPerform(self objc.ID, cmd objc.SEL, action objc.SEL, sender ob
 	return apple.SendSuper[bool](self, cmd, action, sender)
 }
 
-// drawSelection fills the highlight behind a text's glyphs: its
-// SelectionColor, else the tint at 20%.
-func (v *view) drawSelection(ctx uintptr) {
-	if v.selEnd <= v.selStart {
+func selectEditMenu(_ objc.ID, _ objc.SEL, m, _, suggested objc.ID) objc.ID {
+	sl := selectingAt(m.Send(selView))
+	if sl == nil || sl.menu != m || sl.area == nil || len(sl.area.selActions) == 0 {
+		return 0
+	}
+	custom := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
+	for _, a := range sl.area.selActions {
+		if a.Name == "" || a.Label == "" {
+			continue
+		}
+		cmd := objc.ID(apple.Class("UICommand")).Send(
+			sel("commandWithTitle:image:action:propertyList:"),
+			apple.NSString(a.Label), objc.ID(0), sel("nsgoSelectionAction:"), apple.NSString(a.Name),
+		)
+		custom.Send(sel("addObject:"), cmd)
+	}
+	if objc.Send[uint](custom, sel("count")) == 0 {
+		return 0
+	}
+	const menuDisplayInline uint = 1 << 0 // UIMenuOptionsDisplayInline
+	customMenu := objc.ID(apple.Class("UIMenu")).Send(
+		sel("menuWithTitle:image:identifier:options:children:"),
+		apple.NSString(""), objc.ID(0), objc.ID(0), menuDisplayInline, custom,
+	)
+	items := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
+	inserted := false
+	stdEdit := apple.Global(uikitPath, "UIMenuStandardEdit")
+	if suggested != 0 {
+		menuClass := apple.Class("UIMenu")
+		apple.ForEach(suggested, func(el objc.ID) {
+			items.Send(sel("addObject:"), el)
+			if !inserted && stdEdit != 0 && objc.Send[bool](el, sel("isKindOfClass:"), menuClass) {
+				if ident := el.Send(sel("identifier")); ident != 0 && objc.Send[bool](ident, sel("isEqualToString:"), stdEdit) {
+					items.Send(sel("addObject:"), customMenu)
+					inserted = true
+				}
+			}
+		})
+	}
+	if !inserted {
+		items.Send(sel("addObject:"), customMenu)
+	}
+	return objc.ID(apple.Class("UIMenu")).Send(
+		sel("menuWithTitle:image:identifier:options:children:"),
+		apple.NSString(""), objc.ID(0), objc.ID(0), uint(0), items,
+	)
+}
+
+// selectionActionName is the name of the area's action sender, a UICommand from selectEditMenu, chooses, or "" when the area no longer offers it.
+func (s *surface) selectionActionName(sender objc.ID) string {
+	if s == nil || s.selecting == nil || s.selecting.model.IsEmpty() || s.selecting.area == nil {
+		return ""
+	}
+	if sender == 0 || !objc.Send[bool](sender, sel("isKindOfClass:"), apple.Class("UICommand")) {
+		return ""
+	}
+	prop := sender.Send(sel("propertyList"))
+	if prop == 0 || !objc.Send[bool](prop, sel("isKindOfClass:"), apple.Class("NSString")) {
+		return ""
+	}
+	if name := apple.GoString(prop); driver.OffersSelectionAction(s.selecting.area.selActions, name) {
+		return name
+	}
+	return ""
+}
+
+func (s *surface) canPerformSelectionAction(sender objc.ID) bool {
+	if s == nil || s.selecting == nil || s.selecting.model.IsEmpty() || s.selecting.area == nil {
+		return false
+	}
+	if sender == 0 || !objc.Send[bool](sender, sel("isKindOfClass:"), apple.Class("UICommand")) {
+		return len(s.selecting.area.selActions) > 0
+	}
+	return s.selectionActionName(sender) != ""
+}
+
+func controllerSelectionAction(self objc.ID, _ objc.SEL, sender objc.ID) {
+	s := controllerSurface(self)
+	if name := s.selectionActionName(sender); name != "" {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventSelectionAction, ID: s.selecting.area.id, Text: name})
+	}
+}
+
+// updateSelectionLayer keeps v's selection highlight CAShapeLayer in sync
+// with its selected range without dirtying its text contentLayer.
+func (v *view) updateSelectionLayer() {
+	if v.selEnd <= v.selStart || v.layout == nil {
+		apple.DropSelectionLayer(&v.selectionLayer)
 		return
 	}
 	var color uintptr
@@ -727,5 +842,15 @@ func (v *view) drawSelection(ctx uintptr) {
 		tint := v.native.Send(sel("tintColor")).Send(sel("colorWithAlphaComponent:"), 0.2)
 		color = objc.Send[uintptr](tint, sel("CGColor"))
 	}
-	apple.FillRects(ctx, v.layout.SelectionRects(v.selStart, v.selEnd, boxRect(v.box)), color)
+	rects := v.layout.SelectionRects(v.selStart, v.selEnd, boxRect(v.box))
+	apple.UpdateSelectionLayer(&v.selectionLayer, v.attachContentLayer, contentActions, selectionZ, v.contentScale(), rects, color)
+}
+
+// nsgo:allow-duplicate The native view type belongs to its backend; selection tracking lives in apple.SelectionSync.
+func (s *selection) recolor() {
+	s.applied.ForEach(func(v *view) {
+		if v.selColor == 0 && v.selectionLayer != 0 {
+			v.updateSelectionLayer()
+		}
+	})
 }

@@ -3,11 +3,15 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	licenseclassifier "github.com/google/licenseclassifier/v2"
 	"github.com/google/licenseclassifier/v2/assets"
 )
 
@@ -18,10 +22,10 @@ func TestLicenseNoticesFollowBuildTags(t *testing.T) {
 	app := filepath.Join(dir, "app")
 	dep := filepath.Join(dir, "dep")
 	files := map[string]string{
-		filepath.Join(app, "go.mod"):        "module go.example/app\ngo 1.27.4\nrequire go.example/dep v0.0.0\nreplace go.example/dep => ../dep\n",
+		filepath.Join(app, "go.mod"):        "module go.example/app\ngo 1.27.5\nrequire go.example/dep v0.0.0\nreplace go.example/dep => ../dep\n",
 		filepath.Join(app, "main.go"):       "package main\nfunc main() {}\n",
 		filepath.Join(app, "extra.go"):      "//go:build extras\n\npackage main\nimport _ \"go.example/dep/sub\"\n",
-		filepath.Join(dep, "go.mod"):        "module go.example/dep\ngo 1.27.4\n",
+		filepath.Join(dep, "go.mod"):        "module go.example/dep\ngo 1.27.5\n",
 		filepath.Join(dep, "sub", "dep.go"): "package sub\n",
 		filepath.Join(dep, "LICENSE"):       "A test license specific to this dependency.\n",
 	}
@@ -108,15 +112,15 @@ func TestLicenseNoticesWorkspaceModules(t *testing.T) {
 	lib := filepath.Join(dir, "lib")
 	dep := filepath.Join(dir, "dep")
 	files := map[string]string{
-		filepath.Join(dir, "go.work"):           "go 1.27.4\n\nuse (\n\t./app\n\t./lib\n)\n\nreplace go.example/dep => ./dep\n",
-		filepath.Join(app, "go.mod"):            "module go.example/app\n\ngo 1.27.4\n\nrequire go.example/dep v0.0.0\n",
+		filepath.Join(dir, "go.work"):           "go 1.27.5\n\nuse (\n\t./app\n\t./lib\n)\n\nreplace go.example/dep => ./dep\n",
+		filepath.Join(app, "go.mod"):            "module go.example/app\n\ngo 1.27.5\n\nrequire go.example/dep v0.0.0\n",
 		filepath.Join(app, "main.go"):           "package main\n\nimport _ \"go.example/lib/sub\"\n\nfunc main() {}\n",
 		filepath.Join(app, "dep.go"):            "//go:build withdep\n\npackage main\n\nimport _ \"go.example/dep/sub\"\n",
-		filepath.Join(lib, "go.mod"):            "module go.example/lib\n\ngo 1.27.4\n",
+		filepath.Join(lib, "go.mod"):            "module go.example/lib\n\ngo 1.27.5\n",
 		filepath.Join(lib, "sub", "sub.go"):     "package sub\n",
 		filepath.Join(lib, "unused", "u.go"):    "package unused\n",
 		filepath.Join(lib, "unused", "LICENSE"): "Unused package license text.\n",
-		filepath.Join(dep, "go.mod"):            "module go.example/dep\n\ngo 1.27.4\n",
+		filepath.Join(dep, "go.mod"):            "module go.example/dep\n\ngo 1.27.5\n",
 		filepath.Join(dep, "sub", "dep.go"):     "package sub\n",
 	}
 	for name, data := range files {
@@ -291,7 +295,7 @@ func ThirdPartyNotices() string { return notices }
 	build := func(app, notice string) []byte {
 		t.Helper()
 		writeFiles(t, app, map[string]string{
-			"go.mod":       "module " + nsgoModule + "\n\ngo 1.27.4\n",
+			"go.mod":       "module " + nsgoModule + "\n\ngo 1.27.5\n",
 			"main.go":      "package main\nimport \"" + corePath + "\"\nfunc main() { println(core.ThirdPartyNotices()) }\n",
 			"core/core.go": coreFixture,
 			"NOTICE":       notice,
@@ -349,5 +353,110 @@ func TestAndroidReviewNotices(t *testing.T) {
 	got, err := androidReviewNotices(data.Bytes())
 	if err != nil || !strings.Contains(got, notice) {
 		t.Fatalf("SDK notices lost from packaged runtime: %q, %v", got, err)
+	}
+}
+
+func TestLicenseClassificationDiskCache(t *testing.T) {
+	mit, err := assets.ReadLicenseFile("License/MIT/pristine.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unique payload so this test exercises a fresh disk cache entry.
+	data := append([]byte("Copyright 2026 Cache Fixture\n\n"), mit...)
+	sum := sha256.Sum256(data)
+	licenseMemCache.Delete(sum)
+	t.Cleanup(func() { licenseMemCache.Delete(sum) })
+
+	cacheHome := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	t.Setenv("HOME", cacheHome)
+
+	first, err := classifyLicenseData(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(first, "MIT") {
+		t.Fatalf("first classification = %v, want MIT", first)
+	}
+
+	// Evict in-memory cache and make classifier fail if invoked: warm disk cache must serve it.
+	licenseMemCache.Delete(sum)
+	orig := licenseClassifier
+	licenseClassifier = func() (*licenseclassifier.Classifier, error) {
+		return nil, errors.New("classifier should not be called on disk cache hit")
+	}
+	t.Cleanup(func() { licenseClassifier = orig })
+
+	second, err := classifyLicenseData(data)
+	if err != nil {
+		t.Fatalf("warm disk cache hit failed: %v", err)
+	}
+	if !slices.Equal(first, second) {
+		t.Fatalf("cached classification = %v, want %v", second, first)
+	}
+}
+
+func TestLicenseClassificationMIT0(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
+	const mit0WithHeader = `MIT No Attribution
+
+Copyright 2023 Segment
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+`
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"with header and copyright", mit0WithHeader},
+		{"body only", spdxMIT0License},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte(tc.text)
+			sum := sha256.Sum256(data)
+			licenseMemCache.Delete(sum)
+			t.Cleanup(func() { licenseMemCache.Delete(sum) })
+
+			got, err := classifyLicenseData(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(got, "MIT-0") {
+				t.Fatalf("classifyLicenseData() = %v, want MIT-0", got)
+			}
+			if copyleftLicense("MIT-0") {
+				t.Fatal("MIT-0 should not be classified as copyleft")
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "LICENSE"), []byte(mit0WithHeader), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const modName = "github.com/segmentio/asm"
+	sources := map[string]*licenseSource{
+		modName: {name: modName, label: modName, root: dir, dirs: map[string]bool{dir: true}},
+	}
+	p := &project{}
+	text, err := p.renderLicenseNotices(t.Context(), sources, nil)
+	if err != nil {
+		t.Fatalf("renderLicenseNotices failed for MIT-0 dependency: %v", err)
+	}
+	if !strings.Contains(text, "MIT No Attribution") {
+		t.Fatalf("rendered notices missing MIT-0 license text")
 	}
 }

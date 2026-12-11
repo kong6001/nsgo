@@ -60,7 +60,6 @@
 - **컴포넌트.** `base`는 버튼부터 백만 행짜리 `DataTable`, 차트, 플로 다이어그램, 코드 편집기, 서식 있는 텍스트 편집기, 터미널까지 스타일 없는 컴포넌트를 제공하고, `ui`는 여기에 NSGo의 디자인을 입힙니다.
 - **플랫폼 서비스.** 내비게이션, 알림, 권한, 선택기, 공유, 햅틱, 인앱 결제, 위젯, 실시간 현황(Live Activities)을 제공하며, 데스크톱에서는 창, 패널, 메뉴, 트레이 아이콘, 전역 단축키도 지원합니다.
 - **현지화.** CLDR 복수형, 숫자, 날짜를 지원하는 YAML 메시지 카탈로그와 오른쪽에서 왼쪽으로 흐르는 레이아웃.
-- **TSX 앱.** NSH처럼 TSX로 앱을 작성하고, 상태를 유지하는 핫 업데이트를 쓰며, Go 앱이 실행하는 서명된 샌드박스 패키지로 배포할 수 있습니다.
 - **사용자처럼 동작하는 테스트.** `nsgotest`는 화면의 요소를 누르고, 입력하고, 읽습니다. 헤드리스로 실행하거나 각 플랫폼에서 네이티브 입력과 스크린샷으로 실행할 수 있습니다.
 - **`nsgo` 도구.** 앱을 생성하고, 핫 리로드와 DevTools로 실행하고, 앱 스토어, Flathub, 업데이트를 지원하는 직접 다운로드용으로 패키징합니다.
 - **작고 빠름.** 카운터 앱은 데스크톱에서 약 8 MB로 패키징되며, NSGo의 벤치마크에서 NSH, MyGo, GPUI보다 빠르게 시작합니다.
@@ -77,19 +76,20 @@
 | Windows | Direct2D와 DirectWrite | 실행됨 |
 | Linux | GTK 4, Pango, Cairo | 실행됨 |
 | 웹 | WebAssembly로 구동하는 DOM 요소 | 실행됨 |
-| HarmonyOS | ArkUI | 미리보기 |
+| HarmonyOS | ArkUI | 실험적 |
 | WeChat, QQ, Alipay, Douyin 미니 프로그램 | 각 플랫폼의 뷰 | 실험적, 2 MB 제한 안에서 동작 |
+| WeChat, Douyin 미니 게임 | Go가 뷰를 그리는 캔버스 | 실험적 |
 
 앱은 기존 iOS, Android, Go 데스크톱, 웹 앱에 임베드할 수도 있습니다. 각 대상이 시스템에 어떻게 연결되는지는 [ARCHITECTURE.md](../../ARCHITECTURE.md#platforms)를 참고하세요.
 
 ## 시작하기
 
-[Go](https://go.dev/dl/) 1.27.4 이상(iOS, tvOS, watchOS에는 Xcode도)을 준비하고 `nsgo`를 설치한 다음([다른 방법](../../docs/public/en/getting-started.md#install-nsgo)), 앱을 생성해 핫 리로드로 실행합니다:
+[Go](https://go.dev/dl/) 1.27.5 이상(iOS, tvOS, watchOS에는 Xcode도)을 준비하고 `nsgo`를 설치한 다음([다른 방법](../../docs/public/en/getting-started.md#install-nsgo)), 앱을 생성해 핫 리로드로 실행합니다:
 
 ```sh
 brew install nsgo-dev/tap/nsgo
 curl -fsSL https://nsgo.dev/install.sh | sh # Homebrew 없이 설치할 때(macOS와 Linux)
-nsgo init -module example.com/hello hello   # TSX 앱은 -template tsx
+nsgo init -module example.com/hello hello
 cd hello
 nsgo dev    # 다른 곳에서 실행하려면 -target web, ios_simulator, tvos_simulator, watchos_simulator, android 또는 miniprogram_wechat
 nsgo doctor # 이 기기에서 빌드하고 실행할 수 있는 대상과, 나머지 대상에 부족한 것
@@ -137,7 +137,7 @@ NSGo는 초기 단계이며 API는 아직 안정적이지 않습니다. 각 릴�
 
 ## 문서
 
-[문서](https://nsgo.dev/ko/docs/)는 컴포넌트와 상태, 레이아웃, 스타일, 내비게이션, 컴포넌트 레퍼런스, TSX 앱, 현지화, 테스트, 임베딩, 빌드와 배포를 다룹니다. [라이브 데모](https://nsgo.dev/gallery/)에서는 브라우저에서 갤러리를 실행해 볼 수 있습니다.
+[문서](https://nsgo.dev/ko/docs/)는 컴포넌트와 상태, 레이아웃, 스타일, 내비게이션, 컴포넌트 레퍼런스, 현지화, 테스트, 임베딩, 빌드와 배포를 다룹니다. [라이브 데모](https://nsgo.dev/gallery/)에서는 브라우저에서 갤러리를 실행해 볼 수 있습니다.
 
 코딩 에이전트는 NSGo의 스킬(`bunx skills add nsgo-dev/nsgo`)로 NSGo를 익히고, [llms.txt](https://nsgo.dev/llms.txt)에서 문서를 Markdown으로 읽을 수 있습니다.
 
@@ -145,6 +145,12 @@ NSGo는 초기 단계이며 API는 아직 안정적이지 않습니다. 각 릴�
 
 ```sh
 nsgo init platformer2d mygame
+```
+
+TSX 앱에는 [NSGo TSX](https://github.com/nsgo-dev/nsgo-tsx)로 NSH처럼 TSX로 앱을 작성하고, 상태를 유지하는 핫 업데이트를 쓰며, Go 앱이 실행하는 서명된 샌드박스 패키지로 배포할 수 있습니다. 템플릿에서 시작하세요:
+
+```sh
+nsgo init -template github.com/nsgo-dev/nsgo-tsx#tsx myapp
 ```
 
 ## 개발
@@ -165,14 +171,12 @@ go tool nsgo test                   # 모든 패키지의 테스트 실행
   <a href="https://t.me/nsgo_dev"><img src="../../docs/assets/telegram-qr.png" alt="Telegram 그룹 @nsgo_dev의 QR 코드" width="200"></a>
 </p>
 
-## 후원
-
-[Depot](https://depot.dev)이 NSGo의 CI를 후원합니다. Depot의 러너가 Linux, macOS, Windows에서 NSGo를 빌드하고 테스트합니다.
+## Star 히스토리
 
 <p align="center">
-  <a href="https://depot.dev"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../website/src/assets/sponsors/depot-dark.svg">
-    <img src="../../website/src/assets/sponsors/depot-light.svg" alt="Depot" height="40">
+  <a href="https://www.starhistory.link/nsgo-dev/nsgo"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=default&theme=blue">
+    <img src="https://www.starhistory.link/nsgo-dev/nsgo.svg?style=light&theme=blue" alt="Star 추이 차트" width="100%">
   </picture></a>
 </p>
 

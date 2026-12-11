@@ -6,6 +6,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/dev"
+	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/restart"
 )
@@ -19,6 +20,11 @@ func appName() string {
 	}
 	return "NSGo"
 }
+
+// restarter starts the program again (restart.Start) through driver.AppRestarter, whose method only an app that restarts links (core.Scope.Restart).
+type restarter struct{}
+
+func (restarter) RestartApp(args []string) error { return restart.Start(args) }
 
 // Options are what nsgo.Run's and nsgo.NewView's options set.
 type Options struct {
@@ -36,11 +42,13 @@ type Options struct {
 	Constraints core.WindowConstraints
 	// Appearance is the appearance the app starts in.
 	Appearance core.Appearance
+	// AuthoredFontSizes uses the app's own font sizes as the baseline instead of scaling text by a platform's TypeScale (nsgo.UseAuthoredFontSizes).
+	AuthoredFontSizes bool
 	// Simulate is the OS a web build runs as: --nsgo-os. Other platforms ignore it.
 	Simulate core.OS
-	// InstanceKey scopes the Windows and Linux instance lock; empty keeps one per app ID.
+	// InstanceKey scopes the desktop single-instance lock; empty keeps one per app ID.
 	InstanceKey string
-	// LaunchFiles replaces the Windows and Linux command-line file scan; nil keeps the default.
+	// LaunchFiles replaces the desktop command-line file scan; nil keeps the default.
 	LaunchFiles func(args []string) []string
 	// HideDock starts the app out of the Dock (macOS).
 	HideDock bool
@@ -55,6 +63,8 @@ type Options struct {
 	// TitleBar and TitleBarHeight open the main window with its title bar so (nsgo.WindowTitleBar).
 	TitleBar       core.TitleBarStyle
 	TitleBarHeight core.Points
+	// NativeInactiveAppearance is the main window's (nsgo.WindowNativeInactiveAppearance).
+	NativeInactiveAppearance bool
 	// Parent is the window NewView's view is made in (Windows).
 	Parent uintptr
 }
@@ -64,6 +74,7 @@ type Options struct {
 // It starts the app again when the app asked to restart (desktop.Restart).
 func Run(root engine.App, app func(*core.Scope), o Options) {
 	restart.Await()
+	driver.AppRestarter = restarter{}
 	stopCrashReports := startCrashReports()
 	launch.apply(&o)
 	resolveSize(&o)
@@ -77,7 +88,7 @@ func Run(root engine.App, app func(*core.Scope), o Options) {
 	if core.Restarting() && !dev.Build {
 		if restart.Looping() {
 			log.Printf("nsgo: not restarting: the app restarted again within %v of its restart", restart.LoopWindow)
-		} else if err := restart.Start(launchArgs); err != nil {
+		} else if err := core.StartAgain(launchArgs); err != nil {
 			log.Printf("nsgo: cannot restart: %v", err)
 		}
 	}

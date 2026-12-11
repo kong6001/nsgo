@@ -133,18 +133,22 @@ var (
 	cbTraySetProperty uintptr
 	cbTrayAcquired    uintptr
 	cbTrayMenuWait    uintptr
+	trayCBOnce        sync.Once
 )
 
-func init() {
-	cbTrayMethod = newCallback(trayMethodCall)
-	cbTrayGetProperty = newCallback(trayGetProperty)
-	cbTraySetProperty = newCallback(traySetProperty)
-	cbTrayAcquired = newCallback(trayNameAcquired)
-	cbTrayMenuWait = newCallback(trayMenuWaitCallback)
-	trayVTable = gDBusInterfaceVTable{MethodCall: cbTrayMethod, GetProperty: cbTrayGetProperty, SetProperty: cbTraySetProperty}
+func ensureTrayCallbacks() {
+	trayCBOnce.Do(func() {
+		cbTrayMethod = newCallback(trayMethodCall)
+		cbTrayGetProperty = newCallback(trayGetProperty)
+		cbTraySetProperty = newCallback(traySetProperty)
+		cbTrayAcquired = newCallback(trayNameAcquired)
+		cbTrayMenuWait = newCallback(trayMenuWaitCallback)
+		trayVTable = gDBusInterfaceVTable{MethodCall: cbTrayMethod, GetProperty: cbTrayGetProperty, SetProperty: cbTraySetProperty}
+	})
 }
 
 func (w *window) applyTray(cfg driver.TrayConfig) {
+	ensureTrayCallbacks()
 	trayBind()
 	tr := w.trays[cfg.ID]
 	if cfg.Removed {
@@ -363,11 +367,18 @@ func trayMethodCall(conn, sender, path, iface, method, params, invocation, data 
 	}
 	switch goString(method) {
 	case "Activate":
-		w.engine.Dispatch(driver.Event{Kind: driver.EventTray, Count: tr.cfg.ID, Index: 0})
+		w.clickTray(tr, 0)
 	case "SecondaryActivate", "ContextMenu":
-		w.engine.Dispatch(driver.Event{Kind: driver.EventTray, Count: tr.cfg.ID, Index: 1})
+		w.clickTray(tr, 1)
 	}
 	returnTray(invocation)
+}
+
+func (w *window) clickTray(tr *linuxTray, index int) {
+	if w.engine == nil || w.closing {
+		return
+	}
+	w.engine.Dispatch(driver.Event{Kind: driver.EventTray, Count: tr.cfg.ID, Index: index})
 }
 
 func trayGetProperty(conn, sender, path, iface, property uintptr, err, data uintptr) uintptr {

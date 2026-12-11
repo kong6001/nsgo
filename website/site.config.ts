@@ -2,10 +2,12 @@
 // the header and footer, the home page and the docs of docs/public/.
 // astro.config.mjs and the share-cards command read this file.
 import { defineSite } from 'nsgo-website/config';
+import { communityCopies } from './src/lib/community-copy';
 import { docGroups } from './src/lib/docs';
 import { gallery } from './src/gallery';
 import { buildHomeSections } from './src/lib/home-sections';
-import { SITE_LANGS } from './src/locales';
+import { latestVersion } from './src/lib/version';
+import { SITE_LANGS, type SiteLang } from './src/locales';
 import { platforms } from './src/platforms';
 import { goApp } from './src/snippets';
 
@@ -13,6 +15,10 @@ const repo = 'https://github.com/nsgo-dev/nsgo';
 
 const { pages, groups } = docGroups();
 const platformCount = platforms.length;
+const version = latestVersion();
+
+const localizedCommunity = <K extends 'title' | 'navLabel' | 'navNote'>(key: K) =>
+  Object.fromEntries(SITE_LANGS.map((lang) => [lang, communityCopies[lang][key]])) as Record<SiteLang, string>;
 
 const benchmarksLabel = {
   en: 'Benchmarks',
@@ -51,26 +57,26 @@ export default defineSite({
     tr: 'NSGo: Go ile bir kez yazın, her platformda yerel çalışsın',
   },
   description: {
-    en: 'NSGo is a cross-platform native UI framework. Write an app once in Go or TSX and run it on iOS and its App Clips, tvOS, watchOS, Android, macOS, Windows, Linux and the web with each platform’s own views, and Go apps, as previews, on HarmonyOS and in WeChat, QQ, Alipay and Douyin mini programs.',
-    zh: 'NSGo 是一个跨平台原生 UI 框架。用 Go 或 TSX 写一次应用，就能以各平台自己的视图运行在 iOS 及其轻 App（App Clip）、tvOS、watchOS、Android、macOS、Windows、Linux、Web 上，Go 应用还能以预览形式运行在鸿蒙上，以及微信、QQ、支付宝和抖音小程序中。',
-    'zh-tw': 'NSGo 是一個跨平台原生 UI 框架。以 Go 或 TSX 撰寫一次應用，即可透過各平台自身的原生視圖執行於 iOS 及其輕 App（App Clip）、tvOS、watchOS、Android、macOS、Windows、Linux 與 Web；Go 應用亦可預覽執行於鴻蒙及微信、QQ、支付寶與抖音小程式。',
-    ja: 'NSGo はクロスプラットフォームのネイティブ UI フレームワークです。Go または TSX で一度書けば、iOS と App Clips、tvOS、watchOS、Android、macOS、Windows、Linux、Web で各プラットフォーム本来のビューで動作し、Go アプリはプレビューとして HarmonyOS や WeChat・QQ・Alipay・Douyin のミニプログラムでも動きます。',
-    ko: 'NSGo는 크로스 플랫폼 네이티브 UI 프레임워크입니다. Go 또는 TSX로 앱을 한 번 작성하면 각 플랫폼의 고유 뷰로 iOS 및 App Clips, tvOS, watchOS, Android, macOS, Windows, Linux, 웹에서 실행되며, Go 앱은 미리보기로 HarmonyOS와 WeChat·QQ·Alipay·Douyin 미니 프로그램에서도 동작합니다.',
-    es: 'NSGo es un framework de UI nativo multiplataforma. Escribe una app una vez en Go o TSX y ejecútala en iOS y sus App Clips, tvOS, watchOS, Android, macOS, Windows, Linux y web con las vistas propias de cada plataforma, además de apps Go en vista previa para HarmonyOS y miniprogramas de WeChat, QQ, Alipay y Douyin.',
-    fr: 'NSGo est un framework d’interface native multiplateforme. Écrivez une app une fois en Go ou TSX et exécutez-la sur iOS et ses App Clips, tvOS, watchOS, Android, macOS, Windows, Linux et le web avec les vues natives de chaque plateforme, ainsi qu’en aperçu pour les apps Go sur HarmonyOS et les mini-programmes WeChat, QQ, Alipay et Douyin.',
-    de: 'NSGo ist ein plattformübergreifendes natives UI-Framework. Schreibe eine App einmal in Go oder TSX und führe sie mit den eigenen Views jeder Plattform auf iOS samt App Clips, tvOS, watchOS, Android, macOS, Windows, Linux und im Web aus – plus Go-Apps als Vorschau für HarmonyOS sowie WeChat-, QQ-, Alipay- und Douyin-Mini-Programme.',
-    pt: 'NSGo é um framework de UI nativa multiplataforma. Escreva um app uma vez em Go ou TSX e rode-o no iOS e App Clips, tvOS, watchOS, Android, macOS, Windows, Linux e web com as views de cada plataforma, além de apps Go em prévia no HarmonyOS e nos miniprogramas WeChat, QQ, Alipay e Douyin.',
-    ru: 'NSGo — кроссплатформенный нативный UI-фреймворк. Напишите приложение один раз на Go или TSX и запускайте его на iOS и App Clips, tvOS, watchOS, Android, macOS, Windows, Linux и в вебе с нативными компонентами каждой платформы, а Go-приложения в режиме предпросмотра — на HarmonyOS и в мини-программах WeChat, QQ, Alipay и Douyin.',
-    it: 'NSGo è un framework UI nativo multipiattaforma. Scrivi un’app una volta in Go o TSX ed eseguila su iOS e App Clips, tvOS, watchOS, Android, macOS, Windows, Linux e web con le viste di ogni piattaforma, oltre alle app Go in anteprima su HarmonyOS e nei mini-programmi WeChat, QQ, Alipay e Douyin.',
-    vi: 'NSGo là framework giao diện gốc đa nền tảng. Viết ứng dụng một lần bằng Go hoặc TSX và chạy trên iOS cùng App Clips, tvOS, watchOS, Android, macOS, Windows, Linux và web bằng thành phần gốc của từng nền tảng, cùng bản xem trước cho ứng dụng Go trên HarmonyOS và mini program WeChat, QQ, Alipay, Douyin.',
-    id: 'NSGo adalah framework UI native lintas platform. Tulis aplikasi sekali dengan Go atau TSX lalu jalankan di iOS beserta App Clips, tvOS, watchOS, Android, macOS, Windows, Linux, dan web menggunakan tampilan asli tiap platform, serta pratinjau aplikasi Go di HarmonyOS dan program mini WeChat, QQ, Alipay, dan Douyin.',
-    tr: 'NSGo çapraz platform yerel bir UI çerçevesidir. Bir uygulamayı Go veya TSX ile bir kez yazın; iOS ve App Clips, tvOS, watchOS, Android, macOS, Windows, Linux ve web’de her platformun kendi görünümleriyle, ayrıca önizleme olarak Go uygulamalarını HarmonyOS ile WeChat, QQ, Alipay ve Douyin mini programlarında çalıştırın.',
+    en: 'NSGo is a cross-platform native UI framework. Write an app once in Go and run it on iOS and its App Clips, tvOS, watchOS, Android, macOS, Windows, Linux and the web with each platform’s own views, and, experimentally, on HarmonyOS, in WeChat, QQ, Alipay and Douyin mini programs and as WeChat and Douyin mini games.',
+    zh: 'NSGo 是一个跨平台原生 UI 框架。用 Go 写一次应用，就能以各平台自己的视图运行在 iOS 及其轻 App（App Clip）、tvOS、watchOS、Android、macOS、Windows、Linux、Web 上，还能试验性地运行在鸿蒙、微信、QQ、支付宝和抖音小程序，以及微信和抖音小游戏中。',
+    'zh-tw': 'NSGo 是一個跨平台原生 UI 框架。以 Go 撰寫一次應用，即可透過各平台自身的原生視圖執行於 iOS 及其輕 App（App Clip）、tvOS、watchOS、Android、macOS、Windows、Linux 與 Web；亦可實驗性地執行於鴻蒙、微信、QQ、支付寶與抖音小程式，以及微信與抖音小遊戲。',
+    ja: 'NSGo はクロスプラットフォームのネイティブ UI フレームワークです。Go で一度書けば、iOS と App Clips、tvOS、watchOS、Android、macOS、Windows、Linux、Web で各プラットフォーム本来のビューで動作し、実験的に HarmonyOS、WeChat・QQ・Alipay・Douyin のミニプログラム、WeChat・Douyin のミニゲームでも動きます。',
+    ko: 'NSGo는 크로스 플랫폼 네이티브 UI 프레임워크입니다. Go로 앱을 한 번 작성하면 각 플랫폼의 고유 뷰로 iOS 및 App Clips, tvOS, watchOS, Android, macOS, Windows, Linux, 웹에서 실행되며, 실험적으로 HarmonyOS, WeChat·QQ·Alipay·Douyin 미니 프로그램, WeChat·Douyin 미니 게임에서도 동작합니다.',
+    es: 'NSGo es un framework de UI nativo multiplataforma. Escribe una app una vez en Go y ejecútala en iOS y sus App Clips, tvOS, watchOS, Android, macOS, Windows, Linux y web con las vistas propias de cada plataforma, y, de forma experimental, en HarmonyOS, en miniprogramas de WeChat, QQ, Alipay y Douyin y como minijuegos de WeChat y Douyin.',
+    fr: 'NSGo est un framework d’interface native multiplateforme. Écrivez une app une fois en Go et exécutez-la sur iOS et ses App Clips, tvOS, watchOS, Android, macOS, Windows, Linux et le web avec les vues natives de chaque plateforme, et, à titre expérimental, sur HarmonyOS, dans les mini-programmes WeChat, QQ, Alipay et Douyin et en mini-jeux WeChat et Douyin.',
+    de: 'NSGo ist ein plattformübergreifendes natives UI-Framework. Schreibe eine App einmal in Go und führe sie mit den eigenen Views jeder Plattform auf iOS samt App Clips, tvOS, watchOS, Android, macOS, Windows, Linux und im Web aus – und experimentell auf HarmonyOS, in WeChat-, QQ-, Alipay- und Douyin-Mini-Programmen und als WeChat- und Douyin-Mini-Spiele.',
+    pt: 'NSGo é um framework de UI nativa multiplataforma. Escreva um app uma vez em Go e rode-o no iOS e App Clips, tvOS, watchOS, Android, macOS, Windows, Linux e web com as views de cada plataforma, e, experimentalmente, no HarmonyOS, nos miniprogramas WeChat, QQ, Alipay e Douyin e como minijogos WeChat e Douyin.',
+    ru: 'NSGo — кроссплатформенный нативный UI-фреймворк. Напишите приложение один раз на Go и запускайте его на iOS и App Clips, tvOS, watchOS, Android, macOS, Windows, Linux и в вебе с нативными компонентами каждой платформы, а экспериментально — на HarmonyOS, в мини-программах WeChat, QQ, Alipay и Douyin и как мини-игры WeChat и Douyin.',
+    it: 'NSGo è un framework UI nativo multipiattaforma. Scrivi un’app una volta in Go ed eseguila su iOS e App Clips, tvOS, watchOS, Android, macOS, Windows, Linux e web con le viste di ogni piattaforma, e, in via sperimentale, su HarmonyOS, nei mini-programmi WeChat, QQ, Alipay e Douyin e come mini-giochi WeChat e Douyin.',
+    vi: 'NSGo là framework giao diện gốc đa nền tảng. Viết ứng dụng một lần bằng Go và chạy trên iOS cùng App Clips, tvOS, watchOS, Android, macOS, Windows, Linux và web bằng thành phần gốc của từng nền tảng, cùng ở mức thử nghiệm trên HarmonyOS, mini program WeChat, QQ, Alipay, Douyin và mini game WeChat, Douyin.',
+    id: 'NSGo adalah framework UI native lintas platform. Tulis aplikasi sekali dengan Go lalu jalankan di iOS beserta App Clips, tvOS, watchOS, Android, macOS, Windows, Linux, dan web menggunakan tampilan asli tiap platform, serta secara eksperimental di HarmonyOS, program mini WeChat, QQ, Alipay, dan Douyin, dan game mini WeChat dan Douyin.',
+    tr: 'NSGo çapraz platform yerel bir UI çerçevesidir. Bir uygulamayı Go ile bir kez yazın; iOS ve App Clips, tvOS, watchOS, Android, macOS, Windows, Linux ve web’de her platformun kendi görünümleriyle, ayrıca deneysel olarak HarmonyOS’ta, WeChat, QQ, Alipay ve Douyin mini programlarında ve WeChat ile Douyin mini oyunları olarak çalıştırın.',
   },
   logo: './src/assets/logo.svg',
   favicon: '/icon.png',
   appleTouchIcon: '/apple-touch-icon.png',
   repo,
-  changelog: `${repo}/releases`,
+  changelog: 'community/?category=release',
   share: {
     // Allow two-line localized headlines to fit cleanly without clipping the gradient span in 1200x630 share cards.
     css: `
@@ -110,6 +116,12 @@ export default defineSite({
     'sponsors',
   ],
   community: [
+    {
+      label: localizedCommunity('navLabel'),
+      note: localizedCommunity('navNote'),
+      href: 'community/',
+      icon: 'open-book',
+    },
     {
       label: {
         en: 'Telegram group',
@@ -208,51 +220,7 @@ export default defineSite({
         },
       },
     ],
-    tiers: [
-      {
-        title: {
-          en: 'In-kind sponsors',
-          zh: '服务赞助商',
-          'zh-tw': '服務贊助商',
-          ja: 'インカインドスポンサー',
-          ko: '인프라 스폰서',
-          es: 'Patrocinadores de servicios',
-          fr: 'Sponsors de services',
-          de: 'Sachsponsoren',
-          pt: 'Patrocinadores de infraestrutura',
-          ru: 'Инфраструктурные спонсоры',
-          it: 'Sponsor di servizi',
-          vi: 'Nhà tài trợ hạ tầng',
-          id: 'Sponsor layanan',
-          tr: 'Ayni sponsorlar',
-        },
-        layout: 'service',
-        sponsors: [
-          {
-            name: 'Depot',
-            href: 'https://depot.dev',
-            image: './src/assets/sponsors/depot-light.svg',
-            imageDark: './src/assets/sponsors/depot-dark.svg',
-            text: {
-              en: 'Build machines for CI',
-              zh: '为 CI 提供构建机器',
-              'zh-tw': '為 CI 提供建置機器',
-              ja: 'CI 向けビルドマシンを提供',
-              ko: 'CI용 빌드 머신 제공',
-              es: 'Máquinas de compilación para CI',
-              fr: 'Machines de build pour la CI',
-              de: 'Build-Maschinen für CI',
-              pt: 'Máquinas de build para CI',
-              ru: 'Сборочные машины для CI',
-              it: 'Macchine di build per la CI',
-              vi: 'Máy chủ build cho CI',
-              id: 'Mesin build untuk CI',
-              tr: 'CI için derleme makineleri',
-            },
-          },
-        ],
-      },
-    ],
+    tiers: [],
   },
   footer: {
     copyright: '© 2026 NSGO',
@@ -278,6 +246,7 @@ export default defineSite({
         href: 'docs/',
       },
       { label: benchmarksLabel, href: 'benchmarks/' },
+      { label: localizedCommunity('title'), href: 'community/' },
       {
         label: {
           en: 'Changelog',
@@ -295,7 +264,7 @@ export default defineSite({
           id: 'Perubahan',
           tr: 'Değişiklikler',
         },
-        href: `${repo}/releases`,
+        href: 'community/?category=release',
       },
       { label: 'GitHub', href: repo },
     ],
@@ -307,20 +276,20 @@ export default defineSite({
   starlight: { routeMiddleware: ['nsgo-website/share', './src/seo.ts'] },
   home: {
     status: {
-      en: 'Open source · Early preview',
-      zh: '开源 · 早期预览',
-      'zh-tw': '開源 · 早期預覽',
-      ja: 'オープンソース · 早期プレビュー',
-      ko: '오픈소스 · 초기 프리뷰',
-      es: 'Código abierto · Vista previa inicial',
-      fr: 'Open source · Aperçu initial',
-      de: 'Open Source · Frühe Vorschau',
-      pt: 'Código aberto · Prévia inicial',
-      ru: 'Открытый код · Ранний предпросмотр',
-      it: 'Open source · Anteprima iniziale',
-      vi: 'Mã nguồn mở · Bản xem trước sớm',
-      id: 'Sumber terbuka · Pratinjau awal',
-      tr: 'Açık kaynak · Erken önizleme',
+      en: `${version} · Open source`,
+      zh: `${version} · 开源`,
+      'zh-tw': `${version} · 開源`,
+      ja: `${version} · オープンソース`,
+      ko: `${version} · 오픈소스`,
+      es: `${version} · Código abierto`,
+      fr: `${version} · Open source`,
+      de: `${version} · Open Source`,
+      pt: `${version} · Código aberto`,
+      ru: `${version} · Открытый код`,
+      it: `${version} · Open source`,
+      vi: `${version} · Mã nguồn mở`,
+      id: `${version} · Sumber terbuka`,
+      tr: `${version} · Açık kaynak`,
     },
     headline: {
       en: ['Write it once in Go.', 'Native on every platform.'],

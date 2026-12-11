@@ -433,6 +433,14 @@ func colorToColorRef(c driver.Color) uint32 {
 	return r | g<<8 | b<<16
 }
 
+// textColorPaints reports whether RichEdit should draw this text.
+// COLORREF has no alpha, and core.Transparent is 0x00000100 so it stays a
+// set color: handing it to TxDrawD2D paints nearly black over the segments
+// a time field and an OTP field draw themselves.
+func textColorPaints(c driver.Color) bool {
+	return c&0xff != 0
+}
+
 // dipsToTwips converts DIPs (1/96 inch) to twips (1/1440 inch). 1440 / 96 = 15 twips per DIP.
 func dipsToTwips(d float64) int32 {
 	return int32(math.Round(d * 15))
@@ -452,6 +460,38 @@ func richEditSingleLineYOffset(boxHeight, lineHeight float32) float32 {
 		return 0
 	}
 	return (boxHeight - lineHeight) / 2
+}
+
+// richEditYOffset returns the vertical offset in DIPs applied when drawing and
+// hit-testing RichEdit so its first line's baseline matches core.Text
+// (multiline) or the centered DirectWrite line box (single-line). RichEdit's
+// exact line spacing (rule 4) places glyphs at the top of the line without
+// half-leading, and some font families also get a positive top inset (line0Top)
+// on line 0 inside msftedit.dll (#3261).
+func richEditYOffset(multiline bool, boxHeight, lineHeight, fontHeight, line0Top float32) float32 {
+	var halfLeading float32
+	if lineHeight > 0 && fontHeight > 0 {
+		halfLeading = (lineHeight - fontHeight) / 2
+	}
+	var center float32
+	if !multiline {
+		lh := lineHeight
+		if lh <= 0 {
+			lh = fontHeight
+		}
+		center = richEditSingleLineYOffset(boxHeight, lh)
+	}
+	return center + halfLeading - line0Top
+}
+
+// richEditClientHeight returns the virtual client height in DIPs needed so
+// RichEdit does not clip the bottom of its first line when a negative yOffset
+// shifts the control upward into the content box.
+func richEditClientHeight(boxHeight, yOffset float32) float32 {
+	if yOffset < 0 {
+		return boxHeight - yOffset
+	}
+	return boxHeight
 }
 
 // richEditMasked reports whether cfg masks text with password bullets. Multiline fields ignore Masked, matching the other NSGo backends.
@@ -752,4 +792,26 @@ func (s *richEditScrollState) setPos(bar, pos int32) {
 // one scrolls the caret back into view, undoing the user's scrolling (#2661).
 func imeFollowsCaret(richEdit, composing bool) bool {
 	return !richEdit || composing
+}
+
+// imeContextTracker tracks whether the host HWND currently has an associated
+// IME input context. Calling ImmAssociateContextEx unconditionally on every
+// focus switch between windowless RichEdit controls overwrites TSF focus on
+// Windows 10 (CUAS re-associates the HWND's default ITfDocumentMgr) without
+// sending WM_IME_SETCONTEXT, leaving the newly focused RichEdit without active
+// IME/TSF focus (#3411).
+type imeContextTracker struct {
+	synced  bool
+	enabled bool
+}
+
+// sync updates the tracked IME association state and reports whether the host
+// must call ImmAssociateContextEx to transition to want.
+func (t *imeContextTracker) sync(want bool) bool {
+	if t.synced && t.enabled == want {
+		return false
+	}
+	t.synced = true
+	t.enabled = want
+	return true
 }

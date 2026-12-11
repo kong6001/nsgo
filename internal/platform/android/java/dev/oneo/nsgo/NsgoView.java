@@ -1,5 +1,6 @@
 package dev.oneo.nsgo;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -80,6 +81,7 @@ import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.CaptioningManager;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 import android.view.animation.PathInterpolator;
@@ -155,9 +157,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private final NsgoView primary;
     // The first view owns the engine's sounds and players, including its overlays'.
     private Audio audio;
+    // The first view owns the app's MediaSession for Now Playing.
+    private NowPlaying nowPlaying;
     /** The surface this view shows, 0 for the first view's, else an overlay's (driver.SurfaceOverlay). */
     private final int surface;
-    final CanvasImages<CanvasNode.Picture> canvasImages = new CanvasImages<>(this::requestCanvasImage, p -> p.bitmap.recycle(), ui::post);
+    final CanvasImages<CanvasNode.Picture> canvasImages = new CanvasImages<>(this::requestCanvasImage, CanvasNode.Picture::dispose, ui::post);
     /** The first view's overlays over other apps, null on an overlay's view. */
     private final Overlays overlays;
     /** Canvas decodes can be removed from the queue when their cache entry is evicted. */
@@ -221,6 +225,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     };
     private final int[] location = new int[2];
     private NsgoEngine engine;
+
+    /** The engine this view shows, for TestAgent. */
+    NsgoEngine engine() {
+        return engine;
+    }
+
     private final Set<Integer> displayHolds = new HashSet<>();
     private LocalSocket hostSocket;
     private volatile boolean hostStopped;
@@ -241,6 +251,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private boolean attached;
     private boolean attachmentWanted = true;
     private boolean backgroundVideoPlayback;
+    private boolean backgroundAudioPlayback;
     private final ViewAttachment attachment = new ViewAttachment();
     private boolean clearingNativeTree;
     /** Whether a service or overlay keeps the app running off screen after its activity ends, and whether the app quit, which keeps nothing. */
@@ -257,6 +268,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     // The environment, on the UI thread: the insets in pixels and what was last sent.
     private final AccessibilityManager accessibility;
+    private final CaptioningManager captioning;
     private final UiModeManager uiMode;
     private final PowerManager power;
     private final BroadcastReceiver powerMode = new BroadcastReceiver() {
@@ -269,6 +281,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private Object thermalListener;
     private final HapticPatterns hapticPatterns;
     private final AccessibilityManager.TouchExplorationStateChangeListener screenReader = on -> environment();
+    private final AccessibilityManager.AccessibilityStateChangeListener accessibilityState = on -> environment();
+    private final CaptioningManager.CaptioningChangeListener captioningListener = new CaptioningManager.CaptioningChangeListener() {
+        @Override
+        public void onEnabledChanged(boolean enabled) {
+            environment();
+        }
+    };
     /** The UiModeManager.ContrastChangeListener on API 34 and later: an Object, so older Androids, which have no such class, never resolve it. */
     private Object contrast;
     private final ContentObserver motion = new ContentObserver(ui) {
@@ -335,7 +354,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         @Override public int target() {
             if ((focusKeyUse() & Protocol.KEY_USE_TEXT) != 0) return -1;
             Node node = byView.get(findFocus());
-            return node != null && node.has(Protocol.EVENT_KEY) ? node.id : 0;
+            return node != null && node.has(Protocol.EVENT_KEY_DOWN) ? node.id : 0;
         }
         @Override public boolean heldKeys() { return reportHeldKeys; }
         @Override public void send(int request, int target, HardwareKeys.Event event) {
@@ -463,6 +482,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     // The input accessory bar: the input with focus, and the accessory
     // node shown above the keyboard.
     private Node focusedInput, accessoryShown;
+    // Deferred ITEM_FOCUS waiting for pending layout so enclosing ScrollViews
+    // bring the view's new frame into view rather than its stale pre-layout rect.
+    private View pendingFocusView;
+    private ViewTreeObserver.OnGlobalLayoutListener pendingFocusListener;
 
     /** The channel to the embedding app, and its settings over the system's: the first view's. */
     private final Host host;
@@ -545,6 +568,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         density = context.getResources().getDisplayMetrics().density;
         ime = context.getSystemService(InputMethodManager.class);
         accessibility = context.getSystemService(AccessibilityManager.class);
+        captioning = context.getSystemService(CaptioningManager.class);
         uiMode = context.getSystemService(UiModeManager.class);
         power = context.getSystemService(PowerManager.class);
         hapticPatterns = new HapticPatterns(context);
@@ -637,13 +661,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         }
     }
 
-    /** Releases the render nodes n's views keep for backdrop filters. */
+    /** Releases the backdrop state n's views keep. */
     private void releaseBackdrops(Node n) {
         Backdrop.release(backdropStateOf(n.view));
         if (n.children != null && n.children != n.view) Backdrop.release(backdropStateOf(n.children));
     }
 
-    /** Releases every render node kept for backdrop filters, as the view lets its tree go. */
+    /** Releases all backdrop state, as the view lets its tree go. */
     private void releaseAllBackdrops() {
         backdropNodes.clear();
         backdropAncestors.clear();
@@ -726,13 +750,21 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (displayManager != null) displayManager.registerDisplayListener(displayListener, ui);
         // Embedded hosts may already have a focused sibling; keep it there.
         if (getRootView().findFocus() == null) requestFocus();
-        accessibility.addTouchExplorationStateChangeListener(screenReader);
+        if (accessibility != null) {
+            accessibility.addTouchExplorationStateChangeListener(screenReader);
+            accessibility.addAccessibilityStateChangeListener(accessibilityState);
+        }
+        if (captioning != null) captioning.addCaptioningChangeListener(captioningListener);
         listenPower();
         if (Build.VERSION.SDK_INT >= 34 && uiMode != null && contrast == null) listenContrast();
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, motion);
         getContext().getContentResolver().registerContentObserver(
                 Settings.System.getUriFor(Settings.System.TIME_12_24), false, motion);
+        getContext().getContentResolver().registerContentObserver(
+                Settings.System.getUriFor("master_mono"), false, motion);
+        getContext().getContentResolver().registerContentObserver(
+                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, motion);
         if (primary != null) return;
         // Back goes to the app only while it can answer, so not on a detached view or an ended engine.
         boolean answers = attached || engine == null || engine.canStart();
@@ -790,13 +822,17 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     public void onVisibilityAggregated(boolean visible) {
         super.onVisibilityAggregated(visible);
         if (!visible) {
-            pauseAudio();
+            if (!audioInBackground()) pauseAudio();
             pauseHiddenVideos();
+        } else {
+            environment();
+            Audio shared = (primary == null ? this : primary).audio;
+            if (shared != null) shared.refreshOtherAudio();
         }
     }
 
     /**
-     * Allows core.Video players to keep playing when this view is hidden. A host-owned engine also keeps this view's native tree mounted when it leaves its Android window, so playback, callbacks and updates continue on the same view. Audio players and sounds still pause while the view is hidden or out of its window.
+     * Allows core.Video players to keep playing when this view is hidden. A host-owned engine also keeps this view's native tree mounted when it leaves its Android window, so playback, callbacks and updates continue on the same view. This does not change the visibility policy of audio.Player.
      *
      * The host owns the mediaPlayback foreground service and retains the view and engine. The view keeps its Activity as its context, so the host calls detachFromEngine or engine.destroy from that Activity's onDestroy. Explicit detachFromEngine (or stop) still releases the tree. Turning this off also releases the tree if the host-owned view is outside its window; call attachToEngine again when putting the view back. Defaults to false. Call on the UI thread.
      */
@@ -805,8 +841,25 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         backgroundVideoPlayback = enabled;
         if (!enabled && !isVisibleInWindow()) {
             pauseHiddenVideos();
-            if (primary == null && !ownsEngine && attached && !isAttachedToWindow()) detachFromEngine();
+            detachHiddenHost();
         }
+    }
+
+    /**
+     * Allows long audio players (audio.Player) to start and continue playing while this view is hidden or out of its window. The embedding host must retain the engine and view in its own media playback foreground service and call this on the UI thread. Defaults to false. Explicit detachFromEngine still pauses the players, and destroying the engine releases them.
+     */
+    public void setBackgroundAudioPlaybackEnabled(boolean enabled) {
+        if (backgroundAudioPlayback == enabled) return;
+        backgroundAudioPlayback = enabled;
+        if (!enabled && !isVisibleInWindow()) {
+            if (!audioInBackground()) pauseAudio();
+            detachHiddenHost();
+        }
+    }
+
+    private void detachHiddenHost() {
+        if (primary == null && !ownsEngine && attached && !isAttachedToWindow()
+                && !backgroundAudioPlayback && !backgroundVideoPlayback) detachFromEngine();
     }
 
     private final VideoPictureInPicture videoPictureInPicture = new VideoPictureInPicture(this);
@@ -841,10 +894,15 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (shared != null) shared.pauseSurface(surface);
     }
 
+    /** Whether this view's audio players keep playing, and may start, while it is hidden or out of its window: the host allowed it, or the app publishes Now Playing through the runtime's mediaPlayback service. */
+    private boolean audioInBackground() {
+        return backgroundAudioPlayback || MediaPlaybackService.publishes((primary == null ? this : primary).engine);
+    }
+
     @Override
     protected void onDetachedFromWindow() {
         hardwareKeys.cancel();
-        pauseAudio();
+        if (!audioInBackground()) pauseAudio();
         hapticPatterns.stop();
         getViewTreeObserver().removeOnPreDrawListener(drawEffects);
         for (ShaderEffect effect : effects) effect.detach();
@@ -857,7 +915,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         releaseEnvironment();
         // An app waiting for the folds starts as the view leaves its window, as it would have without them.
         releaseStart();
-        accessibility.removeTouchExplorationStateChangeListener(screenReader);
+        if (accessibility != null) {
+            accessibility.removeTouchExplorationStateChangeListener(screenReader);
+            accessibility.removeAccessibilityStateChangeListener(accessibilityState);
+        }
+        if (captioning != null) captioning.removeCaptioningChangeListener(captioningListener);
         stopPower();
         if (contrast != null) stopContrast();
         getContext().getContentResolver().unregisterContentObserver(motion);
@@ -874,8 +936,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         foldsPending = false;
         removeCallbacks(hoverRefresh);
         hoverRefreshPending = false;
+        cancelPendingFocus();
         mouse.reset();
-        if (!ownsEngine && primary == null && !backgroundVideoPlayback) detachFromEngine();
+        detachHiddenHost();
         super.onDetachedFromWindow();
     }
 
@@ -898,15 +961,20 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     }
 
     /**
-     * Releases this view's native children and returns back to the system while its Go graph and process commands continue; the engine keeps answering text requests. Reattaching the same view reconstructs its current graph; queued view deltas from the old attachment are dropped. The engine still retains the view and its context until the process ends. A host-owned view detaches itself as it leaves its window unless background video playback is enabled.
+     * Releases this view's native children and returns back to the system while its Go graph and process commands continue; the engine keeps answering text requests. Reattaching the same view reconstructs its current graph; queued view deltas from the old attachment are dropped. The engine still retains the view and its context until the process ends. A host-owned view detaches itself as it leaves its window unless background audio or video playback is enabled.
      */
     public void detachFromEngine() {
+        detach(false);
+    }
+
+    /** Detaches from the engine, pausing audio unless keepAudio. */
+    private void detach(boolean keepAudio) {
         attachmentWanted = false;
         if (!attached) return;
         attached = false;
         attachment.detach();
         updateGestureRects();
-        pauseAudio();
+        if (!keepAudio) pauseAudio();
         unregisterBack();
         write(Protocol.SURFACE, java.nio.ByteBuffer.allocate(13).putInt(surface)
                 .put((byte) Protocol.SURFACE_DETACH).putLong(0).array());
@@ -1144,6 +1212,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!host.params.isEmpty()) builder.environment().put("NSGO_HOST_PARAMS", host.params);
         String installer = installer();
         if (installer != null) builder.environment().put("NSGO_INSTALLER", installer);
+        String installChannel = InstallChannel.read(getContext());
+        if (installChannel != null) builder.environment().put("NSGO_INSTALL_CHANNEL", installChannel);
         prepareAgent(builder);
         // Pass the Java host's launch time before Go can enter main.
         long start = android.os.Process.getStartElapsedRealtime();
@@ -1161,11 +1231,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     }
 
     /**
-     * Keeps a standalone engine running after its activity ends while an overlay, background location stream or recording is active. The view detaches until the next activity takes it back or the last keeper ends.
+     * Keeps a standalone engine running after its activity ends while an overlay, background location stream, recording or media playback is active. The view detaches until the next activity takes it back or the last keeper ends.
      */
     boolean keepOffScreen() {
         if (!ownsEngine || quit || engine == null || !engine.isAlive() || !keeps()) return false;
-        detachFromEngine();
+        // Audio published through the mediaPlayback service plays on without an activity.
+        detach(MediaPlaybackService.publishes(engine));
         keptOffScreen = true;
         return true;
     }
@@ -1173,7 +1244,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     /** Whether an overlay or a foreground service keeps the app's process running without an activity. */
     private boolean keeps() {
         return (overlays != null && overlays.any()) || (sensors != null && sensors.hasBackground())
-                || RecordingService.active(engine) || DataSyncService.active(engine);
+                || RecordingService.active(engine) || DataSyncService.active(engine)
+                || MediaPlaybackService.publishes(engine);
     }
 
     /** Whether keepOffScreen kept the app's process, which still runs. */
@@ -1215,6 +1287,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         ui.post(this::keeperEnded);
     }
 
+    @Override
+    public void onMediaPlaybackEnded() {
+        ui.post(this::keeperEnded);
+    }
+
     /**
      * Ends the app's process and destroys its native components. On a view showing a host-owned engine it only detaches the view, as NsgoEngine.destroy ends that engine.
      */
@@ -1233,6 +1310,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
      */
     private void release() {
         if (audio != null) { audio.close(); audio = null; }
+        if (nowPlaying != null) { nowPlaying.release(); nowPlaying = null; }
         AuthSession.dispose(this);
         hardwareKeys.cancel();
         measuring = false;
@@ -1601,6 +1679,37 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             case Protocol.EXT_AUDIO_OUTPUT:
                 audioOutputs.message(message);
                 break;
+            case Protocol.EXT_NOW_PLAYING: {
+                byte[] copy = Arrays.copyOfRange(payload, 1, payload.length);
+                ui.post(() -> {
+                    if (hostStopped) return;
+                    if (nowPlaying == null) nowPlaying = new NowPlaying(getContext(), engine, ui, decoder, this::write);
+                    nowPlaying.handle(copy);
+                });
+                break;
+            }
+            case Protocol.EXT_AGE_SIGNALS:
+                AgeSignals.handle(getContext(), Arrays.copyOfRange(payload, 1, payload.length), report -> write(Protocol.AGE_SIGNALS_REPLY, report));
+                break;
+            case Protocol.EXT_ATTEST:
+                // The command's JSON follows the kind byte.
+                Attestation.handle(getContext(), Arrays.copyOfRange(payload, 1, payload.length), report -> write(Protocol.ATTEST_REPORT, report));
+                break;
+            case Protocol.EXT_TRIM_MEMORY:
+                ui.post(() -> {
+                    if (hostStopped) return;
+                    canvasImages.trim();
+                });
+                break;
+            case Protocol.EXT_AUDIO_OBSERVE: {
+                int from = message.readInt();
+                ui.post(() -> {
+                    if (hostStopped) return;
+                    if (audio == null) audio = new Audio(getContext(), this::write);
+                    audio.observe(from);
+                });
+                break;
+            }
             default:
                 Log.w(TAG, "unknown extended message " + kind);
         }
@@ -1762,12 +1871,89 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             Protocol.writeString(d, first.openedURL);
             // The third capability byte's bits are all taken: a fourth ends the environment, where readEnvironment reads it only if a runtime wrote it. Its bits: Protocol.CAP_EXTENDED_SENSORS, Protocol.CAP_AUTH_SESSION, Protocol.CAP_VIDEO_PIP, Protocol.CAP_CAPTURE, Protocol.CAP_FOLDER_HANDLES, Protocol.CAP_FOLDER_PERSIST, Protocol.CAP_FETCH_NO_REDIRECT and Protocol.CAP_DATA_SYNC.
             d.writeByte(Protocol.CAP_EXTENDED_SENSORS | Protocol.CAP_AUTH_SESSION | Protocol.CAP_VIDEO_PIP | Protocol.CAP_CAPTURE | Protocol.CAP_FOLDER_HANDLES | Protocol.CAP_FOLDER_PERSIST | Protocol.CAP_FETCH_NO_REDIRECT | Protocol.CAP_DATA_SYNC);
+            // The fourth's bits are all taken too: a fifth ends the environment. Its bits: Protocol.CAP_WEB_SNAPSHOT, Protocol.CAP_WEB_SUBRESOURCES, Protocol.CAP_NOW_PLAYING, Protocol.CAP_AGE_SIGNALS, Protocol.CAP_ATTEST, Protocol.CAP_TRIM_MEMORY, Protocol.CAP_HARDWARE_KEYBOARD and Protocol.CAP_AUDIO_EVENTS.
+            d.writeByte(Protocol.CAP_WEB_SNAPSHOT | Protocol.CAP_WEB_SUBRESOURCES | Protocol.CAP_NOW_PLAYING | Protocol.CAP_TRIM_MEMORY | Protocol.CAP_AUDIO_EVENTS
+                    | (AgeSignals.isSdkPresent() ? Protocol.CAP_AGE_SIGNALS : 0)
+                    | (Attestation.isAvailable(getContext()) ? Protocol.CAP_ATTEST : 0)
+                    | (hasHardwareKeyboard(config) ? Protocol.CAP_HARDWARE_KEYBOARD : 0));
+            // Current interface orientation (one bit of Protocol.ORIENTATION_*, or 0 on TV / without a display).
+            d.writeByte(interfaceOrientation(config, idiom));
+            // System accessibility preferences beyond the first byte: closed captions, mono audio and Switch Access.
+            boolean captions = captioning != null && captioning.isEnabled();
+            boolean monoAudio = Settings.System.getInt(getContext().getContentResolver(), "master_mono", 0) != 0;
+            boolean switchControl = switchControlEnabled();
+            d.writeByte((captions ? Protocol.A11Y_CAPTIONS : 0)
+                    | (monoAudio ? Protocol.A11Y_MONO_AUDIO : 0)
+                    | (switchControl ? Protocol.A11Y_SWITCH_CONTROL : 0));
+            // Optional trailing audio state byte: whether another app's music is active (AudioManager.isMusicActive).
+            d.writeByte(Audio.otherAudioPlaying(getContext()) ? 1 : 0);
+            // The fifth capability byte's bits are all taken: a sixth follows the trailing audio state byte. Its bits: Protocol.CAP_COMPRESSED_ETC2, Protocol.CAP_COMPRESSED_ASTC, Protocol.CAP_WIDE_COLOR and Protocol.CAP_SCROLL_TARGET.
+            boolean wideColor = Build.VERSION.SDK_INT >= 26 && config.isScreenWideColorGamut();
+            d.writeByte((GpuView.available(getContext()) ? Protocol.CAP_COMPRESSED_ETC2 : 0)
+                    | (CompressedCanvasBlitter.supportsASTC(getContext()) ? Protocol.CAP_COMPRESSED_ASTC : 0)
+                    | (wideColor ? Protocol.CAP_WIDE_COLOR : 0)
+                    | Protocol.CAP_SCROLL_TARGET);
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
         }
         return bytes.toByteArray();
     }
 
+    /** Reports the surface's interface orientation using UIKit's UIInterfaceOrientation convention, or 0 on TV / without a display. */
+    private int interfaceOrientation(Configuration config, int idiom) {
+        if (idiom == Protocol.IDIOM_TV) return 0;
+        Display display = getDisplay();
+        if (display == null) {
+            Activity a = activity();
+            if (a != null && a.getWindowManager() != null) {
+                display = a.getWindowManager().getDefaultDisplay();
+            }
+        }
+        if (display == null) return 0;
+        boolean portrait;
+        if (config.orientation == Configuration.ORIENTATION_PORTRAIT) {
+            portrait = true;
+        } else if (config.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            portrait = false;
+        } else {
+            android.graphics.Point size = new android.graphics.Point();
+            display.getRealSize(size);
+            portrait = size.y >= size.x;
+        }
+        return Protocol.interfaceOrientation(display.getRotation(), portrait);
+    }
+
+    /** Reports whether a Switch Access or Universal Switch accessibility service is currently enabled. */
+    private boolean switchControlEnabled() {
+        if (accessibility == null) return false;
+        java.util.List<AccessibilityServiceInfo> services =
+                accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+        if (services == null) return false;
+        for (AccessibilityServiceInfo info : services) {
+            if (info == null) continue;
+            if (isSwitchAccessServiceId(info.getId())) return true;
+            if (info.getResolveInfo() != null && info.getResolveInfo().serviceInfo != null) {
+                if (isSwitchAccessServiceId(info.getResolveInfo().serviceInfo.packageName)
+                        || isSwitchAccessServiceId(info.getResolveInfo().serviceInfo.name)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean isSwitchAccessServiceId(String id) {
+        if (id == null || id.isEmpty()) return false;
+        String lower = id.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("switchaccess") || lower.contains("universalswitch");
+    }
+
+    /** Whether config reports an attached, unhidden physical QWERTY keyboard. */
+    static boolean hasHardwareKeyboard(Configuration config) {
+        return config != null
+                && config.keyboard == Configuration.KEYBOARD_QWERTY
+                && config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+    }
 
     private void listenPower() {
         if (power == null) return;
@@ -2310,16 +2496,22 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!canvasImages.wants(key, generation) || canvasDecodes.containsKey(generation)) return;
         FutureTask<Void> task = new FutureTask<>(() -> {
             if (!canvasImages.wants(key, generation)) return null;
-            android.graphics.Bitmap bitmap = null;
+            CanvasNode.Picture picture = null;
             try {
-                if (data.length != 0) bitmap = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+                if (CompressedCanvasBlitter.isEnvelope(data)) {
+                    CompressedCanvasBlitter.Texture tex = CompressedCanvasBlitter.upload(data);
+                    if (tex != null) picture = new CanvasNode.Picture(tex, scale);
+                } else if (data.length != 0) {
+                    android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+                    if (bitmap != null) picture = new CanvasNode.Picture(bitmap, scale);
+                }
             } catch (RuntimeException | OutOfMemoryError e) {
                 Log.w(TAG, "canvas: image " + key + ": " + e);
             }
-            CanvasNode.Picture picture = bitmap == null ? null : new CanvasNode.Picture(bitmap, scale);
+            final CanvasNode.Picture ready = picture;
             ui.post(() -> {
                 canvasDecodes.remove(generation);
-                if (canvasImages.complete(key, generation, picture)) redrawCanvases();
+                if (canvasImages.complete(key, generation, ready)) redrawCanvases();
             });
             return null;
         });
@@ -2398,19 +2590,23 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     private void capture(int count, View target) {
         Activity activity = activity();
-        SurfaceCapture.take(primary == null && activity != null ? activity.getWindow() : null, this, target, (png, error) -> {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            DataOutputStream out = new DataOutputStream(bytes);
-            try {
-                out.writeInt(surface);
-                out.writeInt(count);
-                Protocol.writeString(out, error);
-                if (png != null) out.write(png);
-                write(Protocol.CAPTURE_REPLY, bytes.toByteArray());
-            } catch (IOException impossible) {
-                throw new AssertionError(impossible);
-            }
-        });
+        SurfaceCapture.take(primary == null && activity != null ? activity.getWindow() : null, this, target,
+                (png, error) -> captureReply(count, png, error));
+    }
+
+    /** Answers ITEM_CAPTURE or WEB_SNAPSHOT count with png, or error when it is not "". */
+    private void captureReply(int count, byte[] png, String error) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        try {
+            out.writeInt(surface);
+            out.writeInt(count);
+            Protocol.writeString(out, error);
+            if (png != null) out.write(png);
+            write(Protocol.CAPTURE_REPLY, bytes.toByteArray());
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
     }
 
     void write(int kind, byte[] payload) {
@@ -3293,7 +3489,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     /**
      * The selection area a touch at x, y goes to: the outermost area around
      * the view hit, or the selectable text hit, unless a field, a page, a
-     * native view, a pressable view or one that follows pans keeps it.
+     * native view, a pressable control or one that follows pans keeps it.
      */
     private View areaAt(float x, float y) {
         if (rootView == null) return null;
@@ -3329,8 +3525,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 continue;
             }
             if (n == null) continue;
-            boolean keeps = n.embedded != null || n.has(Protocol.EVENT_PRESS) || n.has(Protocol.EVENT_LONG_PRESS)
-                    || n.has(Protocol.EVENT_PRESS_DOWN) || n.has(Protocol.EVENT_PAN);
+            // A link gives the entire TextNode a press handler. A tap still
+            // reaches it, while selectTouch cancels it once selection starts.
+            boolean textCanSelect = u instanceof TextNode text && text.selectable != Protocol.SELECTABLE_OFF;
+            boolean keeps = n.embedded != null || n.has(Protocol.EVENT_LONG_PRESS) || n.has(Protocol.EVENT_PRESS_DOWN)
+                    || n.has(Protocol.EVENT_PAN) || (!textCanSelect && n.has(Protocol.EVENT_PRESS));
             if (keeps) {
                 if (area == null) taken = true;
             } else if (n.selectionArea) {
@@ -3602,6 +3801,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             mounted = true;
             notificationPressed(pressedEarly);
             pressedEarly = null;
+            Notifications.listen(getContext(), this);
             for (String link : linksEarly) openLink(link);
             linksEarly.clear();
             for (String share : sharesEarly) receiveShare(share);
@@ -3854,10 +4054,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 break;
             }
             case Protocol.ITEM_REMOVE:
+                if (pendingFocusView == n.view) cancelPendingFocus();
                 detach(n.view);
                 if (!backdropNodes.isEmpty()) updateBackdropAncestors();
                 break;
             case Protocol.ITEM_DELETE:
+                if (pendingFocusView == n.view) cancelPendingFocus();
                 if (n.effect != null) endShaderEffect(n);
                 // Dropping the node drops its views, its text layout and its
                 // bitmaps. A view inside one fading out goes with it.
@@ -3975,15 +4177,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 break;
             }
             case Protocol.ITEM_FOCUS:
-                if (n != null && n.field != null && n.field.requestFocus()) {
-                    EditText field = n.field;
-                    field.post(() -> ime.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT));
-                } else if (n != null && focusStop(n) && inFocusScope(n.view)) {
-                    n.view.setFocusableInTouchMode(true);
-                    if (!n.view.requestFocus()) n.view.setFocusableInTouchMode(false);
-                }
+                focusNode(n);
                 break;
             case Protocol.ITEM_BLUR:
+                if (n != null && pendingFocusView == n.view) cancelPendingFocus();
                 if (n != null && n.field != null && n.field.hasFocus()) {
                     blurInput(n.field);
                 } else if (n != null && n.view.hasFocus()) {
@@ -4012,6 +4209,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 alert(in);
                 break;
             case Protocol.ITEM_DISMISS_KEYBOARD: {
+                cancelPendingFocus();
                 View focused = findFocus();
                 if (focused != null) {
                     blurInput(focused);
@@ -4220,8 +4418,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 boolean silent = in.readUnsignedByte() != 0;
                 long at = in.readLong();
                 int repeat = in.readUnsignedByte();
-                boolean shown = at == 0 ? Notifications.showNow(getContext(), activity(), nid, title, body, silent)
-                        : Notifications.schedule(getContext(), nid, title, body, silent, at, repeat);
+                String actions = Protocol.readString(in);
+                String sound = Protocol.readString(in);
+                boolean shown = at == 0 ? Notifications.showNow(getContext(), activity(), nid, title, body, silent, actions, sound)
+                        : Notifications.schedule(getContext(), nid, title, body, silent, actions, sound, at, repeat);
                 event(Protocol.EVENT_NOTIFICATION, 0, count, 0, 0, "", 0, 0, 0, 0, 0, 0, 0, null, 0, 0, false, "", shown);
                 break;
             }
@@ -4259,7 +4459,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             case Protocol.ITEM_AUDIO: {
                 NsgoView first = primary == null ? this : primary;
                 if (first.audio == null) first.audio = new Audio(first.getContext(), first::write);
-                first.audio.command(surface, isVisibleInWindow(), in);
+                // A view kept off screen plays only audio published through the mediaPlayback service.
+                boolean background = attached ? audioInBackground() : keptOffScreen && MediaPlaybackService.publishes(engine);
+                first.audio.command(surface, isVisibleInWindow() || background, in);
                 break;
             }
             case Protocol.ITEM_AUTH_SESSION: {
@@ -4482,6 +4684,15 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 String value = Protocol.readString(in);
                 if (command == Protocol.WEB_LOAD) {
                     n.web.command(command, value, Protocol.readString(in), Protocol.readString(in));
+                } else if (command == Protocol.WEB_SNAPSHOT) {
+                    int count = in.readInt();
+                    boolean full = Protocol.flag(in.readUnsignedByte(), 0);
+                    WebNode web = n.web;
+                    if (web == null) {
+                        captureReply(count, null, "android: the view shows no web page");
+                    } else {
+                        web.snapshot(full, (png, error) -> captureReply(count, png, error));
+                    }
                 } else {
                     n.web.command(command, value, null, null);
                 }
@@ -4612,7 +4823,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             l.copyFrom(n.shown);
         }
         if (n.keyframer != null) {
-            l = n.keyframes.apply(l, (float) n.keyframer.getAnimatedValue(), n.view.getHeight());
+            l = n.keyframes.apply(l, (float) n.keyframer.getAnimatedValue(), n.view.getWidth(), n.view.getHeight());
         }
         if (l.cameraDistance == 0 && n.up != null && n.up.shown != null && n.up.shown.childPerspective > 0) {
             // Seen in its parent's perspective, about its own pivot.
@@ -5310,6 +5521,67 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         });
     }
 
+    /** Whether view or an ancestor inside this surface has a pending layout pass. */
+    private boolean needsLayout(View view) {
+        if (!view.isLaidOut() || view.isLayoutRequested()) return true;
+        for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) {
+            if (((View) p).isLayoutRequested()) return true;
+            if (p == this) break;
+        }
+        return false;
+    }
+
+    private void cancelPendingFocus() {
+        if (pendingFocusListener != null) {
+            ViewTreeObserver vto = getViewTreeObserver();
+            if (vto.isAlive()) vto.removeOnGlobalLayoutListener(pendingFocusListener);
+        }
+        pendingFocusView = null;
+        pendingFocusListener = null;
+    }
+
+    /**
+     * Focuses n once any pending layout affecting it has run, so an enclosing
+     * ScrollView brings its new frame into view rather than jumping back to
+     * where it stood before a same-batch ITEM_FRAME moved it.
+     */
+    private void focusNode(Node n) {
+        cancelPendingFocus();
+        if (n == null) return;
+        if (n.view.isShown() && needsLayout(n.view)) {
+            View target = n.view;
+            ViewTreeObserver.OnGlobalLayoutListener listener = new ViewTreeObserver.OnGlobalLayoutListener() {
+                @Override
+                public void onGlobalLayout() {
+                    if (pendingFocusListener != this) {
+                        ViewTreeObserver vto = NsgoView.this.getViewTreeObserver();
+                        if (vto.isAlive()) vto.removeOnGlobalLayoutListener(this);
+                        return;
+                    }
+                    cancelPendingFocus();
+                    if (!n.view.isShown()) return;
+                    applyFocus(n);
+                }
+            };
+            pendingFocusView = target;
+            pendingFocusListener = listener;
+            getViewTreeObserver().addOnGlobalLayoutListener(listener);
+            return;
+        }
+        applyFocus(n);
+    }
+
+    private void applyFocus(Node n) {
+        if (n == null || nodes.get(n.id) != n) return;
+        if (n.field != null && n.field.requestFocus()) {
+            EditText field = n.field;
+            field.post(() -> ime.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT));
+        } else if (focusStop(n) && inFocusScope(n.view)) {
+            n.view.setFocusableInTouchMode(true);
+            if (!n.view.requestFocus()) n.view.setFocusableInTouchMode(false);
+        }
+    }
+
     private ClipboardManager clipboard() {
         return getContext().getSystemService(ClipboardManager.class);
     }
@@ -5909,6 +6181,21 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             return;
         }
         event(Protocol.EVENT_NOTIFICATION_PRESS, 0, 0, 0, 0, id);
+    }
+
+    /**
+     * Reports the user's choice of the action called action of the notification called id, with the reply typed into it, and whether the engine runs to hear it.
+     */
+    boolean notificationAction(String id, String action, String text) {
+        if (!mounted || engine == null || !engine.isAlive()) return false;
+        String data;
+        try {
+            data = new JSONObject().put("action", action).put("text", text).toString();
+        } catch (JSONException e) {
+            return false;
+        }
+        event(Protocol.EVENT_NOTIFICATION_PRESS, 0, 0, 0, 0, id, 0, 0, 0, 0, 0, 0, 0, null, 0, 0, false, data, false);
+        return true;
     }
 
     /** The last accepted invocation, available even before the first mount. */
@@ -6767,6 +7054,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     /** Runs keyframes over n's look, or stops what ran when they change. */
     private void runKeyframes(Node n, Keyframes keyframes) {
+        if (reduceMotion()) keyframes = new Keyframes();
         if (keyframes.equals(n.keyframes)) return;
         if (n.keyframer != null) n.keyframer.cancel();
         n.keyframer = null;
@@ -6933,7 +7221,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 pressed(n, Protocol.EVENT_PRESS_DOWN, 0);
             } else if (action == MotionEvent.ACTION_MOVE) {
                 int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
-                if (Math.hypot(e.getX() - n.downX, e.getY() - n.downY) > slop) stopLongPress(n);
+                if (Math.hypot(e.getX() - n.downX, e.getY() - n.downY) > slop) {
+                    stopLongPress(n);
+                    // The system waits for its long click while the touch stays over the view, however far it
+                    // moves: a drag a responder holds within it, as a selection handle's, is no long press of
+                    // where it began.
+                    v.cancelLongPress();
+                }
             } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 if (action == MotionEvent.ACTION_CANCEL) lastPressID = 0;
                 n.touching = false;
@@ -7024,6 +7318,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         n.labelledBy = new int[in.readInt()];
         for (int i = 0; i < n.labelledBy.length; i++) n.labelledBy[i] = in.readInt();
         n.level = in.readInt();
+        n.scrollTarget = in.readInt();
         if (n.view instanceof TextNode) ((TextNode) n.view).selectable(selectable, Text.argb(selectionColor));
         View view = n.accessible();
         // A text field's ItemInput enables it.
@@ -7260,6 +7555,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         private View routed;
         /** Whether the touch reached the group outside its bounds and slop: only children may take it. */
         boolean childrenOnly;
+        /** Scroll-target drag handoff state (View.ScrollTarget). */
+        private View scrollTargetView;
+        private boolean scrollTargetForwarding;
+        private float scrollTargetDownX, scrollTargetDownY;
+        private long scrollTargetDownTime;
+        private final int[] scrollLocSelf = new int[2];
+        private final int[] scrollLocTarget = new int[2];
 
         final Object backdropState = Backdrop.createState();
         private final Backdrop.Callbacks backdropCallbacks = new Backdrop.Callbacks() {
@@ -7384,15 +7686,87 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             super.requestDisallowInterceptTouchEvent(disallow);
         }
 
+        private View resolveScrollTarget() {
+            if (node == null || node.scrollTarget == 0) return null;
+            Node target = nodes.get(node.scrollTarget);
+            if (target == null || target.scroller == null || !target.scroller.isAttachedToWindow()) return null;
+            if (target.scroller instanceof Scrolling.VScroll || target.scroller instanceof Scrolling.HScroll) {
+                return target.scroller;
+            }
+            return null;
+        }
+
+        private MotionEvent translateToTarget(MotionEvent e, View target) {
+            getLocationInWindow(scrollLocSelf);
+            target.getLocationInWindow(scrollLocTarget);
+            MotionEvent copy = MotionEvent.obtain(e);
+            copy.offsetLocation(scrollLocSelf[0] - scrollLocTarget[0], scrollLocSelf[1] - scrollLocTarget[1]);
+            return copy;
+        }
+
+        @Override
+        public boolean shouldDelayChildPressedState() {
+            return resolveScrollTarget() != null || super.shouldDelayChildPressedState();
+        }
+
         @Override
         public boolean onInterceptTouchEvent(MotionEvent e) {
             // A box-only group takes its children's touches.
             if (node != null && node.pointerEvents == Protocol.POINTER_EVENTS_BOX_ONLY) return true;
-            return gestures.owns(node) || super.onInterceptTouchEvent(e);
+            if (gestures.owns(node)) return true;
+            View target = resolveScrollTarget();
+            int action = e.getActionMasked();
+            if (target != null) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    scrollTargetView = target;
+                    scrollTargetForwarding = false;
+                    scrollTargetDownX = e.getX();
+                    scrollTargetDownY = e.getY();
+                    scrollTargetDownTime = e.getDownTime();
+                } else if (action == MotionEvent.ACTION_MOVE && scrollTargetView == target && !scrollTargetForwarding) {
+                    float dx = Math.abs(e.getX() - scrollTargetDownX);
+                    float dy = Math.abs(e.getY() - scrollTargetDownY);
+                    int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                    boolean vertical = target instanceof Scrolling.VScroll;
+                    if ((vertical && dy > slop && dy > dx) || (!vertical && dx > slop && dx > dy)) {
+                        scrollTargetForwarding = true;
+                        // Prime the target scroll view with ACTION_DOWN at the drag origin before forwarding moves.
+                        MotionEvent down = MotionEvent.obtain(
+                                scrollTargetDownTime, e.getEventTime(), MotionEvent.ACTION_DOWN,
+                                scrollTargetDownX, scrollTargetDownY, e.getMetaState());
+                        MotionEvent localDown = translateToTarget(down, target);
+                        down.recycle();
+                        target.onTouchEvent(localDown);
+                        localDown.recycle();
+                        MotionEvent localMove = translateToTarget(e, target);
+                        target.onTouchEvent(localMove);
+                        localMove.recycle();
+                        return true;
+                    }
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    scrollTargetView = null;
+                    scrollTargetForwarding = false;
+                }
+            } else if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                scrollTargetView = null;
+                scrollTargetForwarding = false;
+            }
+            return super.onInterceptTouchEvent(e);
         }
 
         @Override
         public boolean onTouchEvent(MotionEvent e) {
+            if (scrollTargetForwarding && scrollTargetView != null) {
+                MotionEvent local = translateToTarget(e, scrollTargetView);
+                scrollTargetView.onTouchEvent(local);
+                local.recycle();
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    scrollTargetForwarding = false;
+                    scrollTargetView = null;
+                }
+                return true;
+            }
             if (!ownTouch() && !gestures.owns(node)) return false;
             if (gestures.owns(node)) {
                 // The gesture took the press: end the view's own once.
@@ -7405,6 +7779,40 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 return true;
             }
             boolean handled = super.onTouchEvent(e);
+            if (!handled && resolveScrollTarget() != null) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    scrollTargetView = resolveScrollTarget();
+                    scrollTargetForwarding = false;
+                    scrollTargetDownX = e.getX();
+                    scrollTargetDownY = e.getY();
+                    scrollTargetDownTime = e.getDownTime();
+                    return true;
+                } else if (action == MotionEvent.ACTION_MOVE && scrollTargetView != null) {
+                    float dx = Math.abs(e.getX() - scrollTargetDownX);
+                    float dy = Math.abs(e.getY() - scrollTargetDownY);
+                    int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                    boolean vertical = scrollTargetView instanceof Scrolling.VScroll;
+                    if ((vertical && dy > slop && dy > dx) || (!vertical && dx > slop && dx > dy)) {
+                        scrollTargetForwarding = true;
+                        MotionEvent down = MotionEvent.obtain(
+                                scrollTargetDownTime, e.getEventTime(), MotionEvent.ACTION_DOWN,
+                                scrollTargetDownX, scrollTargetDownY, e.getMetaState());
+                        MotionEvent localDown = translateToTarget(down, scrollTargetView);
+                        down.recycle();
+                        scrollTargetView.onTouchEvent(localDown);
+                        localDown.recycle();
+                        MotionEvent localMove = translateToTarget(e, scrollTargetView);
+                        scrollTargetView.onTouchEvent(localMove);
+                        localMove.recycle();
+                        return true;
+                    }
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    scrollTargetView = null;
+                    scrollTargetForwarding = false;
+                }
+            }
             return handled || node != null && node.followsGestures();
         }
     }
@@ -7552,11 +7960,36 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             int decision = decide(pan, panX, panY);
             if (decision < 0) {
                 panState = -1;
-            } else if (decision > 0) {
+            } else if (decision > 0 && !innerScrolls(pan.view, panX, panY)) {
                 panState = 1;
                 claim(pan);
                 panEvent(Protocol.GESTURE_BEGAN);
             }
+        }
+
+        /**
+         * Whether a scroll view inside root, under where the touch went down,
+         * can still scroll its content the way a drag of (dx, dy) points
+         * moves it, along the drag's main axis. Such a drag is the scroll
+         * view's: the pan stays undecided while the scroll view sees the move
+         * and takes the touch past its own slop, and decides again once the
+         * scroll view has reached its edge.
+         */
+        private boolean innerScrolls(View root, float dx, float dy) {
+            float[] p = fromView(NsgoView.this, root, downX, downY);
+            if (p == null) return false;
+            Node hit = touchHit(root, p[0], p[1]);
+            if (hit == null) return false;
+            View scroller = null;
+            View own = hit.scroller != null ? hit.scroller : hit.fieldScroll;
+            if (own != null) {
+                float[] sp = fromView(root, own, p[0], p[1]);
+                if (sp != null && sp[0] >= 0 && sp[1] >= 0
+                        && sp[0] < own.getWidth() && sp[1] < own.getHeight()) {
+                    scroller = own;
+                }
+            }
+            return Scrolling.canScrollUnder(root, hit.view, scroller, hit.pointerEvents, dx, dy);
         }
 
         private void panEvent(int phase) {
@@ -8058,6 +8491,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         boolean disabled, selected, checked, mixed, focusable, noFocus, pressed, busy;
         boolean invalid, labelPress;
         int labelFor;
+        int scrollTarget;
         int[] labelledBy = new int[0];
         String label = "", text = "", testID = "";
         String described;
@@ -8120,7 +8554,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         }
 
         boolean has(int kind) {
-            return (events & (1L << kind)) != 0;
+            return kind > 0 && kind < 64 && (events & (1L << kind)) != 0;
         }
 
         /** Whether the node offers the accessibility action name. */

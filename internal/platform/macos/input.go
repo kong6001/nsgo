@@ -13,6 +13,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/internal/platform/field"
+	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
 )
 
 // Text inputs follow NSH's: a borderless NSTextField (NSSecureTextField
@@ -95,9 +96,19 @@ var (
 // nsNotFound is NSNotFound: no range to replace or no marked range.
 const nsNotFound = uint(1<<63 - 1)
 
-var boundsDidChangeNote = sync.OnceValue(func() objc.ID {
-	return apple.Global("/System/Library/Frameworks/AppKit.framework/AppKit", "NSViewBoundsDidChangeNotification")
-})
+var (
+	boundsDidChangeNoteOnce sync.Once
+	boundsDidChangeNoteVal  objc.ID
+)
+
+func boundsDidChangeNote() objc.ID {
+	boundsDidChangeNoteOnce.Do(func() {
+		boundsDidChangeNoteVal = func() objc.ID {
+			return apple.Global("/System/Library/Frameworks/AppKit.framework/AppKit", "NSViewBoundsDidChangeNotification")
+		}()
+	})
+	return boundsDidChangeNoteVal
+}
 
 // registerInput registers the field and text view classes.
 func registerInput() {
@@ -149,7 +160,7 @@ func registerInput() {
 	classPlaceholderLabel = register("NsgoPlaceholderLabel", apple.Class("NSTextField"), nil, []objc.MethodDef{
 		{Cmd: sel("didAddSubview:"), Fn: inheritLayoutDirection},
 	})
-	classSecureEditor = register("NsgoSecureEditor", apple.Class("NSSecureTextView"), nil, editorCursor())
+	classSecureEditor = register("NsgoSecureEditor", apple.Class("NSSecureTextView"), nil, slices.Concat(editorCursor(), pasteEditorMethods()))
 	classSecureFieldCell = register("NsgoSecureFieldCell", apple.Class("NSSecureTextFieldCell"), nil, editorAccessMethods(true))
 	classTextView = register("NsgoTextView", apple.Class("NSTextView"),
 		[]*objc.Protocol{objc.GetProtocol("NSTextViewDelegate")}, slices.Concat(editorCursor(), editorAccessMethods(false), []objc.MethodDef{
@@ -483,7 +494,9 @@ func (in *input) selectRange(r driver.TextRange) bool {
 }
 
 // replaceText sets the text without reporting it, keeping the caret
-// where it was, at the end if it was there.
+// where it was, at the end if it was there. The caret it leaves is the
+// app's, not the user's: a selection the app sets with the text lands
+// after it, and reporting this one would undo it.
 func (in *input) replaceText(text string) {
 	old := driver.UTF16Len(in.text())
 	caret, ok := in.selection()
@@ -500,7 +513,9 @@ func (in *input) replaceText(text string) {
 	}
 	in.applying = false
 	in.updatePlaceholder()
-	in.selectionChanged()
+	if r, ok := in.selection(); ok {
+		in.fs.SetSelection(r)
+	}
 }
 
 // styleLines styles a text view's lines after its text is replaced.
@@ -751,9 +766,11 @@ func usedTextHeight(tv objc.ID) float64 {
 	return 0
 }
 
-// selectionChanged reports the user's selection.
+// selectionChanged reports the user's selection. During an edit, which
+// moves the selection before its text changes, it waits: changed reports
+// the selection after the text.
 func (in *input) selectionChanged() {
-	if in == nil || in.applying || in.focusing || !in.fs.Events.Has(driver.EventSelectionChange) {
+	if in == nil || in.applying || in.focusing || in.editing || !in.fs.Events.Has(driver.EventSelectionChange) {
 		return
 	}
 	e := in.editor()
@@ -825,6 +842,86 @@ func (in *input) shouldChange(tv objc.ID, r apple.NSRange, repl objc.ID) bool {
 	return false
 }
 
+// textCommandSelectors maps macOS NSResponder text-editing selectors to their
+// canonical selector names for inputs that handle text commands themselves
+// (InputConfig.ReportTextCommands, such as base/richeditor's hidden sink).
+var (
+	textCommandSelectorsOnce sync.Once
+	textCommandSelectorsVal  map[objc.SEL]string
+)
+
+func textCommandSelectors() map[objc.SEL]string {
+	textCommandSelectorsOnce.Do(func() {
+		textCommandSelectorsVal = func() map[objc.SEL]string {
+			names := []string{
+				"moveForward:",
+				"moveBackward:",
+				"moveRight:",
+				"moveLeft:",
+				"moveForwardAndModifySelection:",
+				"moveBackwardAndModifySelection:",
+				"moveRightAndModifySelection:",
+				"moveLeftAndModifySelection:",
+				"moveUp:",
+				"moveDown:",
+				"moveUpAndModifySelection:",
+				"moveDownAndModifySelection:",
+				"moveWordForward:",
+				"moveWordBackward:",
+				"moveWordRight:",
+				"moveWordLeft:",
+				"moveWordForwardAndModifySelection:",
+				"moveWordBackwardAndModifySelection:",
+				"moveWordRightAndModifySelection:",
+				"moveWordLeftAndModifySelection:",
+				"moveToBeginningOfParagraph:",
+				"moveToEndOfParagraph:",
+				"moveToBeginningOfParagraphAndModifySelection:",
+				"moveToEndOfParagraphAndModifySelection:",
+				"moveToBeginningOfLine:",
+				"moveToEndOfLine:",
+				"moveToLeftEndOfLine:",
+				"moveToRightEndOfLine:",
+				"moveToBeginningOfLineAndModifySelection:",
+				"moveToEndOfLineAndModifySelection:",
+				"moveToLeftEndOfLineAndModifySelection:",
+				"moveToRightEndOfLineAndModifySelection:",
+				"moveToBeginningOfDocument:",
+				"moveToEndOfDocument:",
+				"moveToBeginningOfDocumentAndModifySelection:",
+				"moveToEndOfDocumentAndModifySelection:",
+				"pageUp:",
+				"pageDown:",
+				"scrollPageUp:",
+				"scrollPageDown:",
+				"pageUpAndModifySelection:",
+				"pageDownAndModifySelection:",
+				"deleteBackward:",
+				"deleteBackwardByDecomposingPreviousCharacter:",
+				"deleteForward:",
+				"deleteWordBackward:",
+				"deleteWordForward:",
+				"deleteToBeginningOfLine:",
+				"deleteToBeginningOfParagraph:",
+				"deleteToEndOfLine:",
+				"deleteToEndOfParagraph:",
+				"yank:",
+				"transpose:",
+				"insertNewlineIgnoringFieldEditor:",
+				"insertLineBreak:",
+				"selectAll:",
+				"centerSelectionInVisibleArea:",
+			}
+			m := make(map[objc.SEL]string, len(names))
+			for _, name := range names {
+				m[sel(name)] = name
+			}
+			return m
+		}()
+	})
+	return textCommandSelectorsVal
+}
+
 // command handles the editor's key binding commands: Return, line
 // breaks, Escape, Tab and Backspace. It returns whether it handled one.
 func (in *input) command(tv objc.ID, cmd objc.SEL) bool {
@@ -832,6 +929,38 @@ func (in *input) command(tv objc.ID, cmd objc.SEL) bool {
 		return false
 	}
 	const shift = 1 << 17
+	if in.fs.Config.ReportTextCommands {
+		hasMarked := objc.Send[bool](tv, selHasMarkedText)
+		switch cmd {
+		case selInsertNewline:
+			if hasMarked {
+				in.commitMarked(tv)
+				return true
+			}
+			insert, blur := in.fs.Return(in.text(), in.keyMods&shift != 0)
+			if insert {
+				return false
+			}
+			if blur {
+				in.unfocus()
+			}
+			return true
+		case selInsertNLIgnore, selInsertLineBreak:
+			if hasMarked {
+				in.commitMarked(tv)
+				return true
+			}
+		}
+		if hasMarked {
+			return false
+		}
+		if name := textCommandSelectors()[cmd]; name != "" {
+			if in.fs.Dispatch != nil {
+				in.fs.Dispatch(driver.Event{Kind: driver.EventTextCommand, ID: in.fs.ID, Text: name})
+			}
+			return true
+		}
+	}
 	switch cmd {
 	case selInsertNewline:
 		if objc.Send[bool](tv, selHasMarkedText) {
@@ -899,7 +1028,12 @@ func (in *input) focus() {
 		return
 	}
 	pending := in.pendingSelection != nil
-	w.Send(selMakeFirstResponer, in.field)
+	if p := overlayPanelOfWindow(w); p != nil {
+		// In an overlay's panel, which takes the keyboard while it edits.
+		p.s.makeFirstResponder(in.field)
+	} else {
+		w.Send(selMakeFirstResponer, in.field)
+	}
 	if e := in.editor(); e != 0 && !in.multiline && !pending {
 		n := objc.Send[uint](e.Send(selString), selLength)
 		e.Send(selSetSelRange, apple.NSRange{Location: n})
@@ -1111,15 +1245,25 @@ func placeholderColor(c *driver.InputConfig) driver.Color {
 const nsLineBreakStrategyHangulWordPriority uint = 1 << 1
 
 // textAttrs are AppKit's attribute names, read on first use.
-var textAttrs = sync.OnceValue(func() (a struct{ font, color, background, paragraph, language objc.ID }) {
-	const appKit = "/System/Library/Frameworks/AppKit.framework/AppKit"
-	a.font = apple.Global(appKit, "NSFontAttributeName")
-	a.color = apple.Global(appKit, "NSForegroundColorAttributeName")
-	a.background = apple.Global(appKit, "NSBackgroundColorAttributeName")
-	a.paragraph = apple.Global(appKit, "NSParagraphStyleAttributeName")
-	a.language = apple.LanguageAttr()
-	return a
-})
+var (
+	textAttrsOnce sync.Once
+	textAttrsVal  struct{ font, color, background, paragraph, language objc.ID }
+)
+
+func textAttrs() struct{ font, color, background, paragraph, language objc.ID } {
+	textAttrsOnce.Do(func() {
+		textAttrsVal = func() (a struct{ font, color, background, paragraph, language objc.ID }) {
+			const appKit = "/System/Library/Frameworks/AppKit.framework/AppKit"
+			a.font = apple.Global(appKit, "NSFontAttributeName")
+			a.color = apple.Global(appKit, "NSForegroundColorAttributeName")
+			a.background = apple.Global(appKit, "NSBackgroundColorAttributeName")
+			a.paragraph = apple.Global(appKit, "NSParagraphStyleAttributeName")
+			a.language = apple.LanguageAttr()
+			return a
+		}()
+	})
+	return textAttrsVal
+}
 
 // newParagraph returns a paragraph style aligned as align whose lines are lineHeight tall when that is set, as a core.Text's are (apple/text.go). Korean paragraphs break lines between words as CSS's word-break: keep-all does. The caller releases it.
 func newParagraph(lineHeight driver.Points, align int, language string, rtl bool) objc.ID {
@@ -1490,9 +1634,29 @@ func (v *view) scrollInputTo(p driver.Point, animated bool) {
 		in.field.Send(sel("setFrameSize:"), apple.CGSize{Width: docFrame.Size.Width, Height: needH})
 	}
 	y := min(max(float64(p.Y), 0), float64(maxY))
-	clip.Send(sel("scrollToPoint:"), apple.CGPoint{X: 0, Y: y})
+	animated = animated && clipBounds.Origin.Y != y
+	if animated {
+		animateClipScroll(clip, y)
+	} else {
+		clip.Send(sel("scrollToPoint:"), apple.CGPoint{X: 0, Y: y})
+	}
 	in.host.Send(sel("reflectScrolledClipView:"), clip)
-	if in.lastScrollApplied != in.scrollApplied {
+	// An animated scroll's bounds change reports the offset as AppKit eases the
+	// content there; one that moves nothing has no change to wait for.
+	if !animated && in.lastScrollApplied != in.scrollApplied {
 		in.reportScroll(true)
 	}
+}
+
+// animateClipScroll moves clip's bounds origin to y over scrollbar.Animation,
+// as the app's scroll views take, where scrollToPoint: moves it at once.
+// AppKit eases the content there and reports the bounds change as it goes.
+func animateClipScroll(clip objc.ID, y float64) {
+	context := objc.ID(apple.Class("NSAnimationContext"))
+	context.Send(sel("beginGrouping"))
+	if ctx := context.Send(sel("currentContext")); ctx != 0 {
+		ctx.Send(sel("setDuration:"), scrollbar.Animation.Seconds())
+	}
+	clip.Send(sel("animator")).Send(sel("setBoundsOrigin:"), apple.CGPoint{X: 0, Y: y})
+	context.Send(sel("endGrouping"))
 }

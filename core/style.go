@@ -143,8 +143,9 @@ type Style struct {
 	Shadows []BoxShadow
 	// Filters change what the node and its children draw, in order.
 	Filters []Filter
-	// BackdropFilters change what is behind the node, seen through its background, as CSS's backdrop-filter does: Blur frosts it by its radius, and brightness, contrast, grayscale, hue rotation, invert, opacity, saturate and sepia change its colors; a drop shadow draws nothing. A blur without color filters on iOS draws the system material a view's IOS.BackdropMaterial names; a blur with a material other than BackdropUltraThin draws that material on iOS and AppKit's closest one on macOS, leaving color filters out. Android draws the blur and color filters from Android 12 and only the background before it. GlassEffect draws Liquid Glass in its place on iOS and macOS 26; give a glass view a blur to fall back to. GlassInteractive turns on the system's press response for Liquid Glass on macOS 27 and iOS 26.
+	// BackdropFilters change what is behind the node, seen through its background, as CSS's backdrop-filter does: Blur frosts it by its radius, and brightness, contrast, grayscale, hue rotation, invert, opacity, saturate and sepia change its colors; a drop shadow draws nothing. A blur without color filters on iOS draws the system material BackdropMaterial (or a view's IOS.BackdropMaterial) names; a blur with a material other than BackdropUltraThin draws that material on iOS and AppKit's closest one on macOS, leaving color filters out, and in a transparent window, panel or anchored overlay panel on macOS it blends behind the window within the view's corners. Android draws the blur and color filters from Android 12 and only the background before it. GlassEffect draws Liquid Glass in its place on iOS and macOS 26; give a glass view a blur to fall back to. GlassInteractive turns on the system's press response for Liquid Glass on macOS 27 and iOS 26.
 	BackdropFilters  []Filter
+	BackdropMaterial BackdropMaterial
 	GlassEffect      GlassEffect
 	GlassInteractive bool
 	// Mask draws the node, backdrop included, as much as the gradient's
@@ -615,21 +616,10 @@ func (f FlexShrink) Value() float32 {
 
 // Opacity is a node's opacity from 0 to 1. Its zero value is unset,
 // which is opaque; make one with Alpha.
-type Opacity struct {
-	value float32
-	set   bool
-}
+type Opacity = driver.Opacity
 
 // Alpha returns an opacity from 0 (invisible) to 1 (opaque).
-func Alpha(a float32) Opacity { return Opacity{min(max(a, 0), 1), true} }
-
-// Value returns the opacity, 1 when unset.
-func (o Opacity) Value() float32 {
-	if !o.set {
-		return 1
-	}
-	return o.value
-}
+func Alpha(a float32) Opacity { return driver.Alpha(a) }
 
 // FontStyle is upright or italic.
 type FontStyle uint8
@@ -807,6 +797,7 @@ func (s Style) Merge(o Style) Style {
 	setSlice(&s.Shadows, o.Shadows)
 	setSlice(&s.Filters, o.Filters)
 	setSlice(&s.BackdropFilters, o.BackdropFilters)
+	set(&s.BackdropMaterial, o.BackdropMaterial)
 	set(&s.GlassEffect, o.GlassEffect)
 	set(&s.GlassInteractive, o.GlassInteractive)
 	set(&s.Mask, o.Mask)
@@ -1206,36 +1197,39 @@ func (s *textFields) textStyle() driver.TextStyle {
 // viewStyle is what platforms draw for a view of size whose text color
 // is color, laid out right to left when rtl.
 func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
-	cc := func(c Color) Color { return currentIn(c, color) }
-	// A border's color is the text color until set, as CSS's.
 	border := func(c Color, width Points) Color {
 		if c == 0 && width > 0 {
 			return color
 		}
-		return cc(c)
+		return currentIn(c, color)
 	}
 	v := driver.ViewStyle{
-		Background:        cc(s.Background),
+		Background:        currentIn(s.Background, color),
 		CornerRadius:      s.CornerRadius,
 		ContinuousCorners: s.BorderCurve == BorderCurveContinuous,
 		BorderWidth:       s.BorderWidth,
 		BorderColor:       border(s.BorderColor, s.BorderWidth),
 		Opacity:           s.Opacity.Value(),
 		Clip:              s.clips(),
-		ShadowColor:       cc(s.ShadowColor),
+		ShadowColor:       currentIn(s.ShadowColor, color),
 		ShadowOffset:      s.ShadowOffset,
 		ShadowRadius:      s.ShadowRadius,
-		TintColor:         cc(s.TintColor),
+		TintColor:         currentIn(s.TintColor, color),
 		Cursor:            s.Cursor,
-		Transform:         s.frameTransform(size),
 		BackfaceHidden:    s.BackfaceHidden,
 		ChildPerspective:  max(s.Perspective, 0),
 		BlendMode:         s.BlendMode,
+		Material:          s.BackdropMaterial,
 		Glass:             s.GlassEffect,
 		GlassInteractive:  s.GlassInteractive,
 		Transition:        s.Transition,
 		Animation:         s.Animation,
 		Hidden:            s.Visibility == VisibilityHidden,
+	}
+	if len(s.Transforms) != 0 || s.Transform.TranslateXPercent != 0 || s.Transform.TranslateYPercent != 0 {
+		v.Transform = s.frameTransform(size)
+	} else {
+		v.Transform = s.Transform
 	}
 	if s.CursorImage != nil {
 		ci := *s.CursorImage
@@ -1277,7 +1271,7 @@ func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
 		v.BorderStyle = s.BorderStyle
 	}
 	if s.OutlineWidth > 0 {
-		o := driver.Outline{Width: s.OutlineWidth, Offset: s.OutlineOffset, Color: cc(s.OutlineColor), Style: s.OutlineStyle}
+		o := driver.Outline{Width: s.OutlineWidth, Offset: s.OutlineOffset, Color: currentIn(s.OutlineColor, color), Style: s.OutlineStyle}
 		if s.OutlineColor == 0 {
 			o.Color = color
 		}
@@ -1293,7 +1287,9 @@ func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
 		v.Origin = Point{X: at.X - size.Width/2, Y: at.Y - size.Height/2}
 	}
 	v.OriginZ = s.TransformOriginZ
-	v.Effects = s.effects(size, cc)
+	if s.Shadows != nil || s.Gradients != nil || s.Filters != nil || s.BackdropFilters != nil || s.Mask != nil {
+		v.Effects = s.effects(size, func(c Color) Color { return currentIn(c, color) })
+	}
 	return v
 }
 

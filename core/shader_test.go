@@ -28,7 +28,7 @@ func Fragment(dst vec4, pos vec2) vec4 {
 func shaderItem(b *driver.MountBatch) *driver.Shader {
 	for _, it := range b.Items {
 		if it.Kind == driver.ItemShader {
-			return it.Shader
+			return it.Shader()
 		}
 	}
 	return nil
@@ -169,7 +169,7 @@ func TestCanvasShadesWithPaints(t *testing.T) {
 			d.DrawShader(red, 1, 2, 30, 40)
 			d.Save()
 			d.SetShader(prog.Paint(Uniforms{"Count": 2}))
-			d.DrawAtlas(atlas, []Bounds{{Size: Size{Width: 4, Height: 4}}}, []RSXform{{SCos: 1}}, nil)
+			d.DrawAtlas(atlas, []AtlasSprite{{Rect: Bounds{Size: Size{Width: 4, Height: 4}}, Transform: AtlasTransform{A: 1, D: 1}}})
 			d.Restore()
 			d.DrawImage(atlas, 0, 0)
 		}}

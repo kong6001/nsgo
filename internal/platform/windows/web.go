@@ -50,6 +50,7 @@ package windows
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/url"
 	"os"
@@ -70,6 +71,8 @@ var webBridge = driver.WebBridge("function (d) { window.chrome.webview.postMessa
 
 // webView is a web view's portal and, once made, its WebView2 objects.
 type webView struct {
+	// topURL is the URL the top level last started navigating to, whose document request Subresources do not hold.
+	topURL string
 	w      *window
 	v      *view
 	portal *portal // nil once closed, or when the window cannot compose
@@ -89,6 +92,10 @@ type webView struct {
 	ready, closed bool
 	// failed is set when no web view can be made: a placeholder shows.
 	failed bool
+	// inPrivate is set when the controller runs in-private (Incognito, or Proxy without a DataStore).
+	inPrivate bool
+	// proxyErr is non-nil when WebConfig.Proxy is invalid; configure reports OnError instead of connecting directly.
+	proxyErr error
 
 	config, applied        driver.WebConfig
 	configured, hasApplied bool
@@ -155,18 +162,30 @@ type webCommand struct {
 	data    any
 }
 
-// newWeb makes v's portal and starts making its controller for config c, which the controller's creation reads (Incognito): an environment already made calls back before configure.
+// newWeb makes v's portal and starts making its controller for config c, which the controller's creation reads (Incognito, DataStore, Proxy): an environment already made calls back before configure.
 func (w *window) newWeb(v *view, c *driver.WebConfig) *webView {
 	wv := &webView{w: w, v: v, config: *c}
 	w.webs[wv] = true
+	folder, args, inPrivate, err := webViewEnvironmentSpec(w.profileFolder(), c)
+	if err != nil {
+		wv.proxyErr = err
+		wv.failed = true
+		return wv
+	}
+	wv.inPrivate = inPrivate
 	p, err := w.newPortal()
 	if err != nil {
 		wv.unavailable()
 		return wv
 	}
 	wv.portal = p
-	withWebEnvironment(w, w.profileFolder(), slices.Sorted(maps.Keys(c.SchemeHandlers)), wv.environmentReady)
+	withWebEnvironment(w, folder, slices.Sorted(maps.Keys(c.SchemeHandlers)), args, wv.environmentReady)
 	return wv
+}
+
+// storeFolder returns the WebView2 user data folder for dataStore (empty is the default store).
+func (w *window) storeFolder(dataStore string) string {
+	return webStoreFolder(w.profileFolder(), dataStore)
 }
 
 // profileFolder is where w's web views keep their profile.
@@ -242,7 +261,7 @@ func (wv *webView) environmentReady(env *comObject, err error) {
 		wv.controllerReady(c)
 	})
 	create := func() uintptr {
-		if !wv.config.Incognito {
+		if !wv.inPrivate {
 			return env3.call(envCreateCompositionController, wv.w.hwnd, h.ptr())
 		}
 		env10 := env.query(&iidEnvironment10)
@@ -304,6 +323,8 @@ func (wv *webView) controllerReady(comp *comObject) {
 	wv.listen()
 	wv.listenDownloads()
 	wv.serveSchemes()
+	// After serveSchemes, so a refusal is the last response put on a request for a scheme the app serves.
+	wv.restrictSubresources()
 	wv.listenInput()
 	wv.executed = newHandler(&iidExecuteScriptCompleted, nil)
 	wv.spoken = newHandler(&iidExecuteScriptCompleted, wv.selectionRead)
@@ -322,8 +343,8 @@ func (wv *webView) controllerReady(comp *comObject) {
 	// The root visual target shows once the composition commits: the
 	// next frame does.
 	wv.w.redrawAll()
-	if !wv.config.Incognito {
-		wv.w.closeCookieViewWhenUnneeded()
+	if !wv.inPrivate {
+		wv.w.closeCookieViewWhenUnneeded(wv.config.DataStore)
 	}
 }
 
@@ -456,6 +477,7 @@ func (wv *webView) listen() {
 		a := (*comObject)(args)
 		nav := wv.navigation(true)
 		nav.URL = a.getString(navigationStartingGetUri)
+		wv.topURL = nav.URL
 		// A restricted view's page goes only where its config allows; NavigationStarting is the top level's.
 		allowed := wv.config.Navigable
 		own := wv.ownNavigation
@@ -764,6 +786,15 @@ func webError(status int32) string {
 // configure takes c, applying it once the controller exists.
 func (wv *webView) configure(c *driver.WebConfig) {
 	wv.config, wv.configured = *c, true
+	if wv.proxyErr != nil {
+		wv.report(driver.Event{
+			Kind:       driver.EventError,
+			Text:       wv.proxyErr.Error(),
+			Data:       &driver.WebFailure{Err: wv.proxyErr},
+			Navigation: &driver.WebNavigation{URL: c.Source.Src},
+		})
+		return
+	}
 	if wv.ready {
 		wv.serveSchemes()
 		wv.paintBackground()
@@ -1209,6 +1240,9 @@ func sameDocument(a, b string) bool {
 // command does c, or keeps it until the controller exists.
 func (wv *webView) command(c driver.WebCommand, value string, data any) {
 	if wv.failed || wv.closed {
+		if req, ok := data.(*webSnapshotRequest); ok && c == driver.WebSnapshotPage {
+			wv.answer(driver.CaptureResult(req.count, nil, errors.New("windows: the web view has no page")))
+		}
 		return
 	}
 	if !wv.ready {
@@ -1234,6 +1268,10 @@ func (wv *webView) command(c driver.WebCommand, value string, data any) {
 			wv.source = *src
 			wv.navigatePending = true
 			wv.navigateIfReady()
+		}
+	case driver.WebSnapshotPage:
+		if req, ok := data.(*webSnapshotRequest); ok {
+			wv.snapshot(req)
 		}
 	}
 }
@@ -1475,56 +1513,11 @@ func (wv *webView) close() {
 	}
 }
 
-// The mouse event kinds of SendMouseInput.
+// WebView2's web resource contexts.
 const (
-	mouseMove                  = 512
-	mouseLeftDown              = 513
-	mouseLeftUp                = 514
-	mouseLeftDoubleClick       = 515
-	mouseRightDown             = 516
-	mouseRightUp               = 517
-	mouseRightDoubleClick      = 518
-	mouseMiddleDown            = 519
-	mouseMiddleUp              = 520
-	mouseMiddleDoubleClick     = 521
-	mouseWheel                 = 522
-	mouseXDown                 = 523
-	mouseXUp                   = 524
-	mouseXDoubleClick          = 525
-	mouseHorizontalWheel       = 526
-	mouseLeave                 = 675
 	webResourceContextDocument = 1
 	webResourceContextAll      = 0
 )
-
-// buttonEvent returns the mouse event of button (0 left, 1 right, 2
-// middle, 3 back, 4 forward) going down, with its click count, or up, and
-// its mouse data.
-func buttonEvent(button int, down bool, clicks int) (kind, data uintptr) {
-	// Windows sends a double click as the second press of a pair.
-	double := down && clicks >= 2 && clicks%2 == 0
-	kinds := [4][3]uintptr{
-		{mouseLeftDown, mouseLeftDoubleClick, mouseLeftUp},
-		{mouseRightDown, mouseRightDoubleClick, mouseRightUp},
-		{mouseMiddleDown, mouseMiddleDoubleClick, mouseMiddleUp},
-		{mouseXDown, mouseXDoubleClick, mouseXUp},
-	}[min(button, 3)]
-	switch {
-	case !down:
-		kind = kinds[2]
-	case double:
-		kind = kinds[1]
-	default:
-		kind = kinds[0]
-	}
-	switch button {
-	case 3:
-		data = 1 // XBUTTON1
-	case 4:
-		data = 2 // XBUTTON2
-	}
-	return kind, data
-}
 
 // mouse forwards a button going down or up, or a move (button < 0), at
 // x, y in the view's pixels.

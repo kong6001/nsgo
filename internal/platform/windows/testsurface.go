@@ -76,6 +76,7 @@ var (
 	_ testhost.PinchSurface   = (*testSurface)(nil)
 	_ testhost.WindowSurfaces = (*testSurface)(nil)
 	_ testhost.CloseWindow    = (*testSurface)(nil)
+	_ testhost.TraySurface    = (*testSurface)(nil)
 )
 
 var (
@@ -479,6 +480,7 @@ var virtualKeys = map[string]uintptr{
 	"pagedown": 0x22, "delete": 0x2E,
 	"shift": vkShift, "ctrl": vkControl, "control": vkControl, "mod": vkControl, "alt": vkMenu, "option": vkMenu,
 	"meta": vkLWin, "super": vkLWin, "win": vkLWin,
+	"+": vkAdd,
 }
 
 // keyStroke is a key a test names: its virtual key and the modifiers its chord holds for it.
@@ -490,9 +492,8 @@ type keyStroke struct {
 // parseKey reads a key a test names, a chord's modifiers before it ("mod+shift+k").
 func parseKey(key string) (keyStroke, error) {
 	var k keyStroke
-	parts := strings.Split(strings.ToLower(key), "+")
-	name := parts[len(parts)-1]
-	for _, m := range parts[:len(parts)-1] {
+	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
+	for _, m := range modifiers {
 		switch m {
 		case "mod", "ctrl", "control":
 			k.ctrl = true
@@ -799,11 +800,11 @@ func (t *testSurface) Resize(size driver.Size) error {
 	return nil
 }
 
-func (t *testSurface) SetEnvironment(env driver.Environment) error {
+func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 	if t.test == nil {
 		return errors.New("a running app's window follows the system's settings")
 	}
-	t.test.pin.Set(&env)
+	t.test.pin.Set(pin)
 	t.w.engine.Repin()
 	return nil
 }
@@ -838,26 +839,63 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	return err
 }
 
+// ClickTray implements testhost.TraySurface: sends the shell's version-4 tray
+// callback message to the root window owning icon id.
+func (t *testSurface) ClickTray(id uint32, button driver.MouseButton) error {
+	var msg uint32
+	switch button {
+	case driver.MouseButtonLeft:
+		msg = ninSelect
+	case driver.MouseButtonRight:
+		msg = wmContextMenu
+	default:
+		return fmt.Errorf("unsupported tray click button %s", button)
+	}
+	var err error
+	t.onMain(func() {
+		root := t.w
+		if root.hostWindow != nil {
+			root = root.hostWindow
+		}
+		tr := root.trays[id]
+		if tr == nil {
+			err = fmt.Errorf("no tray icon %d", id)
+			return
+		}
+		tr.blurred = time.Time{}
+		lParam := uintptr(id)<<16 | uintptr(msg)
+		hostSendMessage.Call(root.hwnd, trayCallbackMessage, 0, lParam)
+	})
+	return err
+}
+
 // ChoosePopup implements testhost.Surface: the context menu tracking ends, and its item id is carried out after, as a click on it would. For 0 the menu tracking and those queued to show are cancelled, and it returns once the tracking has ended, so the next input reaches a window; with none showing it does nothing.
 func (t *testSurface) ChoosePopup(id uint32) error {
+	cancelWindow := func(w *window) bool {
+		// Queued menus would track once the one tracking returns; they close unshown, as one replaced before it showed does.
+		for _, p := range w.popups {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+		}
+		w.popups = nil
+		if w.popupTracking {
+			w.popupChoice = &id
+			endMenu.Call()
+		}
+		return w.popupTracking
+	}
 	if id == 0 {
 		tracking := true
 		t.onMain(func() {
-			w := t.w
-			// Queued menus would track once the one tracking returns; they close unshown, as one replaced before it showed does.
-			for _, p := range w.popups {
-				w.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: p.id})
+			tracking = cancelWindow(t.w)
+			if h := t.w.hostWindow; h != nil && h != t.w {
+				tracking = cancelWindow(h) || tracking
 			}
-			w.popups = nil
-			if w.popupTracking {
-				w.popupChoice = &id
-				endMenu.Call()
-			}
-			tracking = w.popupTracking
 		})
 		for deadline := time.Now().Add(3 * time.Second); tracking && time.Now().Before(deadline); {
 			time.Sleep(10 * time.Millisecond)
-			t.onMain(func() { tracking = t.w.popupTracking })
+			t.onMain(func() {
+				tracking = t.w.popupTracking || (t.w.hostWindow != nil && t.w.hostWindow != t.w && t.w.hostWindow.popupTracking)
+			})
 		}
 		if tracking {
 			return errors.New("the context menu kept tracking after it was cancelled")
@@ -868,8 +906,12 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 	for {
 		tracking := false
 		t.onMain(func() {
-			if tracking = t.w.popupTracking; tracking {
-				t.w.popupChoice = &id
+			w := t.w
+			if !w.popupTracking && w.hostWindow != nil && w.hostWindow != w && w.hostWindow.popupTracking {
+				w = w.hostWindow
+			}
+			if tracking = w.popupTracking; tracking {
+				w.popupChoice = &id
 				endMenu.Call()
 			}
 		})

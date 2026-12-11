@@ -43,11 +43,19 @@ type Manifest struct {
 	Debuggable bool
 	// CrashReportBuild enables Java crash reports with this release build number.
 	CrashReportBuild string
+	// PlayIntegrityProject is the Google Cloud project number written as
+	// dev.oneo.nsgo.play_integrity_project meta-data for package attest.
+	PlayIntegrityProject int64
 	// Permissions are the permissions the app asks for beyond the
 	// runtime's, by their full names.
 	Permissions []string
+	// MinSDK replaces the runtime's minSdkVersion when it is set.
+	MinSDK int
 	// TargetSDK replaces the runtime's targetSdkVersion when it is set.
 	TargetSDK int
+	// InstallChannel records the distribution channel in the APK Signature
+	// Scheme v2 Signing Block (for example, "appgallery" or "taptap").
+	InstallChannel string
 	// Cleartext permits plain HTTP to any host, overriding loopback-only policy.
 	Cleartext bool
 	// LoopbackCleartext permits HTTP only to loopback when Cleartext is false.
@@ -60,6 +68,8 @@ type Manifest struct {
 	BackgroundDownloads bool
 	// DataSync declares the runtime's generic dataSync foreground service (mobile.StartDataSync) and its permissions.
 	DataSync bool
+	// MediaPlayback declares the runtime's mediaPlayback foreground service (MediaPlaybackService) and its permissions.
+	MediaPlayback bool
 	// Motion declares the finite shortService for explicit background motion.
 	Motion bool
 	// Location declares the runtime's LocationService, the location foreground service a background location stream runs in (core.LocationOptions.Background), for an app whose Permissions name FOREGROUND_SERVICE_LOCATION; an app without it declares no such service, which Google Play would ask it to justify.
@@ -70,6 +80,9 @@ type Manifest struct {
 	Game bool
 	// Gamepad declares an optional gamepad and touchscreen.
 	Gamepad bool
+	// PlayGamesServerClientID writes dev.oneo.nsgo.play_games_server_client_id
+	// into the manifest for gameservices.IdentityProof on Android.
+	PlayGamesServerClientID string
 	// AssetPacks are separately delivered modules of an Android App Bundle.
 	AssetPacks []AssetPack
 }
@@ -86,6 +99,12 @@ var recordingPermissions = []string{
 var dataSyncPermissions = []string{
 	"android.permission.FOREGROUND_SERVICE",
 	"android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+	"android.permission.POST_NOTIFICATIONS",
+}
+
+var mediaPlaybackPermissions = []string{
+	"android.permission.FOREGROUND_SERVICE",
+	"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
 	"android.permission.POST_NOTIFICATIONS",
 }
 
@@ -197,6 +216,7 @@ var foregroundServiceTypes = map[string]uint32{
 const (
 	RecordingService     = "dev.oneo.nsgo.RecordingService"
 	DataSyncService      = "dev.oneo.nsgo.DataSyncService"
+	MediaPlaybackService = "dev.oneo.nsgo.MediaPlaybackService"
 	OverlayService       = "dev.oneo.nsgo.OverlayService"
 	LocationService      = "dev.oneo.nsgo.LocationService"
 	MotionService        = "dev.oneo.nsgo.MotionService"
@@ -352,6 +372,18 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 		setAttr(meta, androidNS, "value", m.CrashReportBuild)
 		app.kids = append(app.kids, meta)
 	}
+	if m.PlayIntegrityProject > 0 {
+		meta := &node{name: xml.Name{Local: "meta-data"}}
+		setAttr(meta, androidNS, "name", "dev.oneo.nsgo.play_integrity_project")
+		setAttr(meta, androidNS, "value", strconv.FormatInt(m.PlayIntegrityProject, 10))
+		app.kids = append(app.kids, meta)
+	}
+	if m.PlayGamesServerClientID != "" {
+		meta := &node{name: xml.Name{Local: "meta-data"}}
+		setAttr(meta, androidNS, "name", "dev.oneo.nsgo.play_games_server_client_id")
+		setAttr(meta, androidNS, "value", m.PlayGamesServerClientID)
+		app.kids = append(app.kids, meta)
+	}
 	if p := child(app, "provider"); p != nil {
 		// Each app's provider needs an authority of its own.
 		setAttr(p, androidNS, "authorities", m.Package+".nsgo.files")
@@ -420,6 +452,9 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 	if m.DataSync {
 		perms = append(slices.Clip(perms), dataSyncPermissions...)
 	}
+	if m.MediaPlayback {
+		perms = append(slices.Clip(perms), mediaPlaybackPermissions...)
+	}
 	for _, perm := range perms {
 		if err := validPermission(perm); err != nil {
 			return nil, err
@@ -440,6 +475,9 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 	}
 	if m.DataSync {
 		app.kids = append(app.kids, foregroundService(DataSyncService, "dataSync"))
+	}
+	if m.MediaPlayback {
+		app.kids = append(app.kids, foregroundService(MediaPlaybackService, "mediaPlayback"))
 	}
 	if m.Location {
 		app.kids = append(app.kids, foregroundService(LocationService, "location"))
@@ -468,12 +506,17 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 		setAttr(use, androidNS, "required", "false")
 		app.kids = append(app.kids, use)
 	}
-	if m.TargetSDK > 0 {
+	if m.MinSDK > 0 || m.TargetSDK > 0 {
 		sdk := child(root, "uses-sdk")
 		if sdk == nil {
 			return nil, errors.New("manifest: no uses-sdk element")
 		}
-		setAttr(sdk, androidNS, "targetSdkVersion", strconv.Itoa(m.TargetSDK))
+		if m.MinSDK > 0 {
+			setAttr(sdk, androidNS, "minSdkVersion", strconv.Itoa(m.MinSDK))
+		}
+		if m.TargetSDK > 0 {
+			setAttr(sdk, androidNS, "targetSdkVersion", strconv.Itoa(m.TargetSDK))
+		}
 	}
 	return root, nil
 }

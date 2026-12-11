@@ -359,7 +359,7 @@ func (sg *screenWebGL) item(v *view, it *driver.MountItem) bool {
 	case driver.ItemDelete:
 		sg.release(v)
 	case driver.ItemShader:
-		sh := it.Shader
+		sh := it.Shader()
 		if sh == nil || sh.Program == nil || (sh.Role != driver.ShaderFill && sh.Role != driver.ShaderEffect) {
 			// Transitions and screen shaders show the views as they are.
 			if g := sg.views[v]; g != nil {
@@ -373,14 +373,14 @@ func (sg *screenWebGL) item(v *view, it *driver.MountItem) bool {
 	case driver.ItemShaderInput, driver.ItemShaderTransition:
 		sg.gm.invalidate()
 	case driver.ItemGPU:
-		if v.kind != driver.KindGPU || it.GPU == nil {
+		if v.kind != driver.KindGPU || it.GPU() == nil {
 			return true
 		}
 		g := sg.view(v)
 		if g.gpu == nil {
 			g.gpu = &glGPU{ctrl: webgl.NewController(v.id)}
 		}
-		g.gpu.ctrl.Configure(*it.GPU)
+		g.gpu.ctrl.Configure(*it.GPU())
 		if g.gpu.ctrl.State == webgl.StateUninitialized {
 			g.gpu.due = true
 		}
@@ -531,7 +531,12 @@ func (sg *screenWebGL) draw(it glItem, fresh bool) {
 		ov := g.shader.Overflow
 		tw, th := w+2*ov, h+2*ov
 		pic := glTexture{tex: g.pictureTex, w: float64(g.picture.width), h: float64(g.picture.height)}
-		if sg.render(it.v, g, tw, th, func(i int) (glTexture, bool) { return pic, i == 0 }) {
+		if sg.render(it.v, g, tw, th, func(i int) (glTexture, bool) {
+			if slot := g.shader.PictureSlot(i); slot >= 0 {
+				return pic, slot == 0
+			}
+			return sg.shaderImage(it.v, g, i)
+		}) {
 			sg.blitTexture(g.target.tex, it.mat.times(affine{1, 0, 0, 1, -ov, -ov}), tw, th, true, it.clip, it.alpha)
 		}
 	}
@@ -921,7 +926,7 @@ func (sg *screenWebGL) render(v *view, g *glView, w, h float64, textures func(i 
 
 // shaderImage is the texture of image i a shader view's program reads, false while it loads or where there is none.
 func (sg *screenWebGL) shaderImage(v *view, g *glView, i int) (glTexture, bool) {
-	if i >= len(g.shader.Images) {
+	if i >= len(g.shader.Images) || g.shader.Images[i].Empty() {
 		return glTexture{}, false
 	}
 	t, _, ok := sg.texture(g.shader.Images[i], v.id)

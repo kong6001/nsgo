@@ -84,7 +84,7 @@ func Msg(id objc.ID, sel objc.SEL, args ...uintptr) uintptr {
 		r, _, _ := purego.SyscallN(msgSend, uintptr(id), uintptr(sel), args[0], args[1], args[2], args[3])
 		return r
 	}
-	var all [8]uintptr
+	var all [12]uintptr
 	if len(args) > len(all)-2 {
 		panic("apple: too many arguments to Msg")
 	}
@@ -109,6 +109,26 @@ func OnMain(fn func()) {
 	if first {
 		dispatchAsyncF(mainQueue, 0, mainWork)
 	}
+}
+
+// IsMainThread reports whether the caller is currently executing on the main thread.
+func IsMainThread() bool {
+	return objc.Send[bool](objc.ID(Class("NSThread")), objc.RegisterName("isMainThread"))
+}
+
+// OnMainSync runs fn on the main thread and waits until it returns. When the
+// caller is already on the main thread, fn runs inline.
+func OnMainSync(fn func()) {
+	if IsMainThread() {
+		fn()
+		return
+	}
+	done := make(chan struct{})
+	OnMain(func() {
+		defer close(done)
+		fn()
+	})
+	<-done
 }
 
 func runMain() {
@@ -173,7 +193,7 @@ func Observe(center, name objc.ID, fn func(note objc.ID)) (stop func()) {
 // Global reads the global object, such as an NSString constant, that
 // framework at path exports as name; 0 when it has none.
 func Global(path, name string) objc.ID {
-	lib, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	lib, err := loadOptional(path)
 	if err != nil {
 		return 0
 	}

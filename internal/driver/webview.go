@@ -1,11 +1,15 @@
 package driver
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -198,6 +202,14 @@ type WebConfig struct {
 	// Incognito keeps website data in memory for this view. Platforms read
 	// this when the native view is first made.
 	Incognito bool
+	// DataStore names a persistent website data store kept apart from the
+	// app's default store and from other named stores. Empty uses the
+	// default store; Incognito takes precedence. Platforms read this when
+	// the native view is first made.
+	DataStore string
+	// Proxy routes network traffic through a proxy server. Platforms read
+	// this when the native view is first made.
+	Proxy WebProxy
 	// SchemeHandlers are app-owned URL schemes and their responders.
 	// Platforms read them when the native view is first made.
 	SchemeHandlers map[string]WebSchemeHandler
@@ -224,6 +236,259 @@ type WebConfig struct {
 	// Media is what the pages may capture through getUserMedia; the
 	// platform refuses the rest as the page asks.
 	Media WebMedia
+	// Subresources, when set, are the only subresources the pages may load; the platform refuses the rest as they start. Platforms read it when the native view is first made.
+	Subresources *WebSubresources
+}
+
+// WebProxy routes a web view's network traffic through a proxy server.
+type WebProxy struct {
+	// URL is the proxy server URL: "http://host:port", "https://host:port" or "socks5://host:port".
+	// Empty uses the system's default network settings.
+	URL string
+	// Bypass lists hosts or domain patterns that connect directly instead of through the proxy,
+	// such as "localhost", "127.0.0.1" or "*.internal".
+	Bypass []string
+}
+
+// Equal reports whether p and q name the same proxy configuration.
+func (p WebProxy) Equal(q WebProxy) bool {
+	return p.URL == q.URL && slices.Equal(p.Bypass, q.Bypass)
+}
+
+// Clone copies p so later changes to its Bypass slice do not affect what a backend holds.
+func (p WebProxy) Clone() WebProxy {
+	return WebProxy{URL: p.URL, Bypass: slices.Clone(p.Bypass)}
+}
+
+// ParsedWebProxy is a validated, normalized WebProxy ready for a backend.
+type ParsedWebProxy struct {
+	Scheme   string // "http", "https" or "socks5"
+	Host     string // unbracketed hostname or IP literal
+	Port     string // numeric port 1..65535
+	Username string
+	Password string
+	HasAuth  bool
+	Bypass   []string
+}
+
+// joinHostPort formats host and port without importing net (keeping core free of net).
+func joinHostPort(host, port string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
+}
+
+// ServerURL returns "scheme://host:port" without credentials (with IPv6 hosts bracketed).
+func (p ParsedWebProxy) ServerURL() string {
+	if p.Scheme == "" {
+		return ""
+	}
+	return p.Scheme + "://" + joinHostPort(p.Host, p.Port)
+}
+
+// URI returns the full proxy URI including optional userinfo.
+func (p ParsedWebProxy) URI() string {
+	if p.Scheme == "" {
+		return ""
+	}
+	u := url.URL{Scheme: p.Scheme, Host: joinHostPort(p.Host, p.Port)}
+	if p.HasAuth {
+		if p.Password != "" {
+			u.User = url.UserPassword(p.Username, p.Password)
+		} else {
+			u.User = url.User(p.Username)
+		}
+	}
+	return u.String()
+}
+
+// ParseWebProxy validates p and returns its normalized components. An empty URL returns a zero ParsedWebProxy and nil error.
+func ParseWebProxy(p WebProxy) (ParsedWebProxy, error) {
+	if p.URL == "" {
+		return ParsedWebProxy{}, nil
+	}
+	badChars := func(s string) bool {
+		return strings.ContainsFunc(s, func(r rune) bool {
+			return r <= 0x20 || r == 0x7f || r == '"' || r == '\'' || r == ';'
+		})
+	}
+	if badChars(p.URL) {
+		return ParsedWebProxy{}, fmt.Errorf("nsgo: invalid web view proxy URL %q", p.URL)
+	}
+	u, err := url.Parse(p.URL)
+	if err != nil || u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ParsedWebProxy{}, fmt.Errorf("nsgo: invalid web view proxy URL %q", p.URL)
+	}
+	var scheme, defaultPort string
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		scheme, defaultPort = "http", "80"
+	case "https":
+		scheme, defaultPort = "https", "443"
+	case "socks5", "socks5h":
+		scheme, defaultPort = "socks5", "1080"
+	default:
+		return ParsedWebProxy{}, fmt.Errorf("nsgo: unsupported web view proxy scheme %q (want http, https or socks5)", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" || badChars(host) {
+		return ParsedWebProxy{}, fmt.Errorf("nsgo: web view proxy URL %q has no host", p.URL)
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultPort
+	} else {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return ParsedWebProxy{}, fmt.Errorf("nsgo: web view proxy URL %q has invalid port %q", p.URL, port)
+		}
+		port = strconv.Itoa(n)
+	}
+	out := ParsedWebProxy{Scheme: scheme, Host: host, Port: port}
+	if u.User != nil {
+		out.HasAuth = true
+		out.Username = u.User.Username()
+		out.Password, _ = u.User.Password()
+	}
+	for _, entry := range p.Bypass {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if badChars(entry) {
+			return ParsedWebProxy{}, fmt.Errorf("nsgo: invalid web view proxy bypass rule %q", entry)
+		}
+		out.Bypass = append(out.Bypass, entry)
+	}
+	return out, nil
+}
+
+// WebDataStoreKey returns a deterministic, filesystem- and profile-safe ASCII key for a named web view data store.
+func WebDataStoreKey(name string) string {
+	sum := sha256.Sum256([]byte("nsgo-web-datastore:" + name))
+	return "nsgo-" + hex.EncodeToString(sum[:16])
+}
+
+// WebDataStoreUUID returns a deterministic RFC 9562 UUIDv8 string for a named web view data store, used by Apple's WKWebsiteDataStore(forIdentifier:).
+func WebDataStoreUUID(name string) string {
+	sum := sha256.Sum256([]byte("nsgo-web-datastore-uuid:" + name))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x80 // version 8
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122/9562 variant
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// WebProxyKey returns a deterministic ASCII key identifying p, used to isolate per-proxy WebView2 environments on Windows.
+func WebProxyKey(p ParsedWebProxy) string {
+	h := sha256.New()
+	h.Write([]byte("nsgo-web-proxy:"))
+	h.Write([]byte(p.URI()))
+	for _, b := range p.Bypass {
+		h.Write([]byte{0})
+		h.Write([]byte(b))
+	}
+	return "proxy-" + hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// WebSubresources says what a web view's pages may load besides the top-level page: scripts, stylesheets, images, fonts, media, fetch and XMLHttpRequest, WebSockets and frames.
+type WebSubresources struct {
+	// Hosts are the hosts of the http, https, ws and wss URLs allowed: "*", "*.example.com", which leaves out example.com itself, or a host.
+	Hosts []string
+	// Schemes are the other schemes allowed, such as "data" and "blob", in any case. Windows and Android load data: and blob: URLs whether or not Schemes names them, as WebView2 and Android WebView raise no request for them to refuse.
+	Schemes []string
+}
+
+// Allows reports whether a page may load rawURL as a subresource; a nil p allows everything.
+func (p *WebSubresources) Allows(rawURL string) bool {
+	if p == nil {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if webHostSchemes[scheme] {
+		return AllowsHost(p.Hosts, u.Hostname())
+	}
+	return slices.ContainsFunc(p.Schemes, func(s string) bool { return strings.EqualFold(s, scheme) })
+}
+
+// Equal reports whether p and q allow the same.
+func (p *WebSubresources) Equal(q *WebSubresources) bool {
+	if p == nil || q == nil {
+		return p == q
+	}
+	return slices.Equal(p.Hosts, q.Hosts) && slices.Equal(p.Schemes, q.Schemes)
+}
+
+// webHostSchemes are the schemes WebSubresources.Hosts govern.
+var webHostSchemes = map[string]bool{"http": true, "https": true, "ws": true, "wss": true}
+
+// ContentRules is p as a WebKit content rule list (WKContentRuleList, WebKitUserContentFilter): block every load, then let the top frame's document, the allowed hosts and the allowed schemes through. WebKit's url-filter has no alternation, so each scheme and host takes a rule of its own.
+func (p *WebSubresources) ContentRules() string {
+	type trigger struct {
+		URLFilter    string   `json:"url-filter"`
+		ResourceType []string `json:"resource-type,omitempty"`
+		LoadContext  []string `json:"load-context,omitempty"`
+	}
+	type action struct {
+		Type string `json:"type"`
+	}
+	type rule struct {
+		Trigger trigger `json:"trigger"`
+		Action  action  `json:"action"`
+	}
+	allow := func(filter string) rule { return rule{trigger{URLFilter: filter}, action{"ignore-previous-rules"}} }
+	rules := []rule{
+		{trigger{URLFilter: ".*"}, action{"block"}},
+		{trigger{URLFilter: ".*", ResourceType: []string{"document"}, LoadContext: []string{"top-frame"}}, action{"ignore-previous-rules"}},
+	}
+	for _, host := range p.Hosts {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		var re string
+		switch suffix, sub := strings.CutPrefix(host, "*."); {
+		case host == "*":
+			re = ""
+		case sub:
+			re = `([^/@]*@)?[^/:@]*\.` + regexp.QuoteMeta(suffix) + "[:/]"
+		default:
+			re = `([^/@]*@)?` + regexp.QuoteMeta(host) + "[:/]"
+		}
+		for _, scheme := range []string{"https?", "wss?"} {
+			rules = append(rules, allow("^"+scheme+"://"+re))
+		}
+	}
+	for _, scheme := range p.Schemes {
+		rules = append(rules, allow("^"+regexp.QuoteMeta(strings.ToLower(scheme))+":"))
+	}
+	data, _ := json.Marshal(rules)
+	return string(data)
+}
+
+// ContentSecurityPolicy is p as a Content-Security-Policy for a document the platform writes itself: every fetch directive allows only p's sources, while the page's inline scripts and styles, which are no subresources, keep running.
+func (p *WebSubresources) ContentSecurityPolicy() string {
+	var sources []string
+	for _, host := range p.Hosts {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if host == "*" {
+			sources = append(sources, "http:", "https:", "ws:", "wss:")
+			continue
+		}
+		for _, scheme := range []string{"http", "https", "ws", "wss"} {
+			sources = append(sources, scheme+"://"+host)
+		}
+	}
+	for _, scheme := range p.Schemes {
+		sources = append(sources, strings.ToLower(scheme)+":")
+	}
+	list := strings.Join(sources, " ")
+	if list == "" {
+		list = "'none'"
+	}
+	return "default-src " + list + "; script-src " + strings.TrimPrefix(list+" ", "'none' ") + "'unsafe-inline' 'unsafe-eval'; style-src " + strings.TrimPrefix(list+" ", "'none' ") + "'unsafe-inline'"
 }
 
 // WebUserAgent appends suffix to base with one separating space.
@@ -375,19 +640,35 @@ const (
 	WebSendInput
 	// WebLoad loads the WebSource in Data, even when it equals the current source. The current WebConfig's request headers still apply.
 	WebLoad
+	// WebSnapshotPage renders the page to a PNG, as Data, a *WebSnapshot, asks, and answers Count with EventFiles (CaptureResult), or with NoWebSnapshot where the platform cannot.
+	WebSnapshotPage
 )
+
+// WebSnapshot is what a WebSnapshot command renders: the page's whole document when FullPage is set, else its viewport, either at the surface's pixel scale.
+type WebSnapshot struct {
+	FullPage bool
+}
+
+// NoWebSnapshot is how a platform that cannot render a web view's page reports it.
+const NoWebSnapshot = "this platform cannot render a web view's page"
 
 // WebInput is input a web view's page takes as the user's hands give it:
 // its events are trusted (isTrusted), which no script it runs can make.
 type WebInput struct {
 	Kind WebInputKind
-	// Point is a click's, in CSS pixels from the viewport's top left, as
-	// getBoundingClientRect reports.
+	// Point is where pointer input is, in CSS pixels from the viewport's top left, as getBoundingClientRect reports.
 	Point Point
+	// Button is what a click, a down or an up presses, none being the primary (left) button, and what a move holds down: none hovers, another drags.
+	Button MouseButton
+	// Clicks is a click's count: 0 or 1 is a single click, 2 a double click, each press before it sent as the user's would be.
+	Clicks int
+	// Delta is how far a wheel scrolls, in CSS pixels, as WheelEvent.deltaX and deltaY report: positive is right and down.
+	Delta Point
+	// Modifiers are the modifier keys held for a key or pointer input.
+	Modifiers Modifiers
 	// Text is what WebInputText types.
 	Text string
-	// Key is what WebInputKey presses, as KeyboardEvent.key names it:
-	// Enter, Tab, Escape or Backspace.
+	// Key is what WebInputKey presses, as KeyboardEvent.key names it: a character, or Enter, Tab, Escape, Backspace, Delete, ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End, PageUp, PageDown or F1 to F12.
 	Key string
 }
 
@@ -395,13 +676,84 @@ type WebInput struct {
 type WebInputKind uint8
 
 const (
-	// WebInputClick is a primary click at Point.
+	// WebInputClick presses and releases Button at Point, Clicks times.
 	WebInputClick WebInputKind = iota
 	// WebInputText types Text into what has the page's focus.
 	WebInputText
 	// WebInputKey presses and releases Key.
 	WebInputKey
+	// WebInputMove moves the pointer to Point, holding Button.
+	WebInputMove
+	// WebInputDown presses Button at Point, starting a drag.
+	WebInputDown
+	// WebInputUp releases Button at Point, ending a drag.
+	WebInputUp
+	// WebInputWheel turns the wheel by Delta at Point.
+	WebInputWheel
 )
+
+// WebInputFeatures are the trusted input a platform's web views take beyond what Environment.CanSendInput reports: a primary click, text and a key without modifiers.
+type WebInputFeatures uint8
+
+const (
+	// WebInputFeatureButtons is the secondary and middle buttons.
+	WebInputFeatureButtons WebInputFeatures = 1 << iota
+	// WebInputFeatureMultiClick is a click's count above one.
+	WebInputFeatureMultiClick
+	// WebInputFeatureKeyModifiers is modifier keys held for a key.
+	WebInputFeatureKeyModifiers
+	// WebInputFeaturePointerModifiers is modifier keys held for pointer input.
+	WebInputFeaturePointerModifiers
+	// WebInputFeatureHover is a move with no button held.
+	WebInputFeatureHover
+	// WebInputFeatureDrag is a down, an up and a move holding a button.
+	WebInputFeatureDrag
+	// WebInputFeatureWheel is the wheel.
+	WebInputFeatureWheel
+
+	// WebInputFeaturesAll is every feature.
+	WebInputFeaturesAll = WebInputFeatureButtons | WebInputFeatureMultiClick | WebInputFeatureKeyModifiers | WebInputFeaturePointerModifiers | WebInputFeatureHover | WebInputFeatureDrag | WebInputFeatureWheel
+)
+
+// Gives reports whether a platform with f delivers in. The back and forward buttons are never delivered.
+func (f WebInputFeatures) Gives(in WebInput) bool {
+	var need WebInputFeatures
+	switch in.Kind {
+	case WebInputText:
+		return true
+	case WebInputKey:
+		if in.Modifiers != (Modifiers{}) {
+			need = WebInputFeatureKeyModifiers
+		}
+		return f&need == need
+	case WebInputClick:
+		if in.Clicks > 1 {
+			need = WebInputFeatureMultiClick
+		}
+	case WebInputDown, WebInputUp:
+		need = WebInputFeatureDrag
+	case WebInputMove:
+		need = WebInputFeatureHover
+		if in.Button != MouseButtonNone {
+			need = WebInputFeatureDrag
+		}
+	case WebInputWheel:
+		need = WebInputFeatureWheel
+	default:
+		return false
+	}
+	switch in.Button {
+	case MouseButtonNone, MouseButtonLeft:
+	case MouseButtonRight, MouseButtonMiddle:
+		need |= WebInputFeatureButtons
+	default:
+		return false
+	}
+	if in.Modifiers != (Modifiers{}) {
+		need |= WebInputFeaturePointerModifiers
+	}
+	return f&need == need
+}
 
 // WebBridge is the script a platform runs at the start of every page
 // before the app's, given post, the JavaScript expression of a function

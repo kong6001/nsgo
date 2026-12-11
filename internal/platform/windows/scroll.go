@@ -131,8 +131,8 @@ func (w *window) wheelZoom(p driver.Point, delta int16) bool {
 		focus := v.surfacePoint(p)
 		z := v.zoomScale()
 		center := scrollbar.ContentAt(v.offset, focus, z)
-		// Positive wheel delta (away from user) zooms in.
-		next := scrollbar.LimitZoom(&v.scroll, scrollbar.WheelZoom(z, -float64(delta)/120*float64(wheelNotch)), false)
+		// Positive wheel delta (away from user) zooms in, a notch by the default three lines whatever the user set.
+		next := scrollbar.LimitZoom(&v.scroll, scrollbar.WheelZoom(z, -float64(delta)/120*float64(3*wheelLine)), false)
 		at := scrollbar.ClampZoomOffset(&v.scroll, v.frame.Size, v.size, scrollbar.OffsetFor(center, focus, next), next)
 		if next != z || at != v.offset {
 			v.zoom = next
@@ -243,6 +243,9 @@ func (w *window) releaseBar() {
 		return
 	}
 	d.v.barShown = time.Now()
+	if d.virtual {
+		w.redrawView(d.v)
+	}
 	w.scrollEvent(d.v, driver.EventScrollDragEnd)
 	w.settle(d.v, 0)
 }
@@ -284,9 +287,9 @@ func (w *window) showBar(v *view) {
 	}
 }
 
-// scrollBy moves v's offset by d unclamped, carrying a snap or a bar
-// drag in flight along: the core keeps the visible content in place as
-// rows above it change size.
+// scrollBy moves v's offset by d unclamped, carrying a finger's drag, a
+// glide, a snap or a bar drag in flight along: the core keeps the visible
+// content in place as rows above it change size.
 func (w *window) scrollBy(v *view, d driver.Point) {
 	var drag *scrollbar.Drag
 	if b := w.barDrag; b != nil && b.v == v {
@@ -294,6 +297,14 @@ func (w *window) scrollBy(v *view, d driver.Point) {
 	}
 	if v.wheeling != nil {
 		scrollbar.RebaseOffset(&v.scroll, v.offset, d, v.wheeling, nil)
+	}
+	by := scrollbar.Along(&v.scroll, d)
+	if t := w.touching; t != nil {
+		t.Shift(v, by)
+	}
+	if m := v.glide; m != nil {
+		m.Shift(by)
+		m.Fit(&v.scroll, v.frame.Size, v.size, v.refreshing, time.Now())
 	}
 	w.moveOffset(v, scrollbar.RebaseOffset(&v.scroll, v.offset, d, v.scrolling, drag))
 }

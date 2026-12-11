@@ -107,6 +107,7 @@ func newLiveApp(tb testing.TB) *App {
 	a := &App{
 		t:               tb,
 		Clock:           core.NewManualClock(time.Now()),
+		Permissions:     map[core.Permission]core.PermissionStatus{},
 		views:           map[driver.NodeID]*View{},
 		edits:           map[driver.NodeID]uint32{},
 		anim:            driver.NewAnimator(func(driver.Event) {}),
@@ -237,8 +238,8 @@ func (f *followed) Batch(b *driver.MountBatch) {
 	closed := f.closed
 	if !closed {
 		for _, it := range b.Items {
-			if it.Kind == driver.ItemOpenSurface && it.Surface != nil {
-				if it.Surface.Kind != driver.SurfaceScene {
+			if it.Kind == driver.ItemOpenSurface && it.Surface() != nil {
+				if it.Surface().Kind != driver.SurfaceScene {
 					f.opensSurfaces = true
 					if f.key.id == 0 && !f.hasWinID && g.ownZero == nil {
 						f.winID, f.hasWinID, f.own = 0, true, true
@@ -246,8 +247,8 @@ func (f *followed) Batch(b *driver.MountBatch) {
 						g.byWindow[0] = f
 					}
 				}
-				o := g.follow(surfaceKey{graph: f.key.graph, id: it.Surface.ID})
-				o.opened, o.kind, o.title = true, it.Surface.Kind, it.Surface.Title
+				o := g.follow(surfaceKey{graph: f.key.graph, id: it.Surface().ID})
+				o.opened, o.kind, o.title = true, it.Surface().Kind, it.Surface().Title
 			}
 			if it.Kind == driver.ItemDockMenu {
 				g.dock = f
@@ -328,6 +329,9 @@ func (g *agent) Do(request []byte) []byte {
 	} else if req.Method == automation.ListAppTools {
 		result, err := g.appTool(req)
 		answer = automation.Reply(req.ID, result, err)
+	} else if req.Method == automation.ListAppResources {
+		result, err := g.appResource(req)
+		answer = automation.Reply(req.ID, result, err)
 	} else {
 		g.work.Lock()
 		result, err := g.do(req)
@@ -339,6 +343,9 @@ func (g *agent) Do(request []byte) []byte {
 }
 
 func (g *agent) do(req automation.Request) (any, *automation.Error) {
+	if req.Method == automation.ReadAppResource {
+		return g.appResource(req)
+	}
 	params := automation.Params[req.Method]
 	switch req.Method {
 	case automation.Status, automation.Logs, automation.Reload, automation.Record, automation.Export:
@@ -1122,10 +1129,10 @@ func (noSurface) ChoosePopup(uint32) error                                  { re
 func (noSurface) Screenshot() ([]byte, error)                               { return nil, errNoWindow }
 func (noSurface) Animating() bool                                           { return false }
 func (noSurface) Resize(driver.Size) error                                  { return errNoWindow }
-func (noSurface) SetEnvironment(driver.Environment) error                   { return errNoWindow }
+func (noSurface) SetEnvironment(testhost.EnvironmentPin) error              { return errNoWindow }
 func (noSurface) Sync()                                                     {}
 
-// liveTB is the testing.TB the agent's models run steps with: what fails a step panics with a liveFailure, which try turns into the request's error, as tsxtest's appTB does for a TSX test's steps.
+// liveTB is the testing.TB the agent's models run steps with: what fails a step panics with a liveFailure, which try turns into the request's error, as nsgo-tsx's tsxtest appTB does for a TSX test's steps.
 type liveTB struct{ testing.TB }
 
 // liveFailure is why a step could not be taken.

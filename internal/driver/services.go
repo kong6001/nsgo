@@ -236,7 +236,8 @@ type SurfaceConfig struct {
 	// platform's default.
 	Width, Height Points
 	// Frame, when it moves, places a window instead of centering it,
-	// kept on a screen (WindowFrame.OnScreen).
+	// kept on a screen (WindowFrame.OnScreen), or places a panel at that
+	// exact screen rectangle without clamping into the visible frame.
 	Frame WindowFrame
 	// Hidden opens it without showing it, as panels open.
 	Hidden bool
@@ -251,6 +252,8 @@ type SurfaceConfig struct {
 	HideOnBlur bool
 	// NoActivate keeps a panel from ever taking the keyboard or activating the app, shown, focused or clicked.
 	NoActivate bool
+	// NoAnimation turns off the platform's show and hide transition for a panel (NSWindowAnimationBehaviorNone on macOS, DWMWA_TRANSITIONS_FORCEDISABLED on Windows).
+	NoAnimation bool
 	// Dock attaches a panel to a display's usable edge instead of an anchor rectangle.
 	Dock PanelDock
 	// PointerEvents is where a window or a panel takes the pointer (WindowSetPointerEvents).
@@ -268,6 +271,8 @@ type SurfaceConfig struct {
 	// TitleBar and TitleBarHeight open a window with its title bar so, applied before it first shows, as WindowSetTitleBar's TitleBar and Height set it later, so a hidden title bar never shows the system's first; the platform reports the area its controls keep in Environment.TitleBar from its first report.
 	TitleBar       TitleBarStyle
 	TitleBarHeight Points
+	// NativeInactiveAppearance lets macOS draw inactive chrome and Liquid Glass normally.
+	NativeInactiveAppearance bool
 	// Tray is the tray icon a SurfaceTrayIcon draws.
 	Tray uint32
 	// Scene is the platform's number for the scene a SurfaceScene shows in, EventOpenScene's Count.
@@ -310,9 +315,12 @@ type WindowCommand struct {
 	Constraints WindowConstraints
 	// Anchor is the tray icon WindowShow shows a panel under.
 	Anchor uint32
-	// AnchorBounds is the rectangle, in the screen coordinates of DisplayInfo, that WindowShow and WindowSetAnchor place a panel beside, on Placement's side; WindowPlaceDefault places none.
+	// BlurTray is the tray icon whose click showed a panel (WindowShow or WindowOrderFront), so a HideOnBlur panel that hides when that icon is clicked does not let the same click show it again; zero falls back to Anchor.
+	BlurTray uint32
+	// AnchorBounds is the rectangle, in the screen coordinates of DisplayInfo, that WindowShow and WindowSetAnchor place a panel beside, on Placement's side aligned by Align; WindowPlaceDefault places none.
 	AnchorBounds Bounds
 	Placement    WindowPlacement
+	Align        WindowAlign
 	// Workspaces are what WindowSetWorkspaces sets.
 	Workspaces WindowWorkspaces
 	// PointerEvents is what WindowSetPointerEvents sets.
@@ -331,19 +339,19 @@ type WindowControlsStyle uint8
 const (
 	// WindowControlsDefault keeps NSGo's compact caption buttons.
 	WindowControlsDefault WindowControlsStyle = iota
-	// WindowControlsSystem uses the host desktop's full-width caption buttons.
+	// WindowControlsSystem uses Windows 11's full-height caption buttons.
 	WindowControlsSystem
 )
 
 // WindowControls is how a hidden title bar shows the system's window
 // controls: macOS's traffic lights and the caption buttons NSGo draws on
-// Windows. Linux draws none.
+// Windows and Linux.
 type WindowControls struct {
 	// Hidden takes the controls away for the app to draw its own, which
 	// call MinimizeWindow, ToggleMaximize and CloseWindow; Env.TitleBar
 	// then reports no width at its ends.
 	Hidden bool
-	// Style chooses Windows' caption-button geometry and colors. It is ignored on macOS and Linux.
+	// Style chooses the geometry and colors of the caption buttons NSGo draws on Windows and Linux. It is ignored on macOS.
 	Style WindowControlsStyle
 	// TrafficLights puts the top left corner of macOS's close button
 	// this far from the window's top left corner, in points, the other
@@ -941,18 +949,18 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 		c.Items = []ClipboardItem{{Representations: []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}}}
 		c.ChangeCount++
 	case ItemSetClipboardImage:
-		data, _ := it.Data.([]byte)
+		data, _ := it.Data().([]byte)
 		c.Text, c.Image, c.Files = "", data, nil
 		c.Items = nil
 		c.ChangeCount++
 	case ItemSetClipboardItems:
-		items, _ := it.Data.([]ClipboardItem)
+		items, _ := it.Data().([]ClipboardItem)
 		c.setItems(items)
 		if it.Count != 0 {
 			return Event{Kind: EventClipboard, Count: it.Count, Data: ClipboardResult{}}, true, true
 		}
 	case ItemSetClipboardFiles:
-		paths, _ := it.Data.([]string)
+		paths, _ := it.Data().([]string)
 		c.Text, c.Image, c.Items, c.Files = "", nil, nil, nil
 		for _, path := range paths {
 			c.Files = append(c.Files, FilePathURL(path))

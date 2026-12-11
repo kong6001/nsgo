@@ -1,7 +1,10 @@
 package web
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/webgl"
@@ -36,14 +39,16 @@ func gpuEnvSupported(hasNavigatorGPU, hasWebGL2 bool) bool {
 // --- WebGPU constants and descriptor mappings ---
 
 const (
-	webgpuBufMapRead  uint32 = 0x0001
-	webgpuBufMapWrite uint32 = 0x0002
-	webgpuBufCopySrc  uint32 = 0x0004
-	webgpuBufCopyDst  uint32 = 0x0008
-	webgpuBufIndex    uint32 = 0x0010
-	webgpuBufVertex   uint32 = 0x0020
-	webgpuBufUniform  uint32 = 0x0040
-	webgpuBufStorage  uint32 = 0x0080
+	webgpuBufMapRead      uint32 = 0x0001
+	webgpuBufMapWrite     uint32 = 0x0002
+	webgpuBufCopySrc      uint32 = 0x0004
+	webgpuBufCopyDst      uint32 = 0x0008
+	webgpuBufIndex        uint32 = 0x0010
+	webgpuBufVertex       uint32 = 0x0020
+	webgpuBufUniform      uint32 = 0x0040
+	webgpuBufStorage      uint32 = 0x0080
+	webgpuBufIndirect     uint32 = 0x0100
+	webgpuBufQueryResolve uint32 = 0x0200
 
 	webgpuTexCopySrc          uint32 = 0x01
 	webgpuTexCopyDst          uint32 = 0x02
@@ -56,6 +61,35 @@ const (
 
 	webgpuMapRead uint32 = 0x0001
 )
+
+type webgpuTimedPass struct {
+	label     string
+	passIndex int
+	queryID   driver.GPUID
+}
+
+// decodeWebGPUTimestamps converts pairs of little-endian uint64 nanosecond timestamps resolved from a WebGPU timestamp GPUQuerySet into driver.GPUPassTiming entries.
+func decodeWebGPUTimestamps(raw []byte, passes []webgpuTimedPass) []driver.GPUPassTiming {
+	if len(passes) == 0 || len(raw) < len(passes)*16 {
+		return nil
+	}
+	out := make([]driver.GPUPassTiming, len(passes))
+	for i, p := range passes {
+		start := binary.LittleEndian.Uint64(raw[i*16 : i*16+8])
+		end := binary.LittleEndian.Uint64(raw[i*16+8 : i*16+16])
+		var dur time.Duration
+		if end > start {
+			dur = time.Duration(min(end-start, math.MaxInt64))
+		}
+		out[i] = driver.GPUPassTiming{
+			Label:     p.label,
+			PassIndex: p.passIndex,
+			QueryID:   p.queryID,
+			Duration:  dur,
+		}
+	}
+	return out
+}
 
 func webgpuBufferUsage(u driver.GPUBufferUsage) uint32 {
 	var out uint32
@@ -76,6 +110,9 @@ func webgpuBufferUsage(u driver.GPUBufferUsage) uint32 {
 	}
 	if u&driver.GPUBufferCopyDst != 0 {
 		out |= webgpuBufCopyDst
+	}
+	if u&driver.GPUBufferIndirect != 0 {
+		out |= webgpuBufIndirect
 	}
 	// Always include COPY_DST so WriteBuffer works even if a caller omitted UsageCopyDst.
 	out |= webgpuBufCopyDst
@@ -111,12 +148,38 @@ func wgslTextureFormat(f driver.GPUTextureFormat) string {
 		return "rgba8unorm-srgb"
 	case driver.GPUFormatBGRA8Unorm:
 		return "bgra8unorm"
+	case driver.GPUFormatBGRA8UnormSRGB:
+		return "bgra8unorm-srgb"
 	case driver.GPUFormatRG8Unorm:
 		return "rg8unorm"
 	case driver.GPUFormatR8Unorm:
 		return "r8unorm"
 	case driver.GPUFormatRGBA16Float:
 		return "rgba16float"
+	case driver.GPUFormatBC1RGBAUnorm:
+		return "bc1-rgba-unorm"
+	case driver.GPUFormatBC1RGBAUnormSRGB:
+		return "bc1-rgba-unorm-srgb"
+	case driver.GPUFormatBC3RGBAUnorm:
+		return "bc3-rgba-unorm"
+	case driver.GPUFormatBC3RGBAUnormSRGB:
+		return "bc3-rgba-unorm-srgb"
+	case driver.GPUFormatBC7RGBAUnorm:
+		return "bc7-rgba-unorm"
+	case driver.GPUFormatBC7RGBAUnormSRGB:
+		return "bc7-rgba-unorm-srgb"
+	case driver.GPUFormatETC2RGB8Unorm:
+		return "etc2-rgb8unorm"
+	case driver.GPUFormatETC2RGB8UnormSRGB:
+		return "etc2-rgb8unorm-srgb"
+	case driver.GPUFormatETC2RGBA8Unorm:
+		return "etc2-rgba8unorm"
+	case driver.GPUFormatETC2RGBA8UnormSRGB:
+		return "etc2-rgba8unorm-srgb"
+	case driver.GPUFormatASTC4x4Unorm:
+		return "astc-4x4-unorm"
+	case driver.GPUFormatASTC4x4UnormSRGB:
+		return "astc-4x4-unorm-srgb"
 	case driver.GPUFormatDepth24Plus:
 		return "depth24plus"
 	case driver.GPUFormatDepth24PlusStencil8:
@@ -140,6 +203,30 @@ func driverFormatFromWebGPU(s string) driver.GPUTextureFormat {
 		return driver.GPUFormatRG8Unorm
 	case "r8unorm":
 		return driver.GPUFormatR8Unorm
+	case "bc1-rgba-unorm":
+		return driver.GPUFormatBC1RGBAUnorm
+	case "bc1-rgba-unorm-srgb":
+		return driver.GPUFormatBC1RGBAUnormSRGB
+	case "bc3-rgba-unorm":
+		return driver.GPUFormatBC3RGBAUnorm
+	case "bc3-rgba-unorm-srgb":
+		return driver.GPUFormatBC3RGBAUnormSRGB
+	case "bc7-rgba-unorm":
+		return driver.GPUFormatBC7RGBAUnorm
+	case "bc7-rgba-unorm-srgb":
+		return driver.GPUFormatBC7RGBAUnormSRGB
+	case "etc2-rgb8unorm":
+		return driver.GPUFormatETC2RGB8Unorm
+	case "etc2-rgb8unorm-srgb":
+		return driver.GPUFormatETC2RGB8UnormSRGB
+	case "etc2-rgba8unorm":
+		return driver.GPUFormatETC2RGBA8Unorm
+	case "etc2-rgba8unorm-srgb":
+		return driver.GPUFormatETC2RGBA8UnormSRGB
+	case "astc-4x4-unorm":
+		return driver.GPUFormatASTC4x4Unorm
+	case "astc-4x4-unorm-srgb":
+		return driver.GPUFormatASTC4x4UnormSRGB
 	case "depth24plus":
 		return driver.GPUFormatDepth24Plus
 	case "depth24plus-stencil8":
@@ -494,4 +581,50 @@ func compileWebGPUShaders(vs, fs driver.GPUShaderStage) (compiledWebGPUShaders, 
 		FragmentEntry: fsEntry,
 		SharedModule:  false,
 	}, nil
+}
+
+// webgpuFragmentTargets builds the WebGPU fragment.targets array for a render pipeline. Depth-only pipelines (no color targets and a depth/stencil state) emit an empty targets array so void alpha-discard fragment shaders bind cleanly without a synthetic surface color attachment.
+func webgpuFragmentTargets(desc driver.GPUPipelineDesc, surfaceFormatStr string) []any {
+	if len(desc.Targets) == 0 {
+		if desc.DepthStencil != nil {
+			return []any{}
+		}
+		return []any{map[string]any{
+			"format":    surfaceFormatStr,
+			"writeMask": int(driver.GPUColorWriteAll),
+		}}
+	}
+	targets := make([]any, 0, len(desc.Targets))
+	for _, t := range desc.Targets {
+		fmtStr := surfaceFormatStr
+		if t.Format != driver.GPUFormatUndefined {
+			fmtStr = wgslTextureFormat(t.Format)
+		}
+		mask := t.WriteMask
+		if mask == 0 {
+			mask = driver.GPUColorWriteAll
+		}
+		// GPUColorWriteNone is a bit outside the channel mask; keep only the channel bits so it disables all writes.
+		mask &= driver.GPUColorWriteAll
+		tObj := map[string]any{
+			"format":    fmtStr,
+			"writeMask": int(mask),
+		}
+		if t.Blend != nil {
+			tObj["blend"] = map[string]any{
+				"color": map[string]any{
+					"srcFactor": webgpuBlendFactor(t.Blend.Color.SrcFactor),
+					"dstFactor": webgpuBlendFactor(t.Blend.Color.DstFactor),
+					"operation": webgpuBlendOp(t.Blend.Color.Operation),
+				},
+				"alpha": map[string]any{
+					"srcFactor": webgpuBlendFactor(t.Blend.Alpha.SrcFactor),
+					"dstFactor": webgpuBlendFactor(t.Blend.Alpha.DstFactor),
+					"operation": webgpuBlendOp(t.Blend.Alpha.Operation),
+				},
+			}
+		}
+		targets = append(targets, tObj)
+	}
+	return targets
 }

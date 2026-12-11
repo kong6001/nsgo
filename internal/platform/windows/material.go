@@ -48,26 +48,37 @@ type osVersionInfo struct {
 // windowsBuild returns the build of Windows 10 or 11, the maximum on a
 // later major version. RtlGetVersion tells the version whatever the
 // executable's manifest declares.
-var windowsBuild = sync.OnceValue(func() uint32 {
-	var v osVersionInfo
-	v.Size = uint32(unsafe.Sizeof(v))
-	rtlGetVersion.Call(uintptr(unsafe.Pointer(&v)))
-	switch {
-	case v.Major > 10:
-		return ^uint32(0)
-	case v.Major < 10:
-		return 0
-	}
-	return v.Build
-})
+var (
+	windowsBuildOnce sync.Once
+	windowsBuildVal  uint32
+)
+
+func windowsBuild() uint32 {
+	windowsBuildOnce.Do(func() {
+		windowsBuildVal = func() uint32 {
+			var v osVersionInfo
+			v.Size = uint32(unsafe.Sizeof(v))
+			rtlGetVersion.Call(uintptr(unsafe.Pointer(&v)))
+			switch {
+			case v.Major > 10:
+				return ^uint32(0)
+			case v.Major < 10:
+				return 0
+			}
+			return v.Build
+		}()
+	})
+	return windowsBuildVal
+}
 
 // systemBackdrops reports Windows 11 22H2 or later, where DWM draws the
 // materials of DWMWA_SYSTEMBACKDROP_TYPE.
 func systemBackdrops() bool { return windowsBuild() >= backdropBuild }
 
 // compositionAvailable reports whether DirectComposition can start. A
-// material window shows its content through it, over the backdrop.
-func compositionAvailable() bool {
+// material window or transparent window/panel shows its content through it.
+// Cached once per process so environment refreshes do not allocate a COM device.
+var compositionAvailable = sync.OnceValue(func() bool {
 	if dcompositionCreateDevice2.Find() != nil {
 		return false
 	}
@@ -79,7 +90,7 @@ func compositionAvailable() bool {
 	}
 	device.release()
 	return true
-}
+})
 
 // backdropFor returns the system backdrop closest to m: Mica and its Alt
 // for window materials, Acrylic for transient surfaces.

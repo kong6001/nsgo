@@ -110,7 +110,9 @@ func TestCompressedFormatMetadataAndCapabilities(t *testing.T) {
 		gpu.FormatBC7RGBAUnorm,
 		gpu.FormatBC7RGBAUnormSRGB,
 		gpu.FormatETC2RGB8Unorm,
+		gpu.FormatETC2RGB8UnormSRGB,
 		gpu.FormatETC2RGBA8Unorm,
+		gpu.FormatETC2RGBA8UnormSRGB,
 		gpu.FormatASTC4x4Unorm,
 		gpu.FormatASTC4x4UnormSRGB,
 	}
@@ -120,6 +122,9 @@ func TestCompressedFormatMetadataAndCapabilities(t *testing.T) {
 	caps := dev.Capabilities()
 	if !caps.TimestampQueries {
 		t.Fatalf("expected SoftwareRenderer Capabilities().TimestampQueries == true")
+	}
+	if caps.Adapter.Description == "" || dev.Adapter() != caps.Adapter {
+		t.Fatalf("SoftwareRenderer Adapter = %+v (dev=%+v), want populated description", caps.Adapter, dev.Adapter())
 	}
 	for _, fm := range allCompressed {
 		if !fm.IsCompressed() {
@@ -327,6 +332,37 @@ func TestHeadlessCompressedTextureDraw(t *testing.T) {
 		bpx := rgbaImg.RGBAAt(16, 16)
 		if bpx.R < 115 || bpx.R > 140 || bpx.G < 115 || bpx.G > 140 || bpx.B < 115 || bpx.B > 140 {
 			t.Errorf("ETC2 RGBA8 blended pixel = %+v, want ~{128 128 128 255}", bpx)
+		}
+	})
+
+	t.Run("ETC2_SRGB_MatchesRGBA8SRGB", func(t *testing.T) {
+		// Compare sRGB ETC2 RGB8 and RGBA8 against RGBA8UnormSRGB for mid-gray ~138
+		// (4-bit 0x88 = 136 plus modifier +2 = 138 -> linear ~0.255 -> ~65/255).
+		rgbaRef := make([]byte, 4*4*4)
+		for i := 0; i < len(rgbaRef); i += 4 {
+			rgbaRef[i], rgbaRef[i+1], rgbaRef[i+2], rgbaRef[i+3] = 138, 138, 138, 255
+		}
+		refImg := drawSampled(t, gpu.FormatRGBA8UnormSRGB, 4, 4, rgbaRef, nil, core.RGB(0x000000), false)
+		linImg := drawSampled(t, gpu.FormatETC2RGB8Unorm, 4, 4, makeETC2RGB8SolidBlock(0x80, 0x80, 0x80), nil, core.RGB(0x000000), false)
+		srgbRGBImg := drawSampled(t, gpu.FormatETC2RGB8UnormSRGB, 4, 4, makeETC2RGB8SolidBlock(0x80, 0x80, 0x80), nil, core.RGB(0x000000), false)
+		srgbRGBAImg := drawSampled(t, gpu.FormatETC2RGBA8UnormSRGB, 4, 4, makeETC2RGBA8SolidBlock(0x80, 0x80, 0x80, 255), nil, core.RGB(0x000000), false)
+
+		refPx := refImg.RGBAAt(16, 16)
+		linPx := linImg.RGBAAt(16, 16)
+		rgbPx := srgbRGBImg.RGBAAt(16, 16)
+		rgbaPx := srgbRGBAImg.RGBAAt(16, 16)
+		if linPx.R < 130 || rgbPx.R > 75 || rgbPx.R < 55 {
+			t.Errorf("ETC2 sRGB did not linearize: linear=%+v srgbRGB=%+v ref=%+v", linPx, rgbPx, refPx)
+		}
+		diff := func(a, b byte) int {
+			d := int(a) - int(b)
+			if d < 0 {
+				return -d
+			}
+			return d
+		}
+		if diff(rgbPx.R, refPx.R) > 3 || diff(rgbaPx.R, refPx.R) > 3 || rgbaPx.A != 255 {
+			t.Errorf("ETC2 sRGB mismatch vs RGBA8UnormSRGB: rgb=%+v rgba=%+v ref=%+v", rgbPx, rgbaPx, refPx)
 		}
 	})
 
@@ -638,4 +674,145 @@ func TestGPUTimingQueriesSoftwareAndHeadlessView(t *testing.T) {
 			t.Errorf("frame 2 Frame.PassTimings() = %+v, want [scene-pass]", frame2Timings)
 		}
 	})
+}
+
+func TestTextureFormatByteSize(t *testing.T) {
+	depthCases := []struct {
+		format     gpu.TextureFormat
+		w, h       uint32
+		wantBytes  uint64
+		wantBlockW uint32
+		wantBlockH uint32
+	}{
+		{gpu.FormatDepth24Plus, 512, 512, 512 * 512 * 4, 1, 1},
+		{gpu.FormatDepth24PlusStencil8, 512, 512, 512 * 512 * 4, 1, 1},
+		{gpu.FormatDepth32Float, 512, 512, 512 * 512 * 4, 1, 1},
+		{gpu.FormatStencil8, 512, 512, 512 * 512 * 1, 1, 1},
+		// Large dimensions must use 64-bit arithmetic without overflowing uint32.
+		{gpu.FormatDepth32Float, 65536, 32768, uint64(65536) * uint64(32768) * 4, 1, 1},
+	}
+	for _, tc := range depthCases {
+		t.Run(tc.format.String(), func(t *testing.T) {
+			if got := tc.format.ByteSize(tc.w, tc.h); got != tc.wantBytes {
+				t.Errorf("%s.ByteSize(%d, %d) = %d, want %d", tc.format, tc.w, tc.h, got, tc.wantBytes)
+			}
+			if got := tc.format.ByteSize(0, tc.h); got != 0 {
+				t.Errorf("%s.ByteSize(0, %d) = %d, want 0", tc.format, tc.h, got)
+			}
+			if got := tc.format.ByteSize(tc.w, 0); got != 0 {
+				t.Errorf("%s.ByteSize(%d, 0) = %d, want 0", tc.format, tc.w, got)
+			}
+			if got := tc.format.BytesPerBlock(); got != 0 {
+				t.Errorf("%s.BytesPerBlock() = %d, want 0", tc.format, got)
+			}
+			bw, bh := tc.format.BlockSize()
+			if bw != tc.wantBlockW || bh != tc.wantBlockH {
+				t.Errorf("%s.BlockSize() = (%d, %d), want (%d, %d)", tc.format, bw, bh, tc.wantBlockW, tc.wantBlockH)
+			}
+		})
+	}
+
+	// Non-depth and invalid formats.
+	otherCases := []struct {
+		name      string
+		format    gpu.TextureFormat
+		w, h      uint32
+		wantBytes uint64
+	}{
+		{"Undefined", gpu.FormatUndefined, 512, 512, 0},
+		{"Unknown", gpu.TextureFormat(255), 512, 512, 0},
+		{"R8Unorm", gpu.FormatR8Unorm, 16, 8, 128},
+		{"RG8Unorm", gpu.FormatRG8Unorm, 16, 8, 256},
+		{"R16Unorm", gpu.FormatR16Unorm, 16, 8, 256},
+		{"RG16Unorm", gpu.FormatRG16Unorm, 16, 8, 512},
+		{"RGBA8Unorm", gpu.FormatRGBA8Unorm, 512, 512, 512 * 512 * 4},
+		{"RGBA8UnormSRGB", gpu.FormatRGBA8UnormSRGB, 16, 8, 512},
+		{"BGRA8Unorm", gpu.FormatBGRA8Unorm, 16, 8, 512},
+		{"BGRA8UnormSRGB", gpu.FormatBGRA8UnormSRGB, 16, 8, 512},
+		{"RG11B10Float", gpu.FormatRG11B10Float, 16, 8, 512},
+		{"R32Float", gpu.FormatR32Float, 16, 8, 512},
+		{"RGB10A2Unorm", gpu.FormatRGB10A2Unorm, 16, 8, 512},
+		{"RGBA16Float", gpu.FormatRGBA16Float, 16, 8, 1024},
+		{"RGBA32Float", gpu.FormatRGBA32Float, 16, 8, 2048},
+		{"BC1_RoundedBlocks", gpu.FormatBC1RGBAUnorm, 5, 5, 2 * 2 * 8},
+		{"BC7_ExactBlocks", gpu.FormatBC7RGBAUnorm, 8, 4, 2 * 1 * 16},
+	}
+	for _, tc := range otherCases {
+		if got := tc.format.ByteSize(tc.w, tc.h); got != tc.wantBytes {
+			t.Errorf("%s.ByteSize(%d, %d) = %d, want %d", tc.name, tc.w, tc.h, got, tc.wantBytes)
+		}
+	}
+
+	// Every defined non-undefined TextureFormat must report a non-zero ByteSize for non-zero dimensions.
+	for raw := gpu.FormatUndefined + 1; ; raw++ {
+		if raw.String() == "Unknown" {
+			break
+		}
+		if got := raw.ByteSize(4, 4); got == 0 {
+			t.Errorf("%s.ByteSize(4, 4) = 0, want > 0", raw)
+		}
+	}
+}
+
+func TestCreateTextureFromCompressedImage(t *testing.T) {
+	// 8x4 ASTC 4x4 sRGB: left block red (255,0,0,255), right block green (0,255,0,255), plus 4x2 mip 1 blue.
+	mip0 := append(makeASTC4x4SolidBlock(255, 0, 0, 255), makeASTC4x4SolidBlock(0, 255, 0, 255)...)
+	mip1 := makeASTC4x4SolidBlock(0, 0, 255, 255)
+	comp := &core.CompressedImage{
+		Format: core.CompressedASTC4x4UnormSRGB,
+		Width:  8,
+		Height: 4,
+		Levels: []core.CompressedLevel{
+			{Width: 8, Height: 4, Data: mip0},
+			{Width: 4, Height: 2, Data: mip1},
+		},
+	}
+
+	// 1. Device supporting ASTC keeps compressed format and all mip levels.
+	sr := gpu.NewSoftwareRenderer(32, 32, gpu.FormatUndefined)
+	dev := sr.Device()
+	tex, err := dev.CreateTextureFromImage(nil, core.ImageSource{Compressed: comp}, gpu.TextureDesc{
+		Label: "astc-atlas",
+		Usage: gpu.TextureSampled | gpu.TextureCopyDst,
+	})
+	if err != nil {
+		t.Fatalf("CreateTextureFromImage(Compressed): %v", err)
+	}
+	if d := tex.Desc(); d.Format != gpu.FormatASTC4x4UnormSRGB || d.Width != 8 || d.Height != 4 || d.MipLevels != 2 {
+		t.Fatalf("compressed texture metadata = %s %dx%d mips=%d", d.Format, d.Width, d.Height, d.MipLevels)
+	}
+
+	// 2. Device without ASTC support (BC-only) decodes level 0 once to RGBA8UnormSRGB.
+	bcSR := gpu.NewSoftwareRendererWithFeatures(32, 32, gpu.FormatUndefined, gpu.Features{
+		TextureCompressionBC: true,
+	})
+	bcDev := bcSR.Device()
+	fbTex, err := bcDev.CreateTextureFromImage(nil, core.ImageSource{Compressed: comp}, gpu.TextureDesc{
+		Usage: gpu.TextureSampled | gpu.TextureCopyDst,
+	})
+	if err != nil {
+		t.Fatalf("CreateTextureFromImage fallback: %v", err)
+	}
+	if d := fbTex.Desc(); d.Format != gpu.FormatRGBA8UnormSRGB || d.Width != 8 || d.Height != 4 || d.MipLevels != 1 {
+		t.Fatalf("fallback texture metadata = %s %dx%d mips=%d, want RGBA8UnormSRGB 8x4 mips=1",
+			d.Format, d.Width, d.Height, d.MipLevels)
+	}
+
+	// 3. ETC2 RGBA8 sRGB through CreateTextureFromImage preserves format on ETC2-capable device.
+	etcBlk := makeETC2RGBA8SolidBlock(0, 240, 240, 255)
+	etcSrc := core.ImageSource{
+		Compressed: &core.CompressedImage{
+			Format: core.CompressedETC2RGBA8UnormSRGB,
+			Width:  4,
+			Height: 4,
+			Data:   etcBlk,
+		},
+	}
+	etcTex, err := dev.CreateTextureFromImage(nil, etcSrc, gpu.TextureDesc{})
+	if err != nil {
+		t.Fatalf("CreateTextureFromImage(ETC2 sRGB): %v", err)
+	}
+	if etcTex.Desc().Format != gpu.FormatETC2RGBA8UnormSRGB {
+		t.Fatalf("etcTex format = %s, want ETC2RGBA8UnormSRGB", etcTex.Desc().Format)
+	}
 }

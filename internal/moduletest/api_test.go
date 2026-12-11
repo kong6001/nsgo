@@ -16,16 +16,14 @@ import (
 	"testing"
 )
 
-// publicPackages lists what apps may import: every library package of the module this platform builds, but those under internal/, cmd/, tools/, examples/ and testdata. It is derived from the module so a new public package cannot slip past the API checks.
-func publicPackages(t *testing.T) []string {
-	t.Helper()
+var cachedPublicPackages = sync.OnceValues(func() ([]string, error) {
 	cmd := exec.Command("go", "list", "-e", "-f", "{{if and (ne .Name \"main\") (or .GoFiles .CgoFiles)}}{{.ImportPath}}{{end}}", "./...")
 	cmd.Dir = moduleRoot
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("go list public packages: %v\n%s", err, stderr.Bytes())
+		return nil, fmt.Errorf("go list public packages: %v\n%s", err, stderr.Bytes())
 	}
 	var packages []string
 	for path := range strings.SplitSeq(string(out), "\n") {
@@ -37,10 +35,20 @@ func publicPackages(t *testing.T) []string {
 	// The root, core and nsgotest are what every app links; a listing without them went wrong.
 	for _, rel := range []string{"", "core", "nsgotest", "base", "ui"} {
 		if !slices.Contains(packages, rel) {
-			t.Fatalf("go list found no %q among the public packages %v", rel, packages)
+			return nil, fmt.Errorf("go list found no %q among the public packages %v", rel, packages)
 		}
 	}
-	return packages
+	return packages, nil
+})
+
+// publicPackages lists what apps may import: every library package of the module this platform builds, but those under internal/, cmd/, tools/, examples/ and testdata. It is derived from the module so a new public package cannot slip past the API checks.
+func publicPackages(t *testing.T) []string {
+	t.Helper()
+	pkgs, err := cachedPublicPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.Clone(pkgs)
 }
 
 // publicPackage reports whether rel, a package path inside the module, is one apps may import.
@@ -54,9 +62,25 @@ func publicPackage(rel string) bool {
 	return true
 }
 
-// exportImporter loads the module's packages, and what they import, from the compiler's export data, which go list -export leaves in the build cache: type-checking some fifty public packages and their dependencies from source takes minutes. It is made once, for every test that reads the packages' types.
+// exportImporter loads the module's public packages, and what they import, from the compiler's export data, which go list -export leaves in the build cache: type-checking some fifty public packages and their dependencies from source takes minutes. It is made once, for every test that reads the packages' types.
 var exportImporter = sync.OnceValues(func() (exportTypes, error) {
-	cmd := exec.Command("go", "list", "-e", "-export", "-deps", "-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}", "./...")
+	rels, err := cachedPublicPackages()
+	if err != nil {
+		return exportTypes{}, err
+	}
+	args := []string{"list", "-e", "-export", "-deps", "-f", "{{if .Export}}{{.ImportPath}}={{.Export}}{{end}}"}
+	if exportBuildTags != "" {
+		args = append(args, "-tags", exportBuildTags)
+	}
+	for _, rel := range rels {
+		if rel == "" {
+			args = append(args, ".")
+		} else {
+			args = append(args, "./"+rel)
+		}
+	}
+	args = append(args, "./base/...")
+	cmd := exec.Command("go", args...)
 	cmd.Dir = moduleRoot
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -232,7 +256,7 @@ var twinned = []string{"base.List.ListStyle", "base.Slider.StartLabel", "base.Tr
 // component props still awaiting bindings. Remove a field when adding its
 // twin.
 var textFuncExceptions = strings.Fields(`
-core.AutomationTool.Description core.Composition.Text core.DataSyncNotification.Title core.HeaderSymbol.Label core.MenuItem.Label core.Notification.Title
+core.AutomationResource.Description core.AutomationResourceContent.Text core.AutomationTool.Description core.Composition.Text core.DataSyncNotification.Title core.HeaderSymbol.Label core.MenuItem.Label core.Notification.Title core.NotificationAction.Title core.NotificationAction.ReplyPlaceholder core.NotificationResponse.Text
 core.PickDirectoriesOptions.Title core.PickFilesOptions.Title core.ShareOptions.Text core.SuggestTrigger.Text core.TabBarItem.Title
 core.SelectionBlock.Label core.SelectionBlock.Title core.SelectionInline.Label core.SelectionInline.Text core.SelectionInline.Title
 core.TextSelection.Text core.TrayOptions.Title core.WindowOptions.Title
@@ -243,19 +267,19 @@ base.Carousel.Label base.CarouselItem.Label base.CarouselNext.Label base.Carouse
 base.CarouselPaginationItem.Label base.CarouselPrevious.Label base.ColorArea.Label base.ColorChoice.Text
 base.ColorEyeDropper.Label base.ColorField.Label base.ColorField.Placeholder base.ColorMenuParts.Label
 base.ColorSlider.Label base.ColorSwatch.Label base.Combobox.Label base.Combobox.Placeholder
-base.Command.Label base.Command.Placeholder base.CommandEntry.Label base.CommandEntry.Description
+base.Command.Label base.CommandEntry.Label base.CommandEntry.Description
 base.CommandItem.Label base.CommandItem.Description base.DatePicker.Label base.DatePreset.Label
 base.Link.Label base.Link.Hint base.List.Label
 base.Pagination.Label base.RadioGroup.Label base.ResizeHandle.Label
 base.Scrollbar.Label base.ScrollbarLook.Label base.SelectEntry.Title base.SelectGroup.Title
-base.SelectItem.Title base.Submenu.Label base.SuggestItem.Label base.Switch.Hint
+base.SelectItem.Title base.SuggestItem.Label base.Switch.Hint
 base.Table.Label base.TimeField.Label base.TimeFieldSegmentEntry.Label base.Toggle.Label base.Toggle.Hint
 base.ToggleGroup.Label base.Toolbar.Label base.ToolbarGroup.Label base.Tree.Label base.TreeEntry.Label
 base.TreeItem.Label
 
 ui.AccordionItem.Text ui.Avatar.Label ui.AvatarGroup.Label ui.AvatarGroupMember.Label ui.Carousel.Label
 ui.Collapsible.Text ui.ColorWell.Label ui.Combobox.Label ui.Combobox.Placeholder ui.Command.Label
-ui.Command.Placeholder ui.DatePicker.Label ui.DatePicker.Placeholder ui.DockTabLabel.Text ui.FormField.Title
+ui.DatePicker.Label ui.DatePicker.Placeholder ui.DockTabLabel.Text ui.FormField.Title
 ui.HoldToConfirm.Hint ui.HoldToConfirm.Text
 ui.Image.Label ui.ImageCompare.Label ui.Link.Label ui.Link.Text ui.List.Label ui.MenuLabel.Text
 ui.Pagination.Label ui.PlainShell.Title
@@ -264,20 +288,19 @@ ui.Scrollbar.Label ui.Settings.Title ui.SettingsCategory.Title
 ui.SettingsCategory.Description ui.SettingsDialog.Label ui.SettingsGroup.Title ui.SettingsItem.Title
 ui.SettingsItem.Description ui.SidebarButton.Text ui.SidebarItem.Text
 ui.SidebarSection.Title ui.Skeleton.Label ui.Stepper.Label ui.StepperStep.Label
-ui.StepperStep.Description ui.Submenu.Text ui.TagInput.Label
+ui.StepperStep.Description ui.TagInput.Label
 ui.TagInput.Placeholder ui.TimeField.Label ui.ToastContent.Title ui.ToastContent.Description
 ui.ToggleButton.Label ui.ToggleButton.Text ui.ToggleGroup.Label ui.Toolbar.Label ui.ToolbarGroup.Label
 ui.Tree.Label
 
-core.Screen.HeaderBackTitle
 base.AvatarGroup.OverflowLabel base.CalendarConfig.NextLabel base.CalendarConfig.PreviousLabel
-base.Combobox.ClearButtonLabel base.Command.SearchLabel base.CommandEntry.ShortcutLabel
+base.Combobox.ClearButtonLabel base.CommandEntry.ShortcutLabel
 base.DatePicker.ClearButtonLabel base.DatePicker.TimeFieldLabel
 base.NumberInput.IncrementLabel base.NumberInput.DecrementLabel
 base.Pagination.NextLabel base.Pagination.PreviousLabel base.ResizablePanelGroup.HandleLabel
 base.Select.ClearButtonLabel base.SuggestItem.Detail
-ui.Carousel.PreviousLabel ui.Carousel.NextLabel ui.Combobox.Empty ui.Command.SearchLabel
-ui.Command.EmptyText ui.Command.LoadingText ui.DatePicker.TimeLabel ui.DockArea.HandleLabel ui.DockTabLabel.CloseLabel
+ui.Carousel.PreviousLabel ui.Carousel.NextLabel ui.Combobox.Empty
+ui.DatePicker.TimeLabel ui.DockArea.HandleLabel ui.DockTabLabel.CloseLabel
 ui.HoldToConfirm.ConfirmedText ui.ImageCompare.BeforeLabel ui.ImageCompare.AfterLabel ui.NavHeader.BackLabel
 ui.NumberInput.IncrementLabel ui.NumberInput.LeadingText ui.NumberInput.DecrementLabel
 ui.Pagination.PreviousLabel ui.Pagination.NextLabel ui.ResizablePanelGroup.HandleLabel
@@ -330,7 +353,8 @@ func TestFuncFieldsBindTheirValue(t *testing.T) {
 			}
 			if checkText {
 				for text := range fields {
-					if !isTextProp(text) {
+					// An unexported field, such as ApproxLayout's srcText, is no prop an app sets.
+					if !token.IsExported(text) || !isTextProp(text) {
 						continue
 					}
 					field := pkg.Name() + "." + name + "." + text

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -229,6 +230,13 @@ func TestPickIOSDevice(t *testing.T) {
 	if _, err := pickIOSDevice(iOS, []iosDevice{off}, ""); err == nil || !strings.Contains(err.Error(), "Developer Mode") {
 		t.Errorf("pick developer mode off: %v, want an error about Developer Mode", err)
 	}
+	// A paired device that has dropped off reports no Developer Mode status, which is not Developer Mode being off.
+	away := iosDevice{Name: "Away", Platform: "iOS", UDID: "00008160-222222222222222", Paired: true}
+	for _, wanted := range []string{"", "Away"} {
+		if _, err := pickIOSDevice(iOS, []iosDevice{away}, wanted); err == nil || !strings.Contains(err.Error(), "not connected") || strings.Contains(err.Error(), "Developer Mode") {
+			t.Errorf("pick %q disconnected: %v, want an error about connecting it", wanted, err)
+		}
+	}
 	if _, err := pickIOSDevice(iOS, []iosDevice{{Name: "Unpaired", Platform: "iOS"}}, ""); err == nil || !strings.Contains(err.Error(), "no iPhone") {
 		t.Errorf("pick unpaired: %v, want an error about no iPhone", err)
 	}
@@ -384,8 +392,10 @@ func TestPBXString(t *testing.T) {
 // Sign in with Apple's entitlement goes into what Xcode and a provisioning profile sign with only when nsgo.yaml asks for it, and a profile that does not grant it refuses the build.
 func TestSignInWithAppleEntitlement(t *testing.T) {
 	p := &project{ID: "dev.example.hello"}
-	if ents := p.xcodeEntitlements(false, false); len(ents) != 0 {
-		t.Errorf("an app asking for nothing claims %v", ents)
+	if ents := p.xcodeEntitlements(false, false); ents[signInWithAppleEntitlement] != nil {
+		t.Errorf("an app asking for nothing claims Sign in with Apple: %v", ents)
+	} else if groups, _ := ents[keychainAccessGroupsEntitlement].([]any); !slices.Equal(groups, []any{"$(AppIdentifierPrefix)dev.example.hello"}) {
+		t.Errorf("default keychain-access-groups = %v", groups)
 	}
 	granted := map[string]any{signInWithAppleEntitlement: []any{"Default"}, "application-identifier": "TEAM.dev.example.hello"}
 	if err := p.claimSignInWithApple(granted, granted); err != nil {
@@ -411,6 +421,46 @@ func TestSignInWithAppleEntitlement(t *testing.T) {
 	}
 	if v, _ := signed[signInWithAppleEntitlement].([]any); len(v) != 1 || v[0] != "Default" {
 		t.Errorf("signed with %v", signed)
+	}
+}
+
+func TestAppAttestEntitlement(t *testing.T) {
+	p := &project{ID: "dev.example.hello"}
+	granted := map[string]any{
+		appAttestEntitlement:     []any{"development", "production"},
+		"application-identifier": "TEAM.dev.example.hello",
+	}
+	if err := p.claimAppAttest(granted, granted); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := granted[appAttestEntitlement]; ok {
+		t.Error("a profile granting App Attest claims it for an app that does not ask")
+	}
+
+	p.Apple.AppAttest = "production"
+	ents := p.xcodeEntitlements(false, false)
+	if got, _ := ents[appAttestEntitlement].(string); got != "production" {
+		t.Errorf("Xcode entitlements %v, want %s=production", ents, appAttestEntitlement)
+	}
+	if err := p.claimAppAttest(map[string]any{}, map[string]any{"application-identifier": "TEAM.dev.example.hello"}); err == nil || !strings.Contains(err.Error(), appAttestEntitlement) {
+		t.Errorf("missing entitlement err = %v", err)
+	}
+	if err := p.claimAppAttest(map[string]any{}, map[string]any{appAttestEntitlement: "development"}); err == nil || !strings.Contains(err.Error(), appAttestEntitlement) {
+		t.Errorf("mismatched environment err = %v", err)
+	}
+	signed := map[string]any{}
+	if err := p.claimAppAttest(signed, map[string]any{appAttestEntitlement: []any{"development", "production"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := signed[appAttestEntitlement].(string); got != "production" {
+		t.Errorf("signed with %v, want production", signed)
+	}
+	signedSingle := map[string]any{}
+	if err := p.claimAppAttest(signedSingle, map[string]any{appAttestEntitlement: "production"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := signedSingle[appAttestEntitlement].(string); got != "production" {
+		t.Errorf("signed single with %v, want production", signedSingle)
 	}
 }
 

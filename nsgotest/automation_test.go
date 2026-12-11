@@ -283,7 +283,7 @@ func opens(own *fakeSurface) {
 
 // opensWindow has own report that it opened window id with title.
 func opensWindow(own *fakeSurface, id uint32, title string) {
-	own.follow.Batch(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemOpenSurface, Surface: &driver.SurfaceConfig{ID: id, Title: title}}}})
+	own.follow.Batch(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemOpenSurface, Payload: &driver.SurfaceConfig{ID: id, Title: title}}}})
 }
 
 // fakeLive is a running app's window backed by a headless tree, which reports to the agent as core does in a running app.
@@ -321,7 +321,10 @@ func TestAgentFollowsALiveSurface(t *testing.T) {
 	tree := core.NewTree(root, core.ApproxTextEngine{})
 	tree.Resize(driver.Size{Width: 300, Height: 200}, driver.Geometry{})
 	answered := new(int)
-	tree.Mount(fixture(answered))
+	tree.Mount(func(cx *core.Scope) core.Node {
+		cx.PermissionStatus(core.PermissionNotifications, nil)
+		return fixture(answered)(cx)
+	})
 	own := register(g, 0)
 	live := &fakeLive{surface: register(g, 1), tree: tree}
 	testhost.RegisterLive(func(graph int, id uint32) testhost.Surface {
@@ -354,6 +357,11 @@ func TestAgentFollowsALiveSurface(t *testing.T) {
 	result(t, g, automation.Windows, nil, &ws)
 	if len(ws.Windows) != 1 || ws.Windows[0].Title != "Main" || ws.Windows[0].Width != 300 {
 		t.Fatalf("windows %+v", ws)
+	}
+	var snap automation.SnapshotResult
+	result(t, g, automation.Snapshot, automation.SnapshotParams{}, &snap)
+	if !strings.Contains(snap.Text, `"Count: 0"`) {
+		t.Fatalf("snapshot after a startup permission check:\n%s", snap.Text)
 	}
 	var r automation.StepResult
 	result(t, g, automation.Press, automation.PressParams{Selector: "id:add", Snapshot: true}, &r)
@@ -613,7 +621,7 @@ func TestAgentTellsSurfacesApart(t *testing.T) {
 func TestLiveAlertsShowInTheOrderReported(t *testing.T) {
 	first, second := newLiveApp(t), newLiveApp(t)
 	alert := func() *driver.MountBatch {
-		return &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAlert, Alert: &driver.AlertConfig{ID: 1, Title: "Sure?"}}}}
+		return &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAlert, Payload: &driver.AlertConfig{ID: 1, Title: "Sure?"}}}}
 	}
 	first.target.observe(0, alert())
 	second.target.observe(0, alert())
@@ -696,7 +704,7 @@ func TestAgentFollowsAppAndScenes(t *testing.T) {
 	t.Cleanup(func() { testhost.RegisterLive(nil) })
 	b := first.tree.Commit()
 	first.surface.follow.Batch(b)
-	first.surface.follow.Batch(&driver.MountBatch{Root: b.Root, Items: []driver.MountItem{{Kind: driver.ItemOpenSurface, Surface: &driver.SurfaceConfig{ID: 1, Kind: driver.SurfaceScene, Scene: 1}}}})
+	first.surface.follow.Batch(&driver.MountBatch{Root: b.Root, Items: []driver.MountItem{{Kind: driver.ItemOpenSurface, Payload: &driver.SurfaceConfig{ID: 1, Kind: driver.SurfaceScene, Scene: 1}}}})
 	second.commit()
 
 	var ws automation.WindowsResult
@@ -958,8 +966,8 @@ func (e *embeddedEngine) commit() {
 	}
 	e.mu.Lock()
 	for _, it := range b.Items {
-		if it.Kind == driver.ItemAlert && it.Alert != nil {
-			e.alerts[it.Alert.ID] = true
+		if it.Kind == driver.ItemAlert && it.Alert() != nil {
+			e.alerts[it.Alert().ID] = true
 		}
 	}
 	e.mu.Unlock()
@@ -1503,9 +1511,9 @@ func TestAgentMixedWindowingAndEmbeddedEngines(t *testing.T) {
 	t.Cleanup(func() { testhost.RegisterLive(nil) })
 
 	g1Own.surface.follow.Batch(&driver.MountBatch{Items: []driver.MountItem{
-		{Kind: driver.ItemOpenSurface, Surface: &driver.SurfaceConfig{ID: 1, Kind: driver.SurfaceWindow, Title: "Main"}},
-		{Kind: driver.ItemOpenSurface, Surface: &driver.SurfaceConfig{ID: 2, Kind: driver.SurfacePanel, Title: "Palette"}},
-		{Kind: driver.ItemOpenSurface, Surface: &driver.SurfaceConfig{ID: 3, Kind: driver.SurfaceTrayIcon}},
+		{Kind: driver.ItemOpenSurface, Payload: &driver.SurfaceConfig{ID: 1, Kind: driver.SurfaceWindow, Title: "Main"}},
+		{Kind: driver.ItemOpenSurface, Payload: &driver.SurfaceConfig{ID: 2, Kind: driver.SurfacePanel, Title: "Palette"}},
+		{Kind: driver.ItemOpenSurface, Payload: &driver.SurfaceConfig{ID: 3, Kind: driver.SurfaceTrayIcon}},
 	}})
 	g1Own.commit()
 	g1Win.commit()
