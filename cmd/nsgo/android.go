@@ -62,15 +62,16 @@ func buildAndroidBinary(ctx context.Context, p *project, tmp, goarch string, ext
 	}
 	binary := filepath.Join(tmp, "libnsgo-"+goarch+".so")
 	env := []string{"GOOS=android", "GOARCH=" + goarch}
-	if goarch == "arm64" {
-		env = append(env, "CGO_ENABLED=0")
-	} else {
-		cc, err := androidClang(goarch)
-		if err != nil {
-			return nil, "", err
-		}
-		env = append(env, "CGO_ENABLED=1", "CC="+cc)
+	//
+	// Fork change (nsgo-ket-node-print-probe): arm64 also links with cgo so a
+	// package's nsgo-natives.yaml library (libnode.so) can be linked and its
+	// symbols resolved; upstream keeps arm64 CGO_ENABLED=0 for NDK-free
+	// builds. The arm64 flip needs the NDK, as amd64 already does.
+	cc, err := androidClang(goarch)
+	if err != nil {
+		return nil, "", err
 	}
+	env = append(env, "CGO_ENABLED=1", "CC="+cc)
 	if err := goBuild(ctx, p, binary, env, extraLdflags...); err != nil {
 		return nil, "", err
 	}
@@ -227,6 +228,7 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 		app      []byte
 		abi      string
 		ghostty  apk.File
+		natives  []apk.File
 		required []string
 		notices  string
 		err      error
@@ -255,6 +257,17 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 					return
 				}
 				ghostty, err := androidGhosttyLibrary(archCtx, &q, goarch, abi)
+				if err != nil && !errors.Is(err, errGhosttySkip) {
+					results[i].err = err
+					cancel()
+					return
+				}
+				// Fork addition: package the nsgo-natives.yaml libraries a linked
+				// Go package declares for Android (libnode.so), as lib/<abi>/<name>
+				// siblings of libnsgo.so — the Android loader searches the APK's
+				// ABI directory. Desktop/iOS packaging reads the same declarations
+				// through buildOverlay's nativeLibraries.
+				natives, err := androidPackageNatives(archCtx, &q, goarch, abi)
 				if err != nil {
 					results[i].err = err
 					cancel()
@@ -266,7 +279,7 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 					cancel()
 					return
 				}
-				results[i] = archResult{app: app, abi: abi, ghostty: ghostty, required: required, notices: q.thirdPartyNotices}
+				results[i] = archResult{app: app, abi: abi, ghostty: ghostty, natives: natives, required: required, notices: q.thirdPartyNotices}
 			})
 		}
 		wg.Wait()
@@ -281,6 +294,15 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 			return "", err
 		}
 		ghostty, err := androidGhosttyLibrary(ctx, p, goarch, abi)
+		if err != nil && !errors.Is(err, errGhosttySkip) {
+			return "", err
+		}
+		// Fork addition: package the nsgo-natives.yaml libraries a linked
+		// Go package declares for Android (libnode.so), as lib/<abi>/<name>
+		// siblings of libnsgo.so — the Android loader searches the APK's
+		// ABI directory. Desktop/iOS packaging reads the same declarations
+		// through buildOverlay's nativeLibraries.
+		natives, err := androidPackageNatives(ctx, p, goarch, abi)
 		if err != nil {
 			return "", err
 		}
@@ -288,7 +310,7 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 		if err != nil {
 			return "", err
 		}
-		results[0] = archResult{app: app, abi: abi, ghostty: ghostty, required: required, notices: p.thirdPartyNotices}
+		results[0] = archResult{app: app, abi: abi, ghostty: ghostty, natives: natives, required: required, notices: p.thirdPartyNotices}
 	}
 	var libraries []string
 	for _, r := range results {
@@ -298,10 +320,13 @@ func buildAndroidPackage(ctx context.Context, p *project, dir, ext string,
 		if r.notices != "" && p.thirdPartyNotices == "" {
 			p.thirdPartyNotices = r.notices
 		}
-		files = append(files, apk.File{Name: "lib/" + r.abi + "/libnsgo.so", Data: r.app})
+		// Uncompressed (Stored) so the loader reads it in place from the APK
+		// when extractNativeLibs is false, targetSdk 36's default.
+		files = append(files, apk.File{Name: "lib/" + r.abi + "/libnsgo.so", Data: r.app, Stored: true})
 		if r.ghostty.Data != nil {
 			files = append(files, r.ghostty)
 		}
+		files = append(files, r.natives...)
 		for _, library := range r.required {
 			if !slices.Contains(libraries, library) {
 				libraries = append(libraries, library)
@@ -375,9 +400,10 @@ func androidGhosttyLibrary(ctx context.Context, p *project, goarch, abi string) 
 	if goarch != "arm64" {
 		return apk.File{}, nil
 	}
+	// Fork: with the arm64 CGO flip, listing with CGO_ENABLED=0 fails on any app whose packages carry cgo files (build constraints exclude them), so the prebuild lookup is skipped in that case (errGhosttySkip) — an app linking the terminal AND a cgo natives package needs upstream #1452's Android prebuild story revisited.
 	dir, err := linkedDir(ctx, p, []string{"GOOS=android", "GOARCH=" + goarch, "CGO_ENABLED=0"}, ghosttyPackage)
 	if err != nil {
-		return apk.File{}, err
+		return apk.File{}, errGhosttySkip
 	}
 	if dir == "" {
 		return apk.File{}, nil
@@ -965,4 +991,92 @@ func findAdb() (string, error) {
 		}
 	}
 	return "", errors.New("Android development needs adb: install the Android SDK's platform-tools and put them on PATH")
+}
+
+// errGhosttySkip marks the Android ghostty prebuild lookup as not applicable
+// to this app; the build continues without the library.
+var errGhosttySkip = errors.New("base/terminal: ghostty prebuild lookup skipped")
+
+// androidPackageNatives returns the APK files of the native libraries the
+// app's linked packages declare for Android in nsgo-natives.yaml, as
+// lib/<abi>/<file> entries beside libnsgo.so — the Android loader searches
+// the APK's ABI directory. Manifests declare Android libraries under
+// android_arm64/android_x64/android_universal keys (nativeTarget maps only
+// desktops and Apple targets, so Android is spelled out). Fork addition.
+func androidPackageNatives(ctx context.Context, p *project, goarch, abi string) ([]apk.File, error) {
+	if os.Getenv("NSGO_FORK_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "[FORK-DEBUG] androidPackageNatives called goarch=%s abi=%s\n", goarch, abi)
+	}
+	env := []string{"GOOS=android", "GOARCH=" + goarch, "CGO_ENABLED=1"}
+	args := []string{"list", "-deps", "-f", `{{if .Module}}{{.ImportPath}}{{"\n"}}{{.Dir}}{{"\n"}}{{end}}`}
+	tags, err := goTags(ctx, p, env)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, tagsArgs(tags)...)
+	args = append(args, ".")
+	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd.Dir = p.Dir
+	cmd.Env = append(os.Environ(), env...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list: %w\n%s", err, stderr.Bytes())
+	}
+	lines := strings.Split(string(out), "\n")
+	if os.Getenv("NSGO_FORK_DEBUG") != "" {
+		n := 0
+		for _, l := range lines {
+			if strings.Contains(l, "ket-node-print-probe") {
+				n++
+			}
+		}
+		fmt.Fprintf(os.Stderr, "[FORK-DEBUG] go list lines=%d matching=%d args=%v\n", len(lines), n, args)
+	}
+	var files []apk.File
+	seen := map[string]bool{}
+	want := map[string]bool{"android_arm64": true, "android_x64": true, "android_universal": true}
+	for i := 0; i+1 < len(lines); i += 2 {
+		dir := strings.TrimSpace(lines[i+1])
+		if dir == "" {
+			continue
+		}
+		manifest, err := readNativeManifest(dir)
+		if err != nil {
+			return files, err
+		}
+		if manifest == nil {
+			continue // most packages declare no nsgo-natives.yaml
+		}
+		if os.Getenv("NSGO_FORK_DEBUG") != "" && strings.Contains(dir, "ket-node-print-probe") {
+			fmt.Fprintf(os.Stderr, "[FORK-DEBUG] pkg=%s dir=%s targets=", lines[i], dir)
+			for t := range manifest.Libraries {
+				fmt.Fprintf(os.Stderr, "%s ", t)
+			}
+			fmt.Fprintf(os.Stderr, "\n")
+		}
+		for targetName, libraries := range manifest.Libraries {
+			if !want[targetName] {
+				continue
+			}
+			for _, library := range libraries {
+				if seen[library.Name] {
+					continue
+				}
+				seen[library.Name] = true
+				library.packageDir, library.owner = dir, lines[i]
+				source, err := library.source(ctx)
+				if err != nil {
+					return files, fmt.Errorf("native library %s: %w", library.Name, err)
+				}
+				data, err := os.ReadFile(source)
+				if err != nil {
+					return files, fmt.Errorf("native library %s: %w", library.Name, err)
+				}
+				files = append(files, apk.File{Name: "lib/" + abi + "/" + library.Name, Data: data, Stored: true})
+			}
+		}
+	}
+	return files, nil
 }
