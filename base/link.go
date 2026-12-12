@@ -56,7 +56,25 @@ func (l Link) Render(cx *core.Scope) core.Node {
 		}
 		return l.Href
 	}
-	v := core.View{Class: l.Class, Style: l.Style, StyleFunc: l.StyleFunc, Role: core.RoleLink, Label: l.Label, Hint: l.Hint, TestID: l.TestID, OnLayout: l.OnLayout, Tooltip: l.Tooltip,
+	// A link reads as clickable, as a button does: pointer cursor while
+	// enabled, the default arrow while disabled, an explicit cursor wins.
+	// Per frame: Disabled is a func and may flip at any time. On the web
+	// the real <a href> carries the UA pointer; native targets need this.
+	styleFunc := l.StyleFunc
+	if l.Style.Cursor == core.CursorAuto {
+		inner := l.StyleFunc
+		styleFunc = func() core.Style {
+			s := core.Style{}
+			if inner != nil {
+				s = inner()
+			}
+			if s.Cursor == core.CursorAuto && (l.Disabled == nil || !l.Disabled()) {
+				s.Cursor = core.CursorPointer
+			}
+			return s
+		}
+	}
+	v := core.View{Class: l.Class, Style: l.Style, StyleFunc: styleFunc, Role: core.RoleLink, Label: l.Label, Hint: l.Hint, TestID: l.TestID, OnLayout: l.OnLayout, Tooltip: l.Tooltip,
 		Web:     core.WebViewProps{Href: l.Href, HrefFunc: l.HrefFunc},
 		HitSlop: l.HitSlop, HitSlopFunc: l.HitSlopFunc, Disabled: l.Disabled, Invalid: l.Invalid, Children: l.Children,
 		OnPress: func(e core.PressEvent) {
