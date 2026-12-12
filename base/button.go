@@ -71,6 +71,24 @@ func (b Button) Render(cx *core.Scope) core.Node {
 	if press == nil {
 		press = func(core.PressEvent) {}
 	}
+	// A pressable reads as clickable: pointer cursor while enabled, the
+	// default arrow while disabled. Only when the app left the cursor at
+	// Auto — an explicit Style.Cursor, or a StyleFunc that sets one, wins.
+	// Evaluated per frame: Disabled is a func and may flip at any time.
+	styleFunc := b.StyleFunc
+	if b.Style.Cursor == core.CursorAuto {
+		inner := b.StyleFunc
+		styleFunc = func() core.Style {
+			s := core.Style{}
+			if inner != nil {
+				s = inner()
+			}
+			if s.Cursor == core.CursorAuto && (b.Disabled == nil || !b.Disabled()) {
+				s.Cursor = core.CursorPointer
+			}
+			return s
+		}
+	}
 	role := b.Role
 	if role == core.RoleNone {
 		role = core.RoleButton
@@ -83,7 +101,7 @@ func (b Button) Render(cx *core.Scope) core.Node {
 		Ref:                         ref,
 		Class:                       b.Class,
 		Style:                       b.Style,
-		StyleFunc:                   b.StyleFunc,
+		StyleFunc:                   styleFunc,
 		Children:                    b.Children,
 		OnPress:                     press,
 		OnLongPress:                 b.OnLongPress,
