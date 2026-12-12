@@ -46,6 +46,8 @@ func TestToggleCursor(t *testing.T) {
 	}{
 		{"enabled defaults to pointer", Toggle{TestID: "tg"}, core.CursorPointer},
 		{"disabled keeps the arrow", Toggle{TestID: "tg-off", Disabled: func() bool { return true }}, core.CursorAuto},
+		{"explicit Style.Cursor wins", Toggle{TestID: "tg-grab", Style: core.Style{Cursor: core.CursorGrab}}, core.CursorGrab},
+		{"StyleFunc-set Cursor wins", Toggle{TestID: "tg-fn", StyleFunc: func() core.Style { return core.Style{Cursor: core.CursorText} }}, core.CursorText},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
