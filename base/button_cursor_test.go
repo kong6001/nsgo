@@ -35,3 +35,28 @@ func TestButtonCursor(t *testing.T) {
 		})
 	}
 }
+
+// A toggle is a pressable too (role button): pointer while enabled, the
+// arrow while disabled, an explicit cursor wins.
+func TestToggleCursor(t *testing.T) {
+	tests := []struct {
+		name string
+		tg   Toggle
+		want core.Cursor
+	}{
+		{"enabled defaults to pointer", Toggle{TestID: "tg"}, core.CursorPointer},
+		{"disabled keeps the arrow", Toggle{TestID: "tg-off", Disabled: func() bool { return true }}, core.CursorAuto},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := nsgotest.Start(t, func(*core.Scope) core.Node {
+				tg := tc.tg
+				tg.Style.Width, tg.Style.Height = core.Pt(100), core.Pt(30)
+				return tg
+			}, nsgotest.Environment(core.Environment{OS: core.OSMacOS}))
+			if got := app.Animated("id:" + tc.tg.TestID).Cursor; got != tc.want {
+				t.Fatalf("cursor = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
