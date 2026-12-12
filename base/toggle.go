@@ -37,7 +37,24 @@ type Toggle struct {
 
 // Render implements core.Node.
 func (t Toggle) Render(cx *core.Scope) core.Node {
-	v := core.View{Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleButton, Label: t.Label, LabelFunc: t.LabelFunc, Hint: t.Hint, HintFunc: t.HintFunc, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
+	// A toggle reads as clickable, as a button does: pointer cursor while
+	// enabled, the default arrow while disabled, an explicit cursor wins.
+	// Per frame: Disabled is a func and may flip at any time.
+	styleFunc := t.StyleFunc
+	if t.Style.Cursor == core.CursorAuto {
+		inner := t.StyleFunc
+		styleFunc = func() core.Style {
+			s := core.Style{}
+			if inner != nil {
+				s = inner()
+			}
+			if s.Cursor == core.CursorAuto && (t.Disabled == nil || !t.Disabled()) {
+				s.Cursor = core.CursorPointer
+			}
+			return s
+		}
+	}
+	v := core.View{Class: t.Class, Style: t.Style, StyleFunc: styleFunc, Role: core.RoleButton, Label: t.Label, LabelFunc: t.LabelFunc, Hint: t.Hint, HintFunc: t.HintFunc, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
 		HitSlop: t.HitSlop, HitSlopFunc: t.HitSlopFunc, Disabled: t.Disabled, Invalid: t.Invalid, Pressed: func() bool { return is(t.Pressed) },
 		OnPress: func(core.PressEvent) {
 			if t.OnChange != nil {
