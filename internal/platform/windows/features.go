@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/videoplay"
 )
 
 type shaderOps struct {
@@ -181,14 +182,17 @@ func (*window) EnableVideo() {
 			}
 		},
 		barAt: func(w *window, x, y int32) bool {
-			vd, _, _ := w.barAt(x, y)
+			vd, _, _, _, _ := w.barAt(x, y)
 			return vd != nil
 		},
 		cursor: func(w *window, x, y int32) bool {
-			if vd, lx, _ := w.barAt(x, y); vd != nil && lx < videoButton {
-				hand, _, _ := loadCursorW.Call(0, idcHand)
-				setCursor.Call(hand)
-				return true
+			if vd, lx, ly, bw, bh := w.barAt(x, y); vd != nil {
+				switch videoplay.Hit(lx, ly, bw, bh) {
+				case videoplay.ZonePlay, videoplay.ZoneVolume, videoplay.ZoneFullscreen:
+					hand, _, _ := loadCursorW.Call(0, idcHand)
+					setCursor.Call(hand)
+					return true
+				}
 			}
 			return false
 		},
@@ -205,13 +209,13 @@ func (*window) EnableVideo() {
 			return true
 		},
 		pressAt: func(w *window, x, y int32) bool {
-			vd, lx, _ := w.barAt(x, y)
+			vd, lx, ly, bw, bh := w.barAt(x, y)
 			if vd == nil {
 				return false
 			}
 			w.barVideo = vd
 			setCapture.Call(w.hwnd)
-			vd.press(lx, float32(vd.v.frame.Size.Width))
+			vd.press(lx, ly, bw, bh)
 			return true
 		},
 		drag: func(w *window, x, y int32) bool {
@@ -219,7 +223,8 @@ func (*window) EnableVideo() {
 			if vd == nil {
 				return false
 			}
-			vd.drag(float32(vd.v.surfacePoint(w.point(x, y)).X), float32(vd.v.frame.Size.Width))
+			_, lx, _, bw, _ := w.barAt(x, y)
+			vd.drag(lx, bw)
 			return true
 		},
 		captureLost: func(w *window) {

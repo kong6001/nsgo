@@ -555,6 +555,7 @@ func (w *window) frame() {
 		p.draw(root, identity, f.Origin.X, f.Origin.Y)
 	}
 	size := driver.Size{Width: driver.Points(float64(client.Right) / w.scale), Height: driver.Points(float64(client.Bottom) / w.scale)}
+	p.drawFullscreenVideo(size)
 	p.drawScanner(size)
 	p.drawAlert(size)
 	p.drawCaptionButtons(client.Right)
